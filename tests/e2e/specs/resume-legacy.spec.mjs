@@ -152,9 +152,15 @@ test('resume from v0.1.0 legacy state with mismatched identity refuses before an
   const stack = await createStack();
   let resume;
   try {
-    // The deployment block records workspace ws-e2e, but the API key acts in
-    // a DIFFERENT workspace. The fixed engine must detect the contradiction
-    // and stop before any PUT, PATCH, deploy or App creation.
+    // The deployment block persisted in the legacy state records workspace
+    // 'ws-different-from-key', but the fake API's deployments list envelope
+    // reports the API key's actual workspace (FAKE.workspaceId = 'ws-e2e',
+    // hardcoded in stack.mjs handleMistral). The fixed engine must detect
+    // this contradiction and stop before any PUT, PATCH, deploy or App
+    // creation. Note: stack.writeControl only configures the stub `mistral`
+    // CLI double, never the fake API server — the API envelope workspace_id
+    // is not controllable per-test, which is exactly what makes this
+    // contradiction representative of a real key/workspace mismatch.
     writeLegacyState(stack, stack.home, {
       state: {
         resources: {
@@ -169,12 +175,13 @@ test('resume from v0.1.0 legacy state with mismatched identity refuses before an
     seedLegacyDeployment(stack);
     writeNameOnlyContext(stack);
 
-    // Point the fake API key at a different workspace than the deployment
-    // block records. The deployments list envelope is the key's workspace.
-    stack.writeControl({ workspaceId: 'ws-different-from-key' });
-
     resume = await runTerminalResume(stack, { timeout: 60_000 });
     expect(resume.exit.code).not.toBe(0);
+    // Verify the ACTUAL refusal cause, not just any nonzero exit: the engine
+    // must have detected the saved-workspace vs API-key-workspace
+    // contradiction and refused to switch workspaces silently. The terminal
+    // wraps long lines, so the pattern tolerates arbitrary whitespace.
+    expect(resume.output).toMatch(/does\s+not\s+match\s+the\s+API\s+key\s+workspace\s+id|refusing\s+to\s+switch\s+workspaces\s+silently/i);
 
     // Zero writes of any kind: no secret PUTs, no binding PATCHes, no
     // deploy, no App creation, no webhook/trigger creation.
@@ -210,6 +217,11 @@ test('resume from v0.1.0 legacy state where the deployment is absent from the AP
 
     resume = await runTerminalResume(stack, { timeout: 60_000 });
     expect(resume.exit.code).not.toBe(0);
+    // Verify the ACTUAL refusal cause, not just any nonzero exit: the engine
+    // must have found no deployment matching the recorded name in the API
+    // key's workspace and refused to guess or redeploy. The terminal wraps
+    // long lines, so the pattern tolerates arbitrary whitespace.
+    expect(resume.output).toMatch(/no\s+deployment\s+matching|refusing\s+to\s+guess\s+or\s+redeploy/i);
     expect(stack.secretPutLog).toHaveLength(0);
     expect(stack.bindingPatchLog).toHaveLength(0);
     expect(stack.deployCalls()).toHaveLength(0);

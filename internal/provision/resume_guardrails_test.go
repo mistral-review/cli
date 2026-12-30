@@ -68,8 +68,8 @@ func TestResumeGuardrailsRecordedLegacyNameIsNotReplaceable(t *testing.T) {
 			if *deployCalls != 0 {
 				t.Errorf("absent recorded name triggered %d redeploys", *deployCalls)
 			}
-			if strings.Contains(h.ui.allOutput(), "Confirm the deployment target: Recovered") {
-				t.Error("a different deployment was presented for recovery confirmation")
+			if len(h.ui.confirmCalls) != 0 {
+				t.Errorf("a different deployment was presented for recovery confirmation: %v", h.ui.confirmCalls)
 			}
 			st, loadErr := h.store.Load()
 			if loadErr != nil {
