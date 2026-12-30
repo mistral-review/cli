@@ -280,7 +280,7 @@ func TestLegacyResumeRefusesInactiveRegisteredWorker(t *testing.T) {
 	}
 }
 
-func TestInitialNullManagedSecretsRefusesBlindReplaceAndFallsBackOnlyBindings(t *testing.T) {
+func TestInitialNullManagedSecretsRefusesBlindReplaceAndBlocksUnverifiedContinuation(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.initialNullSecrets = true
 	h.fs.deploymentActive = false
@@ -288,8 +288,9 @@ func TestInitialNullManagedSecretsRefusesBlindReplaceAndFallsBackOnlyBindings(t 
 	h.fs.deploymentActiveWorkerCount = 0
 	h.fs.deploymentPhase = "provisioning"
 	eng := h.newEngine(t, defaultSecretsAnswers())
-	if err := h.runSecretsStep(t, eng); err != nil {
-		t.Fatalf("initial null binding fallback: %v", err)
+	err := h.runSecretsStep(t, eng)
+	if err == nil || !strings.Contains(err.Error(), "binding") || !strings.Contains(err.Error(), "rerun") {
+		t.Fatalf("unreadable initial null bindings did not produce an actionable refusal: %v", err)
 	}
 	if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 0 {
 		t.Fatalf("initial null mutations = %d PUTs/%d PATCHes, want automatic values and no replacing PATCH", len(h.fs.puts()), len(h.fs.patches()))
@@ -338,8 +339,9 @@ func TestActiveNullManagedSecretsNeverBlindlyReplacesBindings(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.initialNullSecrets = true // active, registered worker: null remains unknown for PATCH safety
 	eng := h.newEngine(t, defaultSecretsAnswers())
-	if err := h.runSecretsStep(t, eng); err != nil {
-		t.Fatalf("active null binding fallback: %v", err)
+	err := h.runSecretsStep(t, eng)
+	if err == nil || !strings.Contains(err.Error(), "binding") || !strings.Contains(err.Error(), "rerun") {
+		t.Fatalf("active null bindings were accepted without a fresh readable verification: %v", err)
 	}
 	if len(h.fs.patches()) != 0 {
 		t.Error("active null list was treated as permission for a replacing PATCH")

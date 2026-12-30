@@ -332,6 +332,17 @@ func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 		StepVerify:    e.stepVerify,
 	}
 	for _, id := range SetupSteps {
+		if id == StepWebhook {
+			// A done secrets step is normally skipped by runStep. Reverify its
+			// continuation contract here so state produced by an older/vulnerable
+			// run cannot bypass the worker and binding checks on resume.
+			if err := e.verifyCompletedSecretsContinuation(ctx); err != nil {
+				wrapped := fmt.Errorf("step %s: %s", StepSecrets, e.redact(err.Error()))
+				e.deps.UI.Fail(ctx, errors.New(wrapped.Error()))
+				e.log("step %s: continuation blocked: %s", StepSecrets, wrapped.Error())
+				return wrapped
+			}
+		}
 		if err := e.runStep(ctx, id, steps[id]); err != nil {
 			return err
 		}
@@ -1122,10 +1133,77 @@ func (e *Engine) stepSecrets(ctx context.Context) error {
 	return e.provisionWorkspaceSecrets(ctx, workspaceID)
 }
 
+// verifyCompletedSecretsContinuation is a read-only guard for a secrets step
+// that runStep would otherwise skip as done. It proves that the persisted
+// record still describes the current required references, then freshly reads
+// identity, bindings and active registration before webhook/trigger creation.
+func (e *Engine) verifyCompletedSecretsContinuation(ctx context.Context) error {
+	rec := e.deps.Store.Step(e.st, StepSecrets)
+	if rec.Status != state.StatusDone {
+		return nil
+	}
+	// Preserve the existing no-op lifecycle for an entirely empty synthetic
+	// completed state. Any real target, configuration or credentials enter the
+	// fail-closed verification below; there is no installation evidence to
+	// reverify in this specific empty shape.
+	if len(e.st.Config) == 0 && e.st.WorkspaceID == "" && e.st.Resources.DeploymentName == "" && e.st.Resources.GitHubAppID == 0 && e.creds == nil {
+		return nil
+	}
+	metadata, err := ReadWorkspaceSecretMetadata(e.st.Config)
+	if err != nil {
+		return fmt.Errorf("secrets: completed state cannot be reverified: %w; reconcile the metadata and rerun `mistral-review setup`", err)
+	}
+	if metadata.Binding == nil || !metadata.Binding.Verified || metadata.BindingIntent != nil {
+		return fmt.Errorf("secrets: completed state has no unambiguous verified binding record; refusing webhook/trigger creation. Reconcile the bindings and metadata in Studio, then rerun `mistral-review setup`")
+	}
+	workspaceID := e.st.WorkspaceID
+	if workspaceID == "" {
+		return fmt.Errorf("secrets: completed state has no confirmed workspace ID; refusing webhook/trigger creation. Restore the confirmed target and rerun `mistral-review setup`")
+	}
+	desired, err := e.desiredWorkspaceSecretsInNamespace(workspaceID, metadata.Namespace)
+	if err != nil {
+		return fmt.Errorf("secrets: cannot reconstruct the required bindings for completed-state verification: %w", err)
+	}
+	required := make([]config.Binding, 0, len(desired))
+	for _, item := range desired {
+		required = append(required, item.binding)
+	}
+	depName := e.st.Resources.DeploymentName
+	record := metadata.Binding
+	if record.Deployment != depName || record.DeploymentID != e.st.Resources.DeploymentID ||
+		record.WorkspaceID != workspaceID || record.Namespace != metadata.Namespace ||
+		record.BindingsSHA256 != bindingsFingerprint(required) {
+		return fmt.Errorf("secrets: the completed binding record does not match the current target or required references; refusing webhook/trigger creation. Reconcile the target and bindings, then rerun `mistral-review setup`")
+	}
+
+	dep, summary, err := e.readAutomaticSecretDeployment(ctx, workspaceID)
+	if err != nil {
+		return fmt.Errorf("secrets: setup cannot continue because the completed target could not be freshly reverified: %w; restore read access and rerun `mistral-review setup`", err)
+	}
+	if err := verifyAutomaticSecretContinuation(dep, summary, required); err != nil {
+		return err
+	}
+	if !record.Manual {
+		freshFP, fingerprintErr := bindingsSnapshotFingerprint(dep.Secrets)
+		if fingerprintErr != nil {
+			return fmt.Errorf("secrets: completed binding read-back is malformed: %w", fingerprintErr)
+		}
+		if freshFP != record.MergedSHA256 {
+			return fmt.Errorf("secrets: the complete binding list changed after the verified record; refusing webhook/trigger creation until the secrets step is reconciled. Rerun `mistral-review setup` after restoring the recorded bindings or explicitly reconciling the change")
+		}
+	}
+	return nil
+}
+
 // manualSecrets falls back to a manual Studio step. No PATCH is sent when
 // the existing bindings cannot be read reliably: the PATCH replaces the
-// whole list and would erase unrelated bindings.
+// whole list and would erase unrelated bindings. Enter is only permission to
+// perform the fresh verification below; it is never proof of the remote state.
 func (e *Engine) manualSecrets(ctx context.Context, depName string, bindings []config.Binding, reason string) error {
+	return e.manualSecretsInWorkspace(ctx, e.st.WorkspaceID, depName, bindings, reason)
+}
+
+func (e *Engine) manualSecretsInWorkspace(ctx context.Context, workspaceID, depName string, bindings []config.Binding, reason string) error {
 	lines := []string{
 		"Automatic binding was NOT attempted: " + reason + ".",
 		"A replacing PATCH could erase unrelated bindings, so this step falls back to Mistral Studio:",
@@ -1139,12 +1217,76 @@ func (e *Engine) manualSecrets(ctx context.Context, depName string, bindings []c
 	for _, b := range bindings {
 		lines = append(lines, fmt.Sprintf("- %s = %s", b.EnvVar, b.Reference()))
 	}
-	lines = append(lines, "", "Confirm only after verifying the target deployment name in Studio.")
-	return e.deps.UI.Manual(ctx, ManualStep{
+	lines = append(lines, "", "Confirm only after verifying the target deployment name in Studio. The CLI will then re-read the target, required references and worker registration; Enter alone is not verification.")
+	if err := e.deps.UI.Manual(ctx, ManualStep{
 		Title:        "Bind the workspace secrets manually in Mistral Studio",
 		Instructions: lines,
 		ConfirmLabel: "I verified the deployment target and bound the missing secrets manually in Studio",
-	})
+	}); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(workspaceID) == "" || workspaceID != e.st.WorkspaceID {
+		return fmt.Errorf("secrets: manual binding confirmation for %q cannot be verified without the confirmed workspace ID; restore the confirmed target and rerun `mistral-review setup`", depName)
+	}
+	if depName != e.st.Resources.DeploymentName {
+		return fmt.Errorf("secrets: manual binding confirmation target %q does not match the recorded deployment %q; refusing to continue", depName, e.st.Resources.DeploymentName)
+	}
+	metadata, err := ReadWorkspaceSecretMetadata(e.st.Config)
+	if err != nil {
+		return err
+	}
+	if metadata.Namespace == "" {
+		return fmt.Errorf("secrets: manual binding confirmation for %q has no per-install namespace; refusing to claim or adopt bindings", depName)
+	}
+	if metadata.Binding != nil && !metadata.Binding.Verified {
+		return fmt.Errorf("secrets: the existing binding record for %q is unverified; reconcile it explicitly before continuing", depName)
+	}
+	if metadata.BindingIntent != nil && metadata.BindingIntent.Status != SecretIntentRejected {
+		return fmt.Errorf("secrets: an ambiguous binding intent exists for %q; reconcile it explicitly before using manual confirmation", depName)
+	}
+
+	// This read happens AFTER the manual callback. It revalidates stable
+	// identity and activity through the list, then reads the complete detail
+	// binding resource. No value or PEM is requested or copied through the UI.
+	freshDep, freshTarget, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+	if freshErr != nil {
+		return fmt.Errorf("secrets: manual binding confirmation for %q could not be verified: %w; restore read access or reconcile the target in Studio, then rerun `mistral-review setup`", depName, freshErr)
+	}
+	if err := verifyAutomaticSecretBindings(freshDep, bindings); err != nil {
+		return err
+	}
+
+	if metadata.Binding == nil {
+		mergedFP, fingerprintErr := bindingsSnapshotFingerprint(freshDep.Secrets)
+		if fingerprintErr != nil {
+			return fmt.Errorf("secrets: manual binding read-back for %q is malformed: %w", depName, fingerprintErr)
+		}
+		record := WorkspaceSecretBindingRecord{
+			Deployment:     depName,
+			DeploymentID:   e.st.Resources.DeploymentID,
+			WorkspaceID:    workspaceID,
+			Namespace:      metadata.Namespace,
+			BindingsSHA256: bindingsFingerprint(bindings),
+			MergedSHA256:   mergedFP,
+			EnvVars:        envVarNames(bindings),
+			At:             e.deps.Now(),
+			Verified:       true,
+			Manual:         true,
+			Note:           "required references verified by fresh read-back after manual Studio confirmation; manual origin, no ownership claimed",
+		}
+		// This record remembers verification only, including when the worker
+		// is still pending, so resume does not repeat value writes or mistake
+		// the manual references for silent adoption. It authorizes no PATCH.
+		if err := e.saveSecretBindingRecord(record); err != nil {
+			return fmt.Errorf("secrets: manual bindings on %q were read back but their verification could not be persisted: %w; no ownership was claimed and explicit reconciliation is required before retry", depName, err)
+		}
+	}
+	if err := verifyAutomaticSecretWorkerContinuation(freshDep, freshTarget); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Manual binding confirmation for deployment %q was verified by a fresh read-back; the worker is active and registered. No new ownership was claimed.", depName))
+	return nil
 }
 
 func (e *Engine) stepWebhook(ctx context.Context) error {

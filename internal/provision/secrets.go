@@ -65,6 +65,9 @@ type WorkspaceSecretOperation struct {
 // DeploymentID binds that verification to the stable target, not just its
 // mutable name. MergedSHA256 fingerprints the complete verified list, including unrelated
 // bindings. Unverified or unreadable outcomes are never saved as records.
+// Manual marks a record for required references verified after a user-managed
+// Studio binding. It is verification evidence only, never an ownership claim
+// or authorization for a replacing PATCH.
 type WorkspaceSecretBindingRecord struct {
 	Deployment     string    `json:"deployment"`
 	DeploymentID   string    `json:"deploymentId,omitempty"`
@@ -75,6 +78,7 @@ type WorkspaceSecretBindingRecord struct {
 	EnvVars        []string  `json:"envVars"`
 	At             time.Time `json:"at"`
 	Verified       bool      `json:"verified"`
+	Manual         bool      `json:"manual,omitempty"`
 	Note           string    `json:"note,omitempty"`
 }
 
@@ -583,6 +587,10 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		metadata.Binding.Namespace == namespace && metadata.Binding.BindingsSHA256 == bindingFP
 	bindingIntent := metadata.BindingIntent
 	activeBindingIntent := bindingIntent != nil && bindingIntent.Status != SecretIntentRejected
+	manualBinding := metadata.Binding != nil && metadata.Binding.Manual
+	if manualBinding && !bindingCurrent {
+		return fmt.Errorf("secrets: the manually verified binding record for %q does not match the current target or required references; refusing automatic replacement or adoption. Reconcile the manual bindings in Studio, then rerun `mistral-review setup`", depName)
+	}
 
 	firstWrites, updates, uncertain, err := classifySecretWrites(desired, metadata.Operations, metadata.WriteIntents, workspaceID, namespace, nil)
 	if err != nil {
@@ -611,6 +619,9 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 			present, err := requiredBindingsPresent(dep.Secrets, required)
 			if err != nil {
 				return fmt.Errorf("secrets: target deployment %q failed the binding safety check: %w", depName, err)
+			}
+			if manualBinding && !present {
+				return fmt.Errorf("secrets: manually verified bindings on %q have drifted; refusing to replace them automatically. Restore the exact required references in Studio or reconcile the record explicitly, then rerun `mistral-review setup`", depName)
 			}
 			if bindingCurrent && !present {
 				// The old record is not proof of the current remote state. Repair
@@ -806,18 +817,18 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 			}
 		}
 		e.deps.UI.Show(ctx, "Secret values were provisioned automatically; only the blocked binding resource falls back to Studio because "+reason+". No current binding state is claimed as verified.")
-		return e.manualSecrets(ctx, depName, required, reason)
+		return e.manualSecretsInWorkspace(ctx, workspaceID, depName, required, reason)
 	}
 	if bindingCurrent {
 		// A persisted verified record is not proof of current remote state.
 		// Re-read identity, activity and the complete list before reporting a
 		// no-op; if anything drifted, continue through a fresh confirmed merge.
-		freshDep, _, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+		freshDep, freshTarget, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
 		if freshErr != nil {
-			return fmt.Errorf("secrets: could not reverify the recorded binding target %q: %w", depName, freshErr)
+			return fmt.Errorf("secrets: could not reverify the recorded binding target %q: %w; rerun `mistral-review setup` after restoring read access", depName, freshErr)
 		}
 		if !freshDep.SecretsPresent {
-			return fmt.Errorf("secrets: current binding read-back for %q returned no well-formed bindings list; no current state was claimed as verified", depName)
+			return fmt.Errorf("secrets: current binding read-back for %q returned no well-formed bindings list; no current state was claimed as verified. Restore read access or reconcile the bindings in Studio, then rerun `mistral-review setup`", depName)
 		}
 		if err := validateTargetBindings(freshDep.Secrets, required, true); err != nil {
 			return fmt.Errorf("secrets: current target deployment %q failed the binding safety check: %w", depName, err)
@@ -830,10 +841,19 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		if err != nil {
 			return fmt.Errorf("secrets: current binding list for %q is malformed: %w", depName, err)
 		}
-		if present && freshFP == metadata.Binding.MergedSHA256 {
-			if wrote {
+		// Automatic records verify the complete merged list. Manual records
+		// verify only the required references and never claim ownership of the
+		// complete list or its unrelated entries.
+		if present && (manualBinding || freshFP == metadata.Binding.MergedSHA256) {
+			if err := verifyAutomaticSecretContinuation(freshDep, freshTarget, required); err != nil {
+				return err
+			}
+			switch {
+			case manualBinding:
+				e.deps.UI.Show(ctx, fmt.Sprintf("Required manually bound references for deployment %q are present in the fresh target read-back and the worker is active and registered; manual origin is preserved and no ownership is claimed.", depName))
+			case wrote:
 				e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) changed; every required binding reference is present and unchanged in the fresh target read-back. %s", automaticSecretRestartNotice(depName, freshDep.DeploymentSummary)))
-			} else {
+			default:
 				e.deps.UI.Show(ctx, fmt.Sprintf("Required workspace secrets and bindings for deployment %q are already provisioned and present in the fresh target read-back — nothing to do.", depName))
 			}
 			return nil
@@ -916,7 +936,7 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("applying the replacing PATCH: %w", err))
 	}
 
-	post, _, verifyErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+	post, postTarget, verifyErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
 	if verifyErr != nil {
 		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back failed identity or activity verification: %w", verifyErr))
 	}
@@ -956,11 +976,13 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if wrote {
 		e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) were written. %s", automaticSecretRestartNotice(depName, post.DeploymentSummary)))
 	}
-	successMessage := fmt.Sprintf("Workspace secrets provisioned and the complete binding list was verified on deployment %q.", depName)
-	if activity.awaitingInitial {
-		successMessage += " Initial worker registration is still pending; no active worker is claimed."
+	// The verified binding record is deliberately saved before this gate so a
+	// pending registration resumes as a read-only no-op, never as a duplicate
+	// PUT/PATCH. No success status is emitted while registration is pending.
+	if err := verifyAutomaticSecretContinuation(post, postTarget, required); err != nil {
+		return err
 	}
-	e.deps.UI.Show(ctx, successMessage)
+	e.deps.UI.Show(ctx, fmt.Sprintf("Workspace secrets provisioned and the complete binding list was verified on deployment %q; the worker is active and registered.", depName))
 	return nil
 }
 
@@ -999,6 +1021,46 @@ func describePendingWrites(writes []pendingSecretWrite) string {
 		lines = append(lines, fmt.Sprintf("- %s (env %s)", write.desired.binding.SecretName, write.desired.binding.EnvVar))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// verifyAutomaticSecretBindings verifies the current required references
+// without treating exact matches as ownership. Callers use this only after a
+// fresh identity-checked read, an explicit reconciliation, or a manual Studio
+// confirmation; the ordinary pre-mutation path still refuses unrecorded
+// exact-match adoption through validateTargetBindings' allowExisting flag.
+func verifyAutomaticSecretBindings(dep *mistralapi.Deployment, required []config.Binding) error {
+	if dep == nil {
+		return fmt.Errorf("secrets: deployment detail is empty; required bindings are unverified")
+	}
+	depName := dep.Name
+	if !dep.SecretsPresent {
+		return fmt.Errorf("secrets: current bindings for deployment %q are unreadable; restore read access or reconcile them in Studio, then rerun `mistral-review setup`", depName)
+	}
+	// Exact required references are acceptable here because this is a
+	// verification gate, not silent adoption. Conflicting, legacy, duplicate
+	// and malformed entries still fail closed.
+	if err := validateTargetBindings(dep.Secrets, required, true); err != nil {
+		return fmt.Errorf("secrets: current bindings for deployment %q failed verification: %w", depName, err)
+	}
+	present, err := requiredBindingsPresent(dep.Secrets, required)
+	if err != nil {
+		return fmt.Errorf("secrets: current bindings for deployment %q failed verification: %w", depName, err)
+	}
+	if !present {
+		return fmt.Errorf("secrets: required bindings are missing or different on deployment %q; add the exact namespaced references in Studio or reconcile them, then rerun `mistral-review setup`", depName)
+	}
+	return nil
+}
+
+// verifyAutomaticSecretContinuation is the common successful-exit gate for
+// post-PATCH, no-op and manual-confirmation paths. The caller must supply a
+// fresh identity-checked list/detail pair; this function verifies both the
+// required bindings and active registration on both responses.
+func verifyAutomaticSecretContinuation(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary, required []config.Binding) error {
+	if err := verifyAutomaticSecretBindings(dep, required); err != nil {
+		return err
+	}
+	return verifyAutomaticSecretWorkerContinuation(dep, summary)
 }
 
 // verifyAppliedBindings checks required references and semantic preservation

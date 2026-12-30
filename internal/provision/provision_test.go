@@ -1548,15 +1548,22 @@ func TestDeployNeverGuessesName(t *testing.T) {
 // Item 4 — PATCH spec.secrets safety
 // ---------------------------------------------------------------------------
 
-func TestSecretsNoPatchWhenGetFails(t *testing.T) {
-	h := newHarness(t)
-	h.fs.deploymentGetFails = true
-	engine := h.newEngine(t)
-	if err := h.runSetup(t, engine); err != nil {
-		t.Fatalf("setup: %v", err)
+func requireSetupSecretsVerificationFailure(t *testing.T, h *harness, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "rerun") {
+		t.Fatalf("setup passed without fresh secrets verification: %v", err)
 	}
-	if got := h.fs.count("mistral.deployment.PATCH"); got != 0 {
-		t.Errorf("PATCH must not be sent when the GET fails, got %d", got)
+	for _, key := range []string{"mistral.webhooks", "mistral.triggers"} {
+		if got := h.fs.count(key); got != 0 {
+			t.Errorf("%s called %d times despite unverified secrets", key, got)
+		}
+	}
+	st, loadErr := h.store.Load()
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	if st.Steps[StepSecrets] != nil && st.Steps[StepSecrets].Status == state.StatusDone {
+		t.Error("unverified secrets were marked done")
 	}
 	joined := strings.Join(h.ui.manuals, " | ")
 	if !strings.Contains(joined, "manually in Mistral Studio") {
@@ -1564,19 +1571,25 @@ func TestSecretsNoPatchWhenGetFails(t *testing.T) {
 	}
 }
 
+func TestSecretsNoPatchWhenGetFails(t *testing.T) {
+	h := newHarness(t)
+	h.fs.deploymentGetFails = true
+	engine := h.newEngine(t)
+	err := h.runSetup(t, engine)
+	requireSetupSecretsVerificationFailure(t, h, err)
+	if got := h.fs.count("mistral.deployment.PATCH"); got != 0 {
+		t.Errorf("PATCH must not be sent when the GET fails, got %d", got)
+	}
+}
+
 func TestSecretsNoPatchWhenListAbsent(t *testing.T) {
 	h := newHarness(t)
 	h.fs.deploymentGetBody = `{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "mistral-review-worker", "spec": {"type": "workflows_worker"}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	engine := h.newEngine(t)
-	if err := h.runSetup(t, engine); err != nil {
-		t.Fatalf("setup: %v", err)
-	}
+	err := h.runSetup(t, engine)
+	requireSetupSecretsVerificationFailure(t, h, err)
 	if got := h.fs.count("mistral.deployment.PATCH"); got != 0 {
 		t.Errorf("PATCH must not be sent when the bindings list is absent, got %d", got)
-	}
-	joined := strings.Join(h.ui.manuals, " | ")
-	if !strings.Contains(joined, "manually in Mistral Studio") {
-		t.Errorf("the manual Studio fallback must be surfaced: %v", h.ui.manuals)
 	}
 }
 

@@ -16,6 +16,51 @@ type automaticSecretActivity struct {
 	awaitingInitial bool
 }
 
+// workerRegistrationPendingError is a resumable stop, not a successful
+// secrets result. The bindings have already been read back when this error is
+// produced; only the external worker registration is still missing.
+type workerRegistrationPendingError struct {
+	deployment string
+}
+
+func (e *workerRegistrationPendingError) Error() string {
+	return fmt.Sprintf("secrets: deployment %q is pending worker registration; bindings are verified. Setup stops before webhook/trigger creation. After an authorized Studio start/restart, wait for an active registered worker and rerun `mistral-review setup`; the CLI never restarts it", e.deployment)
+}
+
+// requireActiveRegisteredWorker separates permission to perform initial
+// provisioning from permission to continue setup. A zero-worker deployment is
+// eligible for the former, but never for the latter. An active heartbeat is
+// accepted as registration evidence; explicit zero or contradictory counts
+// are rejected by assessAutomaticSecretActivity.
+func requireActiveRegisteredWorker(depName string, d mistralapi.DeploymentSummary) error {
+	activity, err := assessAutomaticSecretActivity(d)
+	if err != nil {
+		return err
+	}
+	if activity.awaitingInitial || !d.IsActive {
+		return &workerRegistrationPendingError{deployment: depName}
+	}
+	return nil
+}
+
+// verifyAutomaticSecretWorkerContinuation checks both sides of the fresh
+// list/detail pair. Either side reporting initial registration blocks
+// continuation, and concrete contradictions remain failures rather than being
+// resolved in favor of the more convenient response.
+func verifyAutomaticSecretWorkerContinuation(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary) error {
+	if dep == nil {
+		return fmt.Errorf("secrets: deployment detail is empty; active worker registration is unverified")
+	}
+	depName := summary.Name
+	if depName == "" {
+		depName = dep.Name
+	}
+	if err := requireActiveRegisteredWorker(depName, dep.DeploymentSummary); err != nil {
+		return err
+	}
+	return requireActiveRegisteredWorker(depName, summary)
+}
+
 // verifyAutomaticSecretTarget re-resolves the recorded deployment through
 // the documented deployments list. It never adopts a deployment by name:
 // the recorded stable ID, exact name, confirmed workspace and activity state

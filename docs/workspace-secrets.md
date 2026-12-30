@@ -46,8 +46,11 @@ The manual Studio flow is retained only for the binding portion when the
 existing bindings list cannot be read safely (see
 [Null or unreadable bindings list](#null-or-unreadable-bindings-list-refusal-and-recovery));
 secret values are still written automatically in that case. It is never a
-bulk copy of secret values: the CLI never displays or prints credential
-values.
+bulk copy of secret values: the CLI never displays, prints or prompts for
+credential values or PEM material. Manual confirmation is not proof of the
+remote state. After the confirmation callback, fresh read-only list and detail
+calls must verify the stable target, every required reference and an active,
+registered worker before setup can continue.
 
 ## Per-install names and ownership
 
@@ -77,15 +80,21 @@ The non-sensitive local metadata distinguishes:
 - **Write intents:** attempts persisted before a PUT. `in_progress` and
   `uncertain` intents are not ownership; `rejected` intents are definite
   refusals, also not ownership.
-- **Verified binding record:** saved only after a complete read-back verifies
-  the intended deployment and merged binding list.
+- **Verified automatic binding record:** saved only after a complete read-back
+  verifies the intended deployment and merged binding list.
+- **Manual-origin verification record:** marked `manual: true` and saved only
+  after a fresh read-back verifies the exact required references following a
+  manual Studio confirmation. It records verification, not ownership, and never
+  authorizes a replacing PATCH. It can persist while registration is pending so
+  resume remains idempotent; it does not mark the secrets step or setup done.
 - **Binding intent:** persisted before a replacing PATCH; it is not proof that
   the PATCH applied or that the result is verified.
 
 Metadata contains names, workspace/deployment identifiers, timestamps and
 value/list fingerprints, never secret values. A namespace by itself does not
-prove remote ownership, and a user confirmation does not turn an intent into
-an ownership record.
+prove remote ownership, and neither a user confirmation nor a manual-origin
+verification record turns an intent or manually created binding into an
+ownership record.
 
 ## Values written and values excluded
 
@@ -154,7 +163,8 @@ Studio reconciliation remain necessary.
    and a null `phase` are accepted (`phase` is optional and nullable in
    `DeploymentObservedState`). The target must not be explicitly stopped
    (`managed.stopped`); a valid zero-worker managed deployment awaiting its
-   first registration is supported. The
+   first registration is eligible for initial values and bindings only, not for
+   setup continuation. The
    deployment GET response must name the exact recorded deployment; an empty
    or different name is unverified and stops mutation. Duplicate env vars,
    conflicting references, legacy fixed-prefix bindings and unrecorded
@@ -178,14 +188,27 @@ Studio reconciliation remain necessary.
    pre-existing binding unchanged, and the complete expected fingerprint.
    Only then is a verified record saved. Failure leaves an uncertain intent
    and makes no verified claim.
-9. **Reconcile ambiguous operations explicitly.** On resume, uncertain writes
-   and binding PATCHes require a fresh read-back and an explicit gate. A
-   matching binding read-back can be recorded as verified without another
-   PATCH only after confirmation; a different read-back requires a fresh
-   confirmed read-merge-write. Refusal sends and records nothing.
+9. **Require active registration before continuation.** After a replacing
+   PATCH, a read-back no-op or manual binding confirmation, fresh list and
+   detail GETs must reconfirm identity, required bindings and an active,
+   registered worker on both responses. Pending zero-worker, stopped, inactive,
+   contradictory or unreadable states return an actionable, resumable error;
+   setup does not create the webhook or trigger. An active heartbeat is accepted
+   as registration evidence, while explicit zero or incoherent counts fail.
+   Verified bindings are persisted before a pending-registration error so the
+   next resume is read-only and does not duplicate PUTs or PATCHes. The CLI
+   never restarts the deployment.
+10. **Reconcile ambiguous operations explicitly.** On resume, uncertain writes
+    and binding PATCHes require a fresh read-back and an explicit gate. A
+    matching binding read-back can be recorded as verified without another
+    PATCH only after confirmation; a different read-back requires a fresh
+    confirmed read-merge-write. Refusal sends and records nothing.
 
 The step-level remote-call marker is a second line of defense; it does not
-replace these per-operation records.
+replace these per-operation records. Before webhook/trigger creation, the
+setup boundary also revalidates a completed secrets step for any real target,
+so state written by an older run cannot bypass the continuation gate merely
+because `runStep` would normally skip a done step.
 
 ## Null or unreadable bindings list: refusal and recovery
 
@@ -201,24 +224,28 @@ list is therefore null:
 1. The workspace-secret **values** can still be written: each PUT is
    workspace-scoped, independently confirmed and recorded, and does not
    depend on the bindings list.
-2. The CLI then falls back to the manual Studio step and prints the exact
-   required bindings. Add only the missing bindings in
+2. The CLI then falls back to the manual Studio step and prints only the exact
+   required binding references. Add only the missing bindings in
    Studio > Deployments > `<deployment>`, keeping every existing binding
-   untouched, and confirm only after verifying the target deployment name.
-   The worker can then read its secrets at start.
-3. Once the deployment returns a well-formed `managed.spec.secrets` list,
-   `doctor` reports the bound env vars. A rerun of `mistral-review setup`
-   then either completes the confirmed read-merge-write and records a
-   verified binding record, or — when the list already contains exact-match
-   namespaced bindings that carry no ownership record, such as the ones
-   added manually in step 2 — refuses to adopt them silently and asks for
-   explicit reconciliation in Studio first. Removing those manually added
-   bindings in Studio (while the list stays well-formed) lets the rerun
-   recreate them through the confirmed PATCH with an ownership trail.
+   untouched. Do not paste values or PEM material into the assistant; confirm
+   only after verifying the target deployment name and bindings in Studio.
+3. The confirmation triggers fresh read-only identity, binding and activity
+   calls. If the list is still unreadable or any required reference is missing
+   or different, setup stops with an actionable error and makes no verified
+   claim. If the references are verified but the worker is still pending, the
+   manual-origin verification record can be persisted and setup still stops
+   before webhook/trigger creation with a resumable pending-registration error.
+4. Once a fresh read-back contains every exact required reference and shows an
+   active, registered worker, setup can continue. The manual-origin record
+   preserves the fact that a user created the bindings and claims no ownership.
+   A later resume re-reads the target and references without repeating value
+   PUTs, a replacing PATCH or the manual prompt. Exact-match bindings outside
+   this explicitly verified manual flow remain refused as possible silent
+   adoption.
 
-On an update, the same refusal applies; recovery is the explicit
-reconciliation flow (fresh read-back plus confirmation), never a blind
-replacing PATCH.
+On an update, the same refusal and fresh-verification gates apply; recovery is
+the explicit reconciliation flow (fresh read-back plus confirmation), never a
+blind replacing PATCH.
 
 ## Legacy and v0.1.0 installations
 
@@ -230,8 +257,10 @@ Automatic migration is deliberately not silent:
   are not adopted into the new namespace.
 - A target binding that references the old fixed `config.SecretName(env)` name
   is a collision and stops before value writes or PATCHes.
-- An exact-match namespaced binding with no ownership record is also refused
-  as possible adoption.
+- An exact-match namespaced binding with no ownership or verification record
+  is also refused as possible adoption. The exception is the explicit manual
+  flow above: its fresh read-back creates a `manual: true` verification record,
+  which remains non-owned and never authorizes a replacing PATCH.
 - With no confirmed `state.WorkspaceID`, a newer CLI recovers the target as
   described above — explicit confirmation required, refusal when ambiguous —
   rather than inventing an ID or falling back to bulk manual value copying.
@@ -266,9 +295,15 @@ do not treat their status or origin labels as proof.
 
 ## Restart and further live validation
 
-The CLI never restarts a deployment automatically. After a value change, use
-Studio to restart the intended deployment only when authorized, then verify
-that the worker resolves the new version and that the actual review path works.
+The CLI never restarts a deployment automatically. A zero-worker deployment can
+receive its initial values and bindings, but setup then stops with a pending
+registration error rather than reporting success or creating webhook/trigger
+resources. After an authorized start or restart in Studio, wait until the
+worker is active and registered, then rerun `mistral-review setup`; fresh
+read-backs allow continuation without repeating the recorded writes. After any
+other value change, likewise use Studio to restart only when authorized, then
+verify that the worker resolves the new version and that the actual review path
+works.
 
 Before release or reliance on the automatic path, validate on an authorized
 disposable workspace:
@@ -279,7 +314,10 @@ disposable workspace:
   absence of provisioning/webhook/client-secret bindings;
 - preservation of unrelated bindings and unknown fields during read-merge-write;
 - timeout, interruption, 5xx and post-PATCH read-back failure reconciliation;
-- restart behavior and actual worker resolution of new versions;
+- restart behavior, actual worker resolution of new versions, and the
+  pending-to-active registration gate;
+- manual binding read-back verification and pending resume without duplicate
+  writes or manual-origin ownership claims;
 - resume, doctor and uninstall ownership decisions against real resources; and
 - a real GitHub mention producing a review comment, with billing/cost observed
   rather than assumed.

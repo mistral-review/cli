@@ -927,11 +927,13 @@ func TestProvisionWorkspaceSecretsNoPatchWhenGetFails(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.getStatus = http.StatusInternalServerError
 	eng := h.newEngine(t, defaultSecretsAnswers())
-	if err := h.runSecretsStep(t, eng); err != nil {
-		t.Fatalf("provision: %v", err)
+	err := h.runSecretsStep(t, eng)
+	if err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("provision passed without fresh manual binding verification: %v", err)
 	}
 	// Values are workspace-scoped and were provisioned; only the binding is
-	// blocked, so it falls back to the manual Studio checklist.
+	// blocked, so it falls back to the manual Studio checklist and then fails
+	// closed while that resource remains unreadable.
 	if len(h.fs.puts()) != 6 {
 		t.Errorf("expected the 6 value writes, got %d", len(h.fs.puts()))
 	}

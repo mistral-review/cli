@@ -61,7 +61,8 @@ func assertNoSecretMutations(t *testing.T, h *secretsHarness) {
 func TestProvisionWorkspaceSecretsTwoInstallsSameWorkspaceAreIsolated(t *testing.T) {
 	shared := newFakeMistralSecrets(t)
 	// Keep this test focused on workspace-secret names. The failed deployment
-	// GET forces the manual binding fallback for both isolated installations.
+	// GET forces the manual binding fallback for both isolated installations;
+	// without a fresh readable repair, both runs must fail verification.
 	shared.getStatus = http.StatusInternalServerError
 	first := newSecretsHarnessWithFake(t, true, shared)
 	first.namespace = ""
@@ -93,11 +94,11 @@ func TestProvisionWorkspaceSecretsTwoInstallsSameWorkspaceAreIsolated(t *testing
 			t.Errorf("PUT %s arrived before exactly one matching namespace was persisted (matches %d)", name, matches)
 		}
 	}
-	if err := first.runSecretsStep(t, firstEngine); err != nil {
-		t.Fatalf("first install: %v", err)
+	if err := first.runSecretsStep(t, firstEngine); err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("first install passed with unreadable manual bindings: %v", err)
 	}
-	if err := second.runSecretsStep(t, secondEngine); err != nil {
-		t.Fatalf("second install: %v", err)
+	if err := second.runSecretsStep(t, secondEngine); err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("second install passed with unreadable manual bindings: %v", err)
 	}
 	firstMetadata := loadSecretsMetadataFromStore(t, first.store)
 	secondMetadata := loadSecretsMetadataFromStore(t, second.store)
@@ -400,8 +401,9 @@ func TestProvisionWorkspaceSecretsOldRecordGetFailureIsNotCurrentVerification(t 
 	h.ui.manuals = nil
 	h.ui.mu.Unlock()
 
-	if err := h.runSecretsStep(t, h.newEngine(t, changed)); err != nil {
-		t.Fatalf("manual fallback after target GET failure: %v", err)
+	err := h.runSecretsStep(t, h.newEngine(t, changed))
+	if err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("manual fallback after target GET failure returned success without fresh verification: %v", err)
 	}
 	if len(h.fs.patches()) != 1 {
 		t.Errorf("failed target GET sent a new PATCH: %d", len(h.fs.patches()))
