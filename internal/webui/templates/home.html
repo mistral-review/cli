@@ -3,102 +3,270 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mistral Review — local setup assistant</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
-  .skip { position: absolute; left: -9999px; }
-  .skip:focus { position: static; }
-  a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible {
-    outline: 3px solid #005fcc; outline-offset: 2px;
-  }
-  button { font-size: 1rem; padding: 0.5rem 1rem; margin: 0.25rem 0.25rem 0.25rem 0; cursor: pointer; }
-  input[type=text] { font-size: 1rem; padding: 0.4rem; width: 100%; box-sizing: border-box; }
-  textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; width: 100%; box-sizing: border-box; }
-  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; font-size: 0.8rem; white-space: pre-wrap; }
-  section { margin-bottom: 2rem; }
-  .meta { color: #555; font-size: 0.9rem; }
-</style>
+<title>Mistral Review — local {{.Kind}} assistant</title>
+{{if .RefreshSeconds}}<meta http-equiv="refresh" content="{{.RefreshSeconds}}">{{end}}
+<link rel="stylesheet" href="/assets/setup.css">
 </head>
 <body>
-<a class="skip" href="#main">Skip to main content</a>
-<main id="main">
-<h1>Mistral Review — local setup assistant</h1>
-<p class="meta">Served by the installer on your loopback interface only ({{.BaseURL}}).
-No credential is ever displayed on this page or sent to any website: the
-installer talks directly to api.github.com and api.mistral.ai from your machine.</p>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <p class="brand">
+      <img class="brand__logo" src="/assets/art/logo.svg" alt="" width="32" height="32">
+      <span class="brand__name">Mistral Review</span>
+    </p>
+    <p class="topbar__meta">
+      <span class="badge badge--local">On this computer</span>
+      <code class="topbar__url">{{.BaseURL}}</code>
+    </p>
+  </div>
+</header>
+<main id="main" class="wrap main">
+{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error"))}}<h1 class="visually-hidden">Mistral Review local {{.Kind}} assistant</h1>{{end}}
 
-<section aria-labelledby="status-heading">
-  <h2 id="status-heading">Step status</h2>
-  {{if .Steps}}
-  <ul>
-    {{range .Steps}}<li><strong>{{.ID}}</strong>: {{.Status}}</li>
-    {{end}}
-  </ul>
-  {{else}}
-  <p>Status unavailable.</p>
-  {{end}}
-  <p><a href="/">Refresh status</a></p>
-</section>
+{{if .HasStages}}
+<nav class="steps-nav" aria-label="Setup progress">
+  <p class="steps-nav__summary">{{.StageSummary}}</p>
+  <ol class="steps" tabindex="0" aria-label="Setup stages">
+{{range .Stages}}    <li class="step{{if eq .State "done"}} step--done{{else if eq .State "current"}} step--current{{else if eq .State "error"}} step--error{{end}}"{{if .Current}} aria-current="step"{{end}}>
+      <span class="step__marker" aria-hidden="true"></span>
+      <span class="step__label">{{.Label}}</span>
+      <span class="step__mode badge {{if eq .Mode "manual"}}badge--manual{{else}}badge--auto{{end}}">{{.ModeLabel}}</span>
+      <span class="step__state">{{.StateText}}</span>
+    </li>
+{{end}}  </ol>
+</nav>
+{{end}}
 
-{{if .Pending}}
-<section aria-labelledby="prompt-heading">
-  <h2 id="prompt-heading">Action required</h2>
-  {{if eq .Pending.Kind "manual"}}
-    <h3>{{.Pending.Manual.Title}}</h3>
-    <ol>
-      {{range .Pending.Manual.Instructions}}<li>{{.}}</li>
-      {{end}}
-    </ol>
-    {{if .Pending.Manual.Links}}
-    <ul>
-      {{range .Pending.Manual.Links}}<li><a href="{{.URL}}">{{.Label}}</a></li>
-      {{end}}
-    </ul>
-    {{end}}
-    <form method="post" action="/api/respond">
-      <input type="hidden" name="token" value="{{$.Token}}">
-      <button type="submit" name="answer" value="yes">{{.Pending.Manual.ConfirmLabel}}</button>
-    </form>
-  {{else if eq .Pending.Kind "confirm"}}
-    <p>{{.Pending.Message}}</p>
-    <form method="post" action="/api/respond">
-      <input type="hidden" name="token" value="{{$.Token}}">
-      <button type="submit" name="answer" value="yes">Confirm</button>
-      <button type="submit" name="answer" value="no">Refuse</button>
-    </form>
-  {{else}}
-    <form method="post" action="/api/respond">
-      <input type="hidden" name="token" value="{{$.Token}}">
-      <p><label for="answer-value">{{.Pending.Message}}</label></p>
-      <input id="answer-value" name="value" type="text" value="{{.Pending.DefaultValue}}">
-      <button type="submit" name="answer" value="yes">Submit</button>
-    </form>
-  {{end}}
-</section>
+{{if eq .State "prompt"}}{{with .Pending}}
+<section class="card card--prompt" aria-labelledby="prompt-heading">
+  <p class="card__eyebrow">Action required</p>
+{{if eq .Kind "manual"}}
+  <h2 class="card__title" id="prompt-heading">{{.Manual.Title}}</h2>
+  <ol class="steps-list">
+{{range .Manual.Instructions}}{{if .}}    <li>{{.}}</li>
+{{end}}{{end}}  </ol>
+{{if .Manual.Links}}
+  <ul class="link-list">
+{{range .Manual.Links}}    <li><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Label}}</a></li>
+{{end}}  </ul>
+{{end}}
+  <form method="post" action="/api/respond" class="form">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="prompt_id" value="{{.ID}}">
+    <div class="form__actions">
+      <button class="btn btn--primary" type="submit" name="answer" value="yes">{{.Manual.ConfirmLabel}}</button>
+    </div>
+  </form>
+{{else if eq .Kind "confirm"}}
+  <h2 class="card__title" id="prompt-heading">Please confirm</h2>
+  <p class="card__lead">{{.Message}}</p>
+  <form method="post" action="/api/respond" class="form">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="prompt_id" value="{{.ID}}">
+    <div class="form__actions">
+      <button class="btn btn--primary" type="submit" name="answer" value="yes">Confirm</button>
+      <button class="btn btn--secondary" type="submit" name="answer" value="no">Refuse</button>
+    </div>
+  </form>
 {{else}}
-<section aria-labelledby="waiting-heading">
-  <h2 id="waiting-heading">Working</h2>
-  <p>No action is pending right now. The installer is running a step; use
-  <a href="/">Refresh status</a> to update this page. Long steps (such as the
-  worker deployment) can take up to 15 minutes.</p>
+  <h2 class="card__title" id="prompt-heading">Your input is needed</h2>
+  <form method="post" action="/api/respond" class="form">
+    <input type="hidden" name="token" value="{{$.Token}}">
+    <input type="hidden" name="prompt_id" value="{{.ID}}">
+    <div class="field">
+      <label class="field__label" for="answer-value">{{.Message}}</label>
+      <input id="answer-value" name="value" type="text" value="{{.DefaultValue}}">
+    </div>
+    <div class="form__actions">
+      <button class="btn btn--primary" type="submit" name="answer" value="yes">Submit</button>
+    </div>
+  </form>
+{{end}}
+</section>
+{{end}}{{end}}
+
+{{if eq .State "waiting"}}
+<section class="card" aria-labelledby="working-heading">
+  <h2 class="card__title" id="working-heading">Working</h2>
+  <div class="status">
+    <div class="windsock" role="img" aria-label="Windsock in the wind: work in progress"></div>
+    <p class="status-line">
+      {{if .StageSummary}}<span class="status-line__label">{{.StageSummary}}</span>{{end}}
+      <span class="status-line__elapsed">Elapsed: {{.Elapsed}}</span>
+    </p>
+    <p class="status-line__hint">No action is needed right now. Long steps (such as the worker deployment) can take up to 15 minutes. This page refreshes itself every {{.RefreshSeconds}} seconds; you can also <a href="/">refresh the status now</a>.</p>
+  </div>
 </section>
 {{end}}
 
-<section aria-labelledby="log-heading">
-  <h2 id="log-heading">Installer log</h2>
-  <pre>{{range .Log}}{{.}}
-{{end}}</pre>
+{{if eq .State "welcome"}}
+{{if eq .Kind "update"}}
+<div class="page-head">
+  <h1>Update Mistral Review</h1>
+  <p class="page-head__lede">This assistant updates the Mistral Review worker to a new release on the existing installation. It runs on your machine and talks to GitHub and Mistral directly.</p>
+</div>
+<section class="card" aria-labelledby="welcome-wait">
+  <h2 class="card__title" id="welcome-wait">Waiting for the installer</h2>
+  <p>The update starts on its own and preserves the GitHub App, configuration, secrets, webhook and trigger; only the worker release is replaced. This page refreshes itself every {{.RefreshSeconds}} seconds and shows the first question as soon as one is asked.</p>
 </section>
+{{else}}
+<div class="page-head">
+  <h1>Set up Mistral Review</h1>
+  <p class="page-head__lede">This assistant installs the Mistral Review worker for your GitHub repositories. It runs on your machine and talks to GitHub and Mistral directly.</p>
+</div>
+<section class="card" aria-labelledby="welcome-creates">
+  <h2 class="card__title" id="welcome-creates">What this installs</h2>
+  <ul class="ticks">
+    <li>A GitHub App in your organization</li>
+    <li>A worker app in your Mistral workspace, which runs the reviews</li>
+    <li>The workspace secrets the worker needs, created automatically in your Mistral workspace</li>
+    <li>A webhook on the selected repository, plus its credential bindings</li>
+  </ul>
+</section>
+<section class="card card--cream" aria-labelledby="welcome-needs">
+  <h2 class="card__title" id="welcome-needs">What you need</h2>
+  <div class="notice notice--info">
+    <p class="notice__title">Two sign-ins, two different jobs</p>
+    <p>Your <code>mistral login</code> session identifies your organization and workspace and deploys the worker. A <strong>temporary API key</strong> authorizes the provisioning management calls only. Runtime credentials are separate: the worker uses the GitHub App credentials inside your Mistral workspace. No key is ever sent to this page or to any website.</p>
+  </div>
+  <ul class="ticks">
+    <li>A <code>mistral login</code> session — checked automatically</li>
+    <li>A temporary Mistral API key with workspace provisioning permission — entered in a hidden terminal prompt, never in this page</li>
+    <li>GitHub organization admin rights — to create the App and install it</li>
+  </ul>
+  <div class="notice notice--cost">
+    <p class="notice__title">Before you confirm anything</p>
+    <p>Setup creates resources in your Mistral workspace, and runtime usage may be billed to that workspace. Automatic reviews are opt-in. You will see what each step creates before you consent.</p>
+  </div>
+</section>
+<section class="card" aria-labelledby="welcome-wait">
+  <h2 class="card__title" id="welcome-wait">Waiting for the installer</h2>
+  <p>The installer starts on its own. This page refreshes itself every {{.RefreshSeconds}} seconds and shows the first question as soon as one is asked.</p>
+</section>
+{{end}}
+{{end}}
 
-<section aria-labelledby="abort-heading">
-  <h2 id="abort-heading">Stop</h2>
-  <p>Abort the running setup. The current step stops and stays resumable:
-  rerun <code>mistral-review setup</code> and completed steps are skipped.</p>
-  <form method="post" action="/api/abort">
+{{if eq .State "done"}}
+<div class="page-head">
+  <h1>{{.Noun}} complete</h1>
+{{if eq .Kind "update"}}
+  <p class="page-head__lede">The worker release is updated and verified on the same target. Here is what to do next.</p>
+{{else}}
+  <p class="page-head__lede">Mistral Review is installed and verified. Here is what to do next.</p>
+{{end}}
+</div>
+<div class="notice notice--success" role="status">
+  <p class="notice__title">All stages complete</p>
+  <p>{{.StageSummary}}. The worker runs in your Mistral workspace and reviews pull requests on the selected repositories.</p>
+</div>
+<section class="card" aria-labelledby="done-next">
+{{if eq .Kind "update"}}
+  <h2 class="card__title" id="done-next">After the update</h2>
+  <ol class="steps-list">
+    <li>Open a pull request on a selected repository: the updated worker opens a review with its verdict.</li>
+    <li>Mention the bot in a comment to ask for a re-review.</li>
+  </ol>
+{{else}}
+  <h2 class="card__title" id="done-next">Make your first review</h2>
+  <ol class="steps-list">
+    <li>Open a pull request on a selected repository: the bot opens a review with its verdict.</li>
+    <li>Mention the bot in a comment to ask for a re-review.</li>
+  </ol>
+{{end}}
+  <div class="notice notice--cost">
+    <p class="notice__title">Reviews may be billed to your workspace</p>
+    <p>Automatic reviews are opt-in and can be changed at any time with <code>mistral-review config</code>.</p>
+  </div>
+</section>
+<section class="card card--cream" aria-labelledby="done-later">
+  <h2 class="card__title" id="done-later">Later</h2>
+  <p>Check the installation, resume or reconfigure the setup, or remove everything:</p>
+  <div class="command"><pre><code>mistral-review doctor</code></pre></div>
+  <div class="command"><pre><code>mistral-review setup</code></pre></div>
+  <div class="command"><pre><code>mistral-review uninstall</code></pre></div>
+  <ul class="ticks">
+    <li>Credential cleanup: the temporary provisioning key can be revoked in the Mistral console — runtime does not depend on it. Later management commands may need a new key.</li>
+    <li>Local state lives in <code>~/.mistral-review</code> (<code>credentials.json</code>, mode 0600).</li>
+  </ul>
+</section>
+{{end}}
+
+{{if eq .State "error"}}
+<div class="page-head">
+  <h1>{{.Noun}} stopped</h1>
+  <p class="page-head__lede">The installer stopped before finishing. Nothing is lost: the {{.Kind}} stays resumable on this computer.</p>
+</div>
+<div class="notice notice--error" role="alert">
+  <p class="notice__title">{{if .Final.Aborted}}{{.Noun}} aborted{{else}}The {{.Kind}} failed{{end}}</p>
+  <p>{{.Final.Message}}</p>
+</div>
+<section class="card" aria-labelledby="error-resume">
+  <h2 class="card__title" id="error-resume">Resume the {{.Kind}}</h2>
+  <p>Rerun the same command. Completed steps are skipped; a step that may have reached a remote service before stopping fires a duplicate guard that asks before retrying, so nothing is created twice silently.</p>
+  <div class="command"><pre><code>{{.ResumeCommand}}</code></pre></div>
+  <p>To see what already exists without changing anything, run <code>mistral-review doctor</code> (read-only).</p>
+</section>
+{{end}}
+
+{{if .Final}}
+<section class="card card--cream" aria-labelledby="close-heading">
+  <h2 class="card__title" id="close-heading">Close the assistant</h2>
+  <p>The run is over. This local page stops being served shortly on its own and the installer exits by itself; what you have read stays available in this tab. You can also close the assistant now.</p>
+  <form method="post" action="/api/close" class="form">
     <input type="hidden" name="token" value="{{.Token}}">
-    <button type="submit">Abort setup</button>
+    <div class="form__actions">
+      <button class="btn btn--secondary" type="submit">Close the assistant now</button>
+    </div>
   </form>
 </section>
+{{end}}
+
+{{if or (eq .State "prompt") (eq .State "waiting")}}
+<details class="disclosure">
+  <summary class="disclosure__summary">About this setup: credentials and costs</summary>
+  <div class="disclosure__body">
+    <div class="notice notice--info">
+      <p class="notice__title">Two sign-ins, two different jobs</p>
+      <p>Your <code>mistral login</code> session identifies the organization and workspace and deploys the worker. A temporary API key authorizes the provisioning calls only. Runtime credentials are separate: the worker uses the GitHub App credentials inside your Mistral workspace. No key is ever sent to this page or to any website.</p>
+    </div>
+    <div class="notice notice--cost">
+      <p class="notice__title">Costs</p>
+      <p>Setup creates resources in your Mistral workspace; runtime usage may be billed to that workspace. Automatic reviews are opt-in.</p>
+    </div>
+  </div>
+</details>
+{{end}}
+
+<details class="logs">
+  <summary class="logs__summary">Diagnostics log <span class="logs__count">{{.LogCount}} lines</span></summary>
+  <div class="logs__body">
+    <p class="logs__note">Credential values are redacted before display. This log is diagnostics, not the primary UI.</p>
+{{if .Log}}    <pre class="logs__pre" tabindex="0">{{range .Log}}{{.}}
+{{end}}</pre>
+{{else}}    <p class="logs__note">No log lines yet.</p>
+{{end}}  </div>
+</details>
+
+{{if or (eq .State "prompt") (eq .State "waiting")}}
+<section class="card card--cream" aria-labelledby="stop-heading">
+  <h2 class="card__title" id="stop-heading">Stop the {{.Kind}}</h2>
+  <p>Abort the running {{.Kind}}. The current step stops and stays resumable: rerun <code>{{.ResumeCommand}}</code> and completed steps are skipped.</p>
+  <form method="post" action="/api/abort" class="form">
+    <input type="hidden" name="token" value="{{.Token}}">
+    {{if .Pending}}<input type="hidden" name="prompt_id" value="{{.Pending.ID}}">{{end}}
+    <div class="form__actions">
+      <button class="btn btn--danger" type="submit">Abort {{.Kind}}</button>
+    </div>
+  </form>
+</section>
+{{end}}
 </main>
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <p>Served by the installer on your loopback interface only ({{.BaseURL}}). No credential is displayed on this page or sent to any website: the installer talks directly to api.github.com and api.mistral.ai from your machine.</p>
+    <p class="footer__meta">Mistral Review · local {{.Kind}} assistant</p>
+  </div>
+</footer>
 </body>
 </html>

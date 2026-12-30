@@ -73,6 +73,16 @@ type Resources struct {
 
 	DeploymentName        string `json:"deploymentName,omitempty"`
 	DeploymentPreexisting bool   `json:"deploymentPreexisting,omitempty"`
+	// DeploymentID is the stable deployment identifier read back from the
+	// deployments API after a successful deploy (issue #13). It is the
+	// authoritative handle for reconciliation: names can be renamed, IDs
+	// cannot. Empty when the API could not be read (legacy or degraded
+	// installs) — never guessed.
+	DeploymentID string `json:"deploymentId,omitempty"`
+	// DeploymentWorkspaceID is the stable workspace identifier the worker
+	// deployment actually lives in, taken from the deploy tool's mistral.json
+	// deployment block or the deployments API. Empty when unverified.
+	DeploymentWorkspaceID string `json:"deploymentWorkspaceId,omitempty"`
 	// DeploymentBlock is the complete, real `deployment` block read back from
 	// the deployed mistral.json after a successful deploy. It is persisted
 	// here — outside the release work directory, which a future update
@@ -101,6 +111,19 @@ type State struct {
 	// budgets, Mistral target names). Credential values never appear here.
 	Config    map[string]any `json:"config,omitempty"`
 	Resources Resources      `json:"resources"`
+
+	// OrganizationID and WorkspaceID are the CONFIRMED stable identifiers of
+	// the billed Mistral target (issues #11/#13). They are recorded only when
+	// verified against a live source (the CLI context JSON, the deployments
+	// API workspace_id, or the deploy tool's mistral.json deployment block);
+	// display names alone never populate them. WorkspaceID is the workspace
+	// the provisioning API key is confirmed to act in AND the worker is
+	// confirmed to run in — the automatic secrets provisioning (issue #12)
+	// reads it to address PUT /v1/secrets/workspaces/{workspace_id}/{name}.
+	// Empty on legacy name-only state: consumers must treat it as unverified
+	// and fall back safely, never guess it.
+	OrganizationID string `json:"organizationId,omitempty"`
+	WorkspaceID    string `json:"workspaceId,omitempty"`
 }
 
 // Credentials holds the GitHub App credentials returned by the manifest code

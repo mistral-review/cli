@@ -17,6 +17,7 @@ import (
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/mistralapi"
 	"github.com/mistral-review/cli/internal/preflight"
+	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
 )
@@ -213,7 +214,145 @@ func Run(ctx context.Context, deps Deps) *Report {
 			add("bot login", StatusOK, wantLogin, "")
 		}
 	}
+
+	// --- Workspace secrets inventory (issue #12) ----------------------------
+	// Read-only view of the per-install namespaced secret metadata. Ownership
+	// is claimed ONLY for records that pass per-record validation (namespace,
+	// key/name, expected env, workspace ID and metadata coherence — see
+	// ClassifyOwnership). Legacy, mismatched, malformed or unverifiable
+	// records are reported as ambiguous without echoing their content and are
+	// never counted as owned. No value is ever displayed.
+	if meta, metaErr := provision.ReadWorkspaceSecretMetadata(st.Config); metaErr != nil {
+		add("workspace secrets", StatusFail, "workspace secret metadata is corrupted: "+firstLine(metaErr.Error()), "reconcile the state file explicitly before rerunning setup")
+	} else if meta.Namespace == "" && len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil {
+		// No workspace secret metadata at all: either a legacy manual
+		// install or a setup that has not reached the secrets step yet.
+		if st.Resources.DeploymentName != "" {
+			add("workspace secrets", StatusWarn, "no automatic workspace secret metadata recorded (legacy manual install or secrets step not yet run)", "rerun `mistral-review setup` to provision secrets automatically with a per-install namespace")
+		}
+	} else {
+		class := ClassifyOwnership(meta, st.WorkspaceID, st.Resources.DeploymentName)
+		if class.Namespace == "" {
+			// Legacy fixed-prefix metadata (or an invalid namespace, which
+			// ClassifyOwnership withholds): no record is claimable and no
+			// record content is displayed.
+			bindingNote := ""
+			if meta.Binding != nil {
+				bindingNote = ", binding record present"
+			}
+			if meta.BindingIntent != nil {
+				bindingNote += ", binding intent present"
+			}
+			add("workspace secrets", StatusWarn, fmt.Sprintf("legacy workspace-secret metadata without a valid per-install namespace (%d operation record(s), %d write intent(s)%s); no record is claimed as owned and no record content is displayed", len(meta.Operations), len(meta.WriteIntents), bindingNote), "reconcile the fixed-prefix secrets and bindings in Studio > Secrets Manager / Deployments and migrate the state explicitly")
+		} else {
+			switch {
+			case len(class.Owned) > 0:
+				created, updated := 0, 0
+				for _, owned := range class.Owned {
+					if owned.Kind == provision.SecretOpUpdated {
+						updated++
+					} else {
+						created++
+					}
+				}
+				// The full namespace is displayed (it is deliberately not a
+				// secret); it is never sliced, so short or malformed
+				// namespaces cannot panic or be misread.
+				add("workspace secrets", StatusOK, fmt.Sprintf("per-install namespace %s recorded; %d owned secret record(s) passed per-record validation (%d created, %d updated)", class.Namespace, len(class.Owned), created, updated), "")
+			case len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil:
+				add("workspace secrets", StatusWarn, fmt.Sprintf("per-install namespace %s is recorded but no secret operation is recorded yet", class.Namespace), "rerun `mistral-review setup` to complete the secrets step")
+			}
+			if n := RejectedTotal(class.RejectedOperations); n > 0 {
+				add("workspace secrets", StatusWarn, fmt.Sprintf("%d operation record(s) failed ownership validation (%s); not claimed as owned and their content is withheld", n, DescribeRejections(class.RejectedOperations)), "verify the exact names in Studio > Secrets Manager and reconcile the state explicitly; no deletion is suggested for unvalidated records")
+			}
+			// Coherent write intents are described by status only; they are
+			// never ownership records. Rejected intents are counted without
+			// content.
+			for _, status := range []provision.WorkspaceSecretIntentStatus{provision.SecretIntentUncertain, provision.SecretIntentInProgress, provision.SecretIntentRejected} {
+				if count := class.IntentCounts[status]; count > 0 {
+					switch status {
+					case provision.SecretIntentRejected:
+						add("workspace secrets", StatusWarn, fmt.Sprintf("%d rejected write intent(s): the API definitely refused; not owned", count), "fix the cause (e.g. Developer workspace role) and rerun setup")
+					default:
+						add("workspace secrets", StatusWarn, fmt.Sprintf("%d %s write intent(s): a previous PUT may have applied; not marked owned", count, status), "verify the exact secret names in Studio > Secrets Manager, then rerun setup to reconcile explicitly")
+					}
+				}
+			}
+			if n := RejectedTotal(class.RejectedIntents); n > 0 {
+				add("workspace secrets", StatusWarn, fmt.Sprintf("%d write intent record(s) failed coherence validation (%s); not claimed and their content is withheld", n, DescribeRejections(class.RejectedIntents)), "verify the current secrets in Studio > Secrets Manager and reconcile the state explicitly")
+			}
+			// Binding record status, gated on coherence validation.
+			switch {
+			case class.Binding.Rejection != "":
+				add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding record failed coherence validation (%s); not claimed and its content is withheld", class.Binding.Rejection), "verify the deployment bindings in Studio > Deployments and reconcile the state explicitly")
+			case class.Binding.Present && class.Binding.Verified:
+				add("workspace secret bindings", StatusOK, fmt.Sprintf("verified binding record for deployment %q (%d env vars); namespace, workspace and deployment coherence validated", st.Resources.DeploymentName, len(meta.Binding.EnvVars)), "")
+			case class.Binding.Present:
+				add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding record for deployment %q is NOT verified", st.Resources.DeploymentName), "reconcile the deployment bindings in Studio > Deployments")
+			}
+			if class.BindingIntent.Present {
+				if class.BindingIntent.Coherent {
+					add("workspace secret bindings", StatusWarn, fmt.Sprintf("ambiguous binding intent (status %s) for the recorded deployment: a previous PATCH may have applied", class.BindingIntent.Status), "verify the deployment bindings in Studio, then rerun setup to reconcile explicitly")
+				} else {
+					add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding intent record failed coherence validation (%s); not claimed and its content is withheld", class.BindingIntent.Rejection), "verify the deployment bindings in Studio > Deployments and reconcile the state explicitly")
+				}
+			}
+		}
+	}
+
+	// --- Target and deployment identity (issues #11/#13) ---------------------
+	// Recorded stable IDs vs the live CLI target and the API key workspace.
+	// Read-only: one CLI context read and at most one GET to the
+	// deployments list. Unverifiable sources produce WARN notes, never
+	// failures and never guesses.
+	recOrgName, recWsName := answerString(st, "organization"), answerString(st, "workspace")
+	switch {
+	case st.WorkspaceID != "":
+		add("target identity", StatusOK, "confirmed workspace id "+st.WorkspaceID+" recorded (organization id "+st.OrganizationID+")", "")
+	case recWsName != "":
+		add("target identity", StatusWarn, "target recorded by display name only ("+recWsName+"): no stable workspace ID, so a rename cannot be detected automatically", "rerun `mistral-review setup` to migrate the target to stable IDs (completed steps are preserved)")
+	}
+	if st.WorkspaceID != "" && deps.Mistral != nil && deps.Mistral.APIKey != "" {
+		keyID, err := deps.Mistral.KeyWorkspaceID(ctx)
+		switch {
+		case err == nil && keyID != "" && keyID != st.WorkspaceID:
+			add("target identity", StatusFail, "MISTRAL_API_KEY now acts in workspace id "+keyID+" but the installation is recorded in workspace id "+st.WorkspaceID, "restore the original key, or rerun setup to re-confirm the target explicitly")
+		case err == nil && keyID == st.WorkspaceID:
+			add("target identity", StatusOK, "MISTRAL_API_KEY still acts in the recorded workspace id "+keyID, "")
+		case err == nil:
+			add("target identity", StatusWarn, "the deployments API returned no workspace_id; the key workspace is unverified", "check the key in Mistral Console")
+		default:
+			add("target identity", StatusWarn, "the key workspace could not be verified: "+firstLine(err.Error()), "check MISTRAL_API_KEY and the network")
+		}
+	}
+	if recWsName != "" || recOrgName != "" {
+		if t, err := preflight.MistralTarget(deps.Runner); err == nil && t != nil {
+			if recWsName != "" && t.WorkspaceName != "" && t.WorkspaceName != recWsName {
+				add("target identity", StatusWarn, "the current CLI target workspace is "+t.WorkspaceName+" but the recorded target is "+recWsName+" (renamed or switched context)", "rerun `mistral-review setup` to re-confirm the target explicitly")
+			}
+			if recOrgName != "" && t.OrganizationName != "" && t.OrganizationName != recOrgName {
+				add("target identity", StatusWarn, "the current CLI target organization is "+t.OrganizationName+" but the recorded organization is "+recOrgName, "rerun `mistral-review setup` to re-confirm the target explicitly")
+			}
+		}
+	}
+	switch {
+	case st.Resources.DeploymentID != "":
+		add("deployment identity", StatusOK, "deployment "+st.Resources.DeploymentName+" recorded with stable id "+st.Resources.DeploymentID, "")
+	case st.Resources.DeploymentName != "":
+		add("deployment identity", StatusWarn, "deployment "+st.Resources.DeploymentName+" recorded by name only (no stable id)", "rerun setup with a reachable deployments API to record the stable ID automatically")
+	}
 	return r
+}
+
+// answerString reads one string answer from the persisted config
+// defensively (the answers are stored as a JSON object on disk).
+func answerString(st *state.State, key string) string {
+	answers, ok := st.Config["answers"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	s, _ := answers[key].(string)
+	return s
 }
 
 // Write renders the report as text. It contains no secret values by

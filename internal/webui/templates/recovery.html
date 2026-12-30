@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Submission not accepted — Mistral Review</title>
+<link rel="stylesheet" href="/assets/setup.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <p class="brand">
+      <img class="brand__logo" src="/assets/art/logo.svg" alt="" width="32" height="32">
+      <span class="brand__name">Mistral Review</span>
+    </p>
+    <p class="topbar__meta">
+      <span class="badge badge--local">On this computer</span>
+      <code class="topbar__url">{{.BaseURL}}</code>
+    </p>
+  </div>
+</header>
+<main id="main" class="wrap main">
+<section class="card" aria-labelledby="recovery-heading">
+  <h1 class="card__title" id="recovery-heading">Submission not accepted</h1>
+{{if eq .Reason "bad_token"}}
+  <div class="notice notice--error" role="alert">
+    <p class="notice__title">This submission could not be verified.</p>
+    <p>The security token was missing or incorrect. This can happen if the page was open for a long time, or if the request did not come from the setup assistant. No action was taken.</p>
+  </div>
+{{else if eq .Reason "bad_origin"}}
+  <div class="notice notice--error" role="alert">
+    <p class="notice__title">This submission came from an unexpected origin.</p>
+    <p>For your protection, the setup assistant only accepts submissions from its own page. Please use the assistant page directly. No action was taken.</p>
+  </div>
+{{else if eq .Reason "stale_prompt"}}
+  <div class="notice notice--warning" role="alert">
+    <p class="notice__title">This form is no longer current.</p>
+    <p>The step you tried to answer has already moved on. This can happen with a double click, a second tab, or after using the browser back button. No action was taken.</p>
+  </div>
+{{else if eq .Reason "no_prompt"}}
+  <div class="notice notice--warning" role="alert">
+    <p class="notice__title">No step is waiting for input right now.</p>
+    <p>The installer may have moved on, or the setup may have finished. No action was taken.</p>
+  </div>
+{{else if eq .Reason "bad_answer"}}
+  <div class="notice notice--error" role="alert">
+    <p class="notice__title">This submission was incomplete.</p>
+    <p>The form was missing required fields or carried an unexpected answer. No action was taken: the current step is still waiting. Return to the assistant and use the form shown on the page.</p>
+  </div>
+{{else if eq .Reason "not_final"}}
+  <div class="notice notice--warning" role="alert">
+    <p class="notice__title">The {{.Kind}} is still running.</p>
+    <p>The assistant can only be closed from its final page, once the {{.Kind}} has finished or stopped. No action was taken.</p>
+  </div>
+{{else}}
+  <div class="notice notice--error" role="alert">
+    <p class="notice__title">The submission could not be processed.</p>
+    <p>Please go back to the setup assistant and try again. No action was taken.</p>
+  </div>
+{{end}}
+  <p class="form__actions"><a class="btn btn--primary" href="/">Return to the setup assistant</a></p>
+</section>
+<p class="status-line__hint">Served locally by the Mistral Review installer on your loopback interface only ({{.BaseURL}}). No credential or personal data is displayed on this page.</p>
+</main>
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <p class="footer__meta">Mistral Review · local setup assistant</p>
+  </div>
+</footer>
+</body>
+</html>

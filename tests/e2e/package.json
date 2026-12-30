@@ -1,0 +1,21 @@
+{
+  "name": "mistral-review-cli-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "description": "Loopback-only process and browser journeys for the mistral-review CLI",
+  "scripts": {
+    "build:dist": "node ./scripts/build-dist.mjs",
+    "test": "playwright test",
+    "test:browser": "playwright test --project=chromium --project=webkit",
+    "test:terminal": "playwright test --project=terminal",
+    "test:release": "playwright test --project=release"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  },
+  "engines": {
+    "node": ">=22.17"
+  }
+}

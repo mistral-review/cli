@@ -214,12 +214,30 @@ type fakeServices struct {
 	webhookSecretLeak bool // echo the secret in error bodies (redaction test)
 	deployCalls       []deployCall
 
-	deploymentGetFails bool     // GET deployment returns 500
-	deploymentGetBody  string   // override GET deployment response body
-	eventsResponses    []string // GET trigger events bodies, served in order (last repeats)
-	eventsCalls        int
-	eventsFail         bool // GET trigger events returns 500
-	releaseAbsent      bool // release server returns 404 for every asset (worker release not published)
+	deploymentGetFails bool   // GET deployment returns 500
+	deploymentGetBody  string // override GET deployment response body
+	// deploymentSecrets tracks the current spec.secrets list of the fake
+	// deployment, updated by PATCH and returned by GET, so the automatic
+	// secrets provisioning (issue #12) can run its read-merge-write and
+	// post-PATCH verification against a stateful fake.
+	deploymentSecrets           []json.RawMessage
+	deploymentPatched           bool
+	deploymentExists            bool
+	deploymentID                string
+	deploymentWorkspaceID       string
+	deploymentActive            bool
+	deploymentWorkerCount       int
+	deploymentActiveWorkerCount int
+	deploymentStatusObject      bool
+	deploymentStopped           bool
+	deploymentPhase             string
+	deploymentListBody          string
+	deploymentListStatus        int
+	secretPuts                  []string // recorded PUT /v1/secrets/workspaces/... names
+	eventsResponses             []string // GET trigger events bodies, served in order (last repeats)
+	eventsCalls                 int
+	eventsFail                  bool // GET trigger events returns 500
+	releaseAbsent               bool // release server returns 404 for every asset (worker release not published)
 }
 
 type deployCall struct {
@@ -254,8 +272,11 @@ func buildArchive(t *testing.T, files map[string]string) []byte {
 func newFakeServices(t *testing.T) *fakeServices {
 	t.Helper()
 	fs := &fakeServices{
-		counts: map[string]int{},
-		bodies: map[string][]map[string]any{},
+		counts:       map[string]int{},
+		bodies:       map[string][]map[string]any{},
+		deploymentID: "dep-1", deploymentWorkspaceID: "ws-1",
+		deploymentActive: true, deploymentWorkerCount: 1, deploymentActiveWorkerCount: 1,
+		deploymentStatusObject: true, deploymentPhase: "active", deploymentListStatus: http.StatusOK,
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -319,7 +340,15 @@ func newFakeServices(t *testing.T) *fakeServices {
 		record("mistral.triggers", r)
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	iMux.HandleFunc("/v1/workflows/deployments", fs.serveDeploymentList)
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
+		// Read the body upfront so the PATCH handler can inspect it after
+		// record() consumes the original reader.
+		var bodyBytes []byte
+		if r.Body != nil {
+			bodyBytes, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		}
 		record("mistral.deployment."+r.Method, r)
 		fs.mu.Lock()
 		getFails := fs.deploymentGetFails
@@ -335,9 +364,47 @@ func newFakeServices(t *testing.T) *fakeServices {
 				fmt.Fprint(w, getBody)
 				return
 			}
-			fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret"}]}}`)
+			fs.mu.Lock()
+			secrets := fs.deploymentSecrets
+			fs.mu.Unlock()
+			if secrets == nil {
+				secrets = []json.RawMessage{json.RawMessage(`{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret"}`)}
+			}
+			body, _ := json.Marshal(fs.deploymentDetailView(secrets))
+			fmt.Fprint(w, string(body))
 			return
 		}
+		if r.Method == http.MethodPatch {
+			// Record the PATCHed bindings so a post-PATCH GET read-back
+			// returns them (the automatic secrets flow verifies the result).
+			var payload struct {
+				Spec struct {
+					Secrets []json.RawMessage `json:"secrets"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal(bodyBytes, &payload); err == nil && payload.Spec.Secrets != nil {
+				fs.mu.Lock()
+				fs.deploymentSecrets = payload.Spec.Secrets
+				fs.deploymentPatched = true
+				fs.mu.Unlock()
+			}
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	})
+	// Fake workspace secrets PUT endpoint (issue #12): record the secret
+	// name and return success. The value is never echoed back.
+	iMux.HandleFunc("/v1/secrets/workspaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		record("mistral.secretPut", r)
+		fs.mu.Lock()
+		fs.secretPuts = append(fs.secretPuts, r.URL.Path)
+		fs.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `{}`)
 	})
 	iMux.HandleFunc("/v1/triggers/tr-1/events", func(w http.ResponseWriter, r *http.Request) {
@@ -350,7 +417,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 		} else if len(fs.eventsResponses) > 0 {
 			body = fs.eventsResponses[len(fs.eventsResponses)-1]
 		} else {
-			body = `[]`
+			body = `{"data": []}`
 		}
 		fs.eventsCalls++
 		fs.mu.Unlock()
@@ -396,6 +463,88 @@ func newFakeServices(t *testing.T) *fakeServices {
 	fs.releaseSrv = httptest.NewServer(rMux)
 	t.Cleanup(fs.releaseSrv.Close)
 	return fs
+}
+
+func (fs *fakeServices) serveDeploymentList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	status := fs.deploymentListStatus
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"error":"boom"}`)
+		return
+	}
+	if fs.deploymentListBody != "" {
+		fmt.Fprint(w, fs.deploymentListBody)
+		return
+	}
+	deployments := []any{}
+	if fs.deploymentExists {
+		deployments = append(deployments, fs.deploymentViewLocked())
+	}
+	out, _ := json.Marshal(map[string]any{
+		"deployments":  deployments,
+		"next_cursor":  nil,
+		"workspace_id": fs.deploymentWorkspaceID,
+	})
+	fmt.Fprint(w, string(out))
+}
+
+func (fs *fakeServices) deploymentViewLocked() map[string]any {
+	phase := fs.deploymentPhase
+	if phase == "" {
+		if fs.deploymentActive {
+			phase = "active"
+		} else {
+			phase = "inactive"
+		}
+	}
+	// Documented DeploymentResponse shape: the managed service state lives
+	// under "managed" — managed.status is the observed-state object and
+	// managed.stopped is its sibling flag. There is no top-level status or
+	// spec, and no item-level workspace_id (the list envelope carries it).
+	managed := map[string]any{
+		"service_id": "svc-1",
+		"name":       "mistral-review-worker",
+		"spec":       map[string]any{"type": "workflows_worker"},
+		"stopped":    fs.deploymentStopped,
+	}
+	if fs.deploymentStatusObject {
+		managed["status"] = map[string]any{"phase": phase}
+	}
+	return map[string]any{
+		"id":                  fs.deploymentID,
+		"name":                "mistral-review-worker",
+		"created_at":          "2026-01-01T00:00:00Z",
+		"updated_at":          "2026-01-01T00:00:00Z",
+		"last_heartbeat":      "2026-01-01T00:00:00Z",
+		"is_active":           fs.deploymentActive,
+		"worker_count":        fs.deploymentWorkerCount,
+		"active_worker_count": fs.deploymentActiveWorkerCount,
+		"managed":             managed,
+	}
+}
+
+func (fs *fakeServices) deploymentDetailView(secrets []json.RawMessage) map[string]any {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	view := fs.deploymentViewLocked()
+	// Documented DeploymentDetailResponse shape: the bindings read back on
+	// GET live at managed.spec.secrets.
+	if managed, ok := view["managed"].(map[string]any); ok {
+		if spec, ok := managed["spec"].(map[string]any); ok {
+			spec["secrets"] = secrets
+		}
+	}
+	view["workers"] = []any{}
+	return view
 }
 
 func (fs *fakeServices) count(key string) int {
@@ -494,6 +643,9 @@ func newHarness(t *testing.T) *harness {
 			fs.deployCalls = append(fs.deployCalls, deployCall{workDir: workDir, org: org, workspace: workspace, fromDisk: fromDisk})
 			fs.mu.Unlock()
 			writeFakeDeploymentBlock(t, workDir)
+			fs.mu.Lock()
+			fs.deploymentExists = true
+			fs.mu.Unlock()
 			return "mistral-review-worker", nil
 		},
 		UI:      ui,
@@ -616,20 +768,35 @@ func TestSetupHappyPath(t *testing.T) {
 	}
 	assertNoSecretsAnywhere(t, h, "wh-secret", "cs-secret", string(h.fs.pemPEM), "test-mistral-key")
 
-	// The manual steps were surfaced (Studio secrets + app installation).
+	// The app-installation manual step remains, while secrets use the
+	// verified automatic path with namespaced PUTs and a stable-ID record.
 	joined := strings.Join(h.ui.manuals, " | ")
-	if !strings.Contains(joined, "workspace secrets") || !strings.Contains(joined, "Install the GitHub App") {
-		t.Errorf("manual steps not surfaced: %v", h.ui.manuals)
+	if !strings.Contains(joined, "Install the GitHub App") {
+		t.Errorf("app installation manual step not surfaced: %v", h.ui.manuals)
 	}
-	// The values transmitted to the worker (via the Studio secrets the user
-	// creates) must be the explicit fail-closed allowlists, never empty.
-	for _, want := range []string{
-		`- mistral-review-allowed-repositories = "octocat/hello"`,
-		`- mistral-review-allowed-trigger-authors = "octocat"`,
-		"ALLOWED_REPOSITORIES and ALLOWED_TRIGGER_AUTHORS are mandatory",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("secrets instructions missing %q", want)
+	if len(h.fs.secretPuts) == 0 {
+		t.Fatal("automatic setup sent no workspace-secret PUTs")
+	}
+	metadata, err := ReadWorkspaceSecretMetadata(st.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Binding == nil || !metadata.Binding.Verified || metadata.Binding.DeploymentID != "dep-1" {
+		t.Errorf("automatic binding was not verified against the stable deployment ID: %+v", metadata.Binding)
+	}
+	for _, envVar := range []string{"ALLOWED_REPOSITORIES", "ALLOWED_TRIGGER_AUTHORS"} {
+		name, nameErr := mistralapi.WorkspaceSecretName(metadata.Namespace, envVar)
+		if nameErr != nil {
+			t.Fatal(nameErr)
+		}
+		found := false
+		for _, path := range h.fs.secretPuts {
+			if strings.HasSuffix(path, "/"+name) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("automatic PUT for %s (%s) was not observed", envVar, name)
 		}
 	}
 	// Mentions displayed in the summary.
@@ -1019,11 +1186,11 @@ func TestUpdatePreservesInstallation(t *testing.T) {
 			t.Errorf("update re-created %s: count = %d", key, got)
 		}
 	}
-	// The worker was redeployed on the same target.
+	// The worker was redeployed on the same confirmed stable target IDs.
 	if len(h.fs.deployCalls) != 2 {
 		t.Fatalf("deploy calls = %d, want 2", len(h.fs.deployCalls))
 	}
-	if h.fs.deployCalls[1].org != "My Org" || h.fs.deployCalls[1].workspace != "Default Workspace" {
+	if h.fs.deployCalls[1].org != "org-1" || h.fs.deployCalls[1].workspace != "ws-1" {
 		t.Errorf("update changed target: %+v", h.fs.deployCalls[1])
 	}
 	// The new release was fetched and recorded.
@@ -1112,15 +1279,26 @@ func TestAllowAllTransmitsWildcardOnlyOnExplicitChoice(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 
-	// The values handed to the user for the Studio secrets are the wildcard.
-	joined := strings.Join(h.ui.manuals, " | ")
-	for _, want := range []string{
-		`- mistral-review-allowed-repositories = "*"`,
-		`- mistral-review-allowed-trigger-authors = "*"`,
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("secrets instructions missing %q", want)
+	// The automatic PUT values, not merely the displayed instructions, must
+	// carry the explicit wildcard for both allowlists.
+	h.fs.mu.Lock()
+	putBodies := append([]map[string]any(nil), h.fs.bodies["mistral.secretPut"]...)
+	putPaths := append([]string(nil), h.fs.secretPuts...)
+	h.fs.mu.Unlock()
+	wildcard := map[string]bool{}
+	for i, path := range putPaths {
+		if i >= len(putBodies) || putBodies[i]["value"] != "*" {
+			continue
 		}
+		if strings.HasSuffix(path, "-allowed-repositories") {
+			wildcard["repositories"] = true
+		}
+		if strings.HasSuffix(path, "-allowed-trigger-authors") {
+			wildcard["authors"] = true
+		}
+	}
+	if !wildcard["repositories"] || !wildcard["authors"] {
+		t.Errorf("automatic allowlist PUTs did not preserve both explicit wildcards: paths=%v wildcard=%v", putPaths, wildcard)
 	}
 	// The explanations of the global authorization were shown.
 	out := h.ui.allOutput()
@@ -1326,8 +1504,9 @@ func TestUpdateSameVersionRedeploysIdempotently(t *testing.T) {
 
 func TestRedeployPreservesPreexistingFlag(t *testing.T) {
 	h := newHarness(t)
-	// First deploy: the user says the deployment PRE-EXISTED.
-	h.ui.confirmAnswers["Did this deploy CREATE"] = false
+	// The verified list shows the same stable deployment before the first
+	// deploy, so its origin is pre-existing without a name-only prompt.
+	h.fs.deploymentExists = true
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1387,7 +1566,7 @@ func TestSecretsNoPatchWhenGetFails(t *testing.T) {
 
 func TestSecretsNoPatchWhenListAbsent(t *testing.T) {
 	h := newHarness(t)
-	h.fs.deploymentGetBody = `{"name": "mistral-review-worker", "spec": {}}`
+	h.fs.deploymentGetBody = `{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "mistral-review-worker", "spec": {"type": "workflows_worker"}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1404,7 +1583,7 @@ func TestSecretsNoPatchWhenListAbsent(t *testing.T) {
 func TestSecretsRefusesIncoherentTargetName(t *testing.T) {
 	h := newHarness(t)
 	// The GET answers with a DIFFERENT deployment name.
-	h.fs.deploymentGetBody = `{"name": "someone-elses-deployment", "spec": {"secrets": []}}`
+	h.fs.deploymentGetBody = `{"id": "dep-1", "name": "someone-elses-deployment", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "someone-elses-deployment", "spec": {"type": "workflows_worker", "secrets": []}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	engine := h.newEngine(t)
 	err := h.runSetup(t, engine)
 	if err == nil || !strings.Contains(err.Error(), "incoherent target") {
@@ -1417,7 +1596,9 @@ func TestSecretsRefusesIncoherentTargetName(t *testing.T) {
 
 func TestSecretsPatchPreservesUnknownFields(t *testing.T) {
 	h := newHarness(t)
-	h.fs.deploymentGetBody = `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret", "extra": "keep-me"}]}}`
+	h.fs.deploymentSecrets = []json.RawMessage{
+		json.RawMessage(`{"env_var_name":"EXISTING_VAR","reference":"secret:workspace:existing-secret","extra":"keep-me"}`),
+	}
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1491,7 +1672,7 @@ func setupVerifyEngine(t *testing.T, h *harness) *Engine {
 func TestVerifyIgnoresPreExistingEvents(t *testing.T) {
 	h := newHarness(t)
 	// One old event exists before the test starts and nothing new arrives.
-	h.fs.eventsResponses = []string{`[{"id":"ev-old","status":"completed","created_at":"2025-01-01T00:00:00Z"}]`}
+	h.fs.eventsResponses = []string{`{"data": [{"event_id": "ev-old", "trigger_id": "tr-1", "source_id": "wh-1", "status": "TRIGGERED", "received_at": "2025-01-01T00:00:00Z"}]}`}
 	engine := setupVerifyEngine(t, h)
 	if err := engine.stepVerify(context.Background()); err != nil {
 		t.Fatalf("verify: %v", err)
@@ -1508,8 +1689,8 @@ func TestVerifyCountsOnlyNewEvents(t *testing.T) {
 	h := newHarness(t)
 	// Baseline empty; a new event appears on the first poll.
 	h.fs.eventsResponses = []string{
-		`[]`,
-		`[{"id":"ev-new","status":"completed","created_at":"2025-01-02T00:00:00Z"}]`,
+		`{"data": []}`,
+		`{"data": [{"event_id": "ev-new", "trigger_id": "tr-1", "source_id": "wh-1", "status": "TRIGGERED", "received_at": "2025-01-02T00:00:00Z"}]}`,
 	}
 	engine := setupVerifyEngine(t, h)
 	if err := engine.stepVerify(context.Background()); err != nil {
@@ -1567,3 +1748,157 @@ func assertNoSecretsAnywhere(t *testing.T, h *harness, secrets ...string) {
 }
 
 var _ = config.DefaultAnswers // keep import used if tests change
+
+// ---------------------------------------------------------------------------
+// Typed widget integration (issue #9): Select/MultiSelect in stepConfig
+// ---------------------------------------------------------------------------
+
+// fakeUIWithWidgets extends fakeUI with the optional typed widgets, proving
+// the engine type-asserts and uses them when available.
+type fakeUIWithWidgets struct {
+	*fakeUI
+	selectCalls      []string
+	multiSelectCalls []string
+	selectAnswers    map[string]string // title substring -> answer
+	multiAnswers     map[string][]string
+}
+
+func (f *fakeUIWithWidgets) Select(ctx context.Context, title string, options []string, defaultValue string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.selectCalls = append(f.selectCalls, title)
+	for sub, ans := range f.selectAnswers {
+		if strings.Contains(title, sub) {
+			return ans, nil
+		}
+	}
+	return defaultValue, nil
+}
+
+func (f *fakeUIWithWidgets) MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.multiSelectCalls = append(f.multiSelectCalls, title)
+	for sub, ans := range f.multiAnswers {
+		if strings.Contains(title, sub) {
+			return ans, nil
+		}
+	}
+	return defaults, nil
+}
+
+func TestStepConfigUsesTypedSelectWhenAvailable(t *testing.T) {
+	h := newHarness(t)
+	widgetUI := &fakeUIWithWidgets{
+		fakeUI: &fakeUI{
+			confirmAnswers: map[string]bool{
+				"automatic reviews on pull request": true, // opt in to reach the PR actions MultiSelect
+				"Customize review budgets":          false,
+			},
+			askAnswers: map[string]string{
+				"owner login":             "octocat",
+				"Repositories to review":  "octocat/hello",
+				"Allowed trigger authors": "octocat",
+			},
+			defaultConfirm: true,
+		},
+		selectAnswers: map[string]string{
+			"owner type":       "org",
+			"Reasoning effort": "high",
+		},
+		multiAnswers: map[string][]string{
+			"pull_request actions": {"opened", "reopened"},
+		},
+	}
+	h.deps.UI = widgetUI
+
+	engine := h.newEngine(t)
+	// Seed the Mistral target that the preflight step would have recorded:
+	// stepConfig validates it but does not collect it.
+	seedConfigTarget(t, engine, "my-org", "my-workspace")
+
+	// Run only the config step.
+	if err := engine.runStep(context.Background(), StepConfig, engine.stepConfig); err != nil {
+		t.Fatalf("stepConfig: %v\nUI output: %s", err, widgetUI.allOutput())
+	}
+
+	// The owner type Select must have been used (not a free-text Ask).
+	foundOwnerSelect := false
+	for _, call := range widgetUI.selectCalls {
+		if strings.Contains(call, "owner type") {
+			foundOwnerSelect = true
+		}
+	}
+	if !foundOwnerSelect {
+		t.Errorf("expected a Select call for owner type, got selectCalls=%v askCalls=%v", widgetUI.selectCalls, widgetUI.askCalls)
+	}
+	// The reasoning effort Select must have been used.
+	foundEffortSelect := false
+	for _, call := range widgetUI.selectCalls {
+		if strings.Contains(call, "Reasoning effort") {
+			foundEffortSelect = true
+		}
+	}
+	if !foundEffortSelect {
+		t.Errorf("expected a Select call for reasoning effort, got %v", widgetUI.selectCalls)
+	}
+	// The PR actions MultiSelect must have been used (auto reviews opted in).
+	foundPRMulti := false
+	for _, call := range widgetUI.multiSelectCalls {
+		if strings.Contains(call, "pull_request actions") {
+			foundPRMulti = true
+		}
+	}
+	if !foundPRMulti {
+		t.Errorf("expected a MultiSelect call for PR actions, got %v", widgetUI.multiSelectCalls)
+	}
+
+	// The answers must reflect the widget choices.
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answersRaw, ok := st.Config["answers"].(map[string]any)
+	if !ok {
+		t.Fatal("answers not persisted")
+	}
+	if answersRaw["ownerType"] != "org" {
+		t.Errorf("ownerType = %v, want org (from Select)", answersRaw["ownerType"])
+	}
+	if answersRaw["reasoningEffort"] != "high" {
+		t.Errorf("reasoningEffort = %v, want high (from Select)", answersRaw["reasoningEffort"])
+	}
+}
+
+func TestStepConfigFallsBackToAskWhenWidgetsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	// h.ui is a plain fakeUI without Select/MultiSelect: the engine must
+	// fall back to Ask with the same safe defaults.
+	engine := h.newEngine(t)
+	seedConfigTarget(t, engine, "my-org", "my-workspace")
+	if err := engine.runStep(context.Background(), StepConfig, engine.stepConfig); err != nil {
+		t.Fatalf("stepConfig: %v\nUI output: %s", err, h.ui.allOutput())
+	}
+
+	// The owner type must have been asked via Ask (free-text fallback).
+	foundOwnerAsk := false
+	for _, call := range h.ui.askCalls {
+		if strings.Contains(call, "owner type") {
+			foundOwnerAsk = true
+		}
+	}
+	if !foundOwnerAsk {
+		t.Errorf("expected an Ask fallback for owner type, got %v", h.ui.askCalls)
+	}
+}
+
+// seedConfigTarget records the Mistral target organization/workspace in the
+// engine's answers, simulating what the preflight step persists before
+// stepConfig runs. stepConfig validates these fields but does not collect
+// them itself.
+func seedConfigTarget(t *testing.T, engine *Engine, org, workspace string) {
+	t.Helper()
+	a := engine.answers()
+	a.Organization = org
+	a.Workspace = workspace
+}

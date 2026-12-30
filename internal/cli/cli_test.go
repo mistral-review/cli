@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +30,8 @@ import (
 	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
+	"github.com/mistral-review/cli/internal/terminalui"
+	"github.com/mistral-review/cli/internal/webui"
 )
 
 // syncBuffer is a goroutine-safe writer for capturing CLI output while the
@@ -84,12 +87,13 @@ func e2eArchive(t *testing.T) []byte {
 }
 
 type e2eServices struct {
-	mu     sync.Mutex
-	counts map[string]int
-	ghSrv  *httptest.Server
-	iSrv   *httptest.Server
-	relSrv *httptest.Server
-	pemPEM string
+	mu                sync.Mutex
+	counts            map[string]int
+	ghSrv             *httptest.Server
+	iSrv              *httptest.Server
+	relSrv            *httptest.Server
+	pemPEM            string
+	deploymentSecrets []json.RawMessage
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
@@ -133,17 +137,69 @@ func newE2EServices(t *testing.T) *e2eServices {
 		count("triggers")
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	// managedView returns the documented ManagedDeploymentResponse shape.
+	// PATCHed bindings are retained so a subsequent detail GET can verify the
+	// same read-back contract as the installed-process harness.
+	managedView := func() map[string]any {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		secrets := append([]json.RawMessage{}, s.deploymentSecrets...)
+		return map[string]any{
+			"service_id": "svc-1",
+			"name":       "mistral-review-worker",
+			"spec": map[string]any{
+				"type":    "workflows_worker",
+				"secrets": secrets,
+			},
+			"resources":  map[string]any{"replicas": 1},
+			"status":     map[string]any{"phase": "active"},
+			"created_at": "2026-01-01T00:00:00Z",
+			"updated_at": "2026-01-01T00:00:00Z",
+			"stopped":    false,
+		}
+	}
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		count("deployment." + r.Method)
-		if r.Method == http.MethodGet {
-			fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": []}}`)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  "dep-1",
+				"name":                "mistral-review-worker",
+				"created_at":          "2026-01-01T00:00:00Z",
+				"updated_at":          "2026-01-01T00:00:00Z",
+				"last_heartbeat":      "2026-01-01T00:00:00Z",
+				"is_active":           true,
+				"worker_count":        1,
+				"active_worker_count": 1,
+				"managed":             managedView(),
+				"workers":             []any{},
+			})
+		case http.MethodPatch:
+			var payload struct {
+				Spec struct {
+					Secrets []json.RawMessage `json:"secrets"`
+				} `json:"spec"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, "invalid deployment PATCH", http.StatusBadRequest)
+				return
+			}
+			secrets := payload.Spec.Secrets
+			if secrets == nil {
+				secrets = []json.RawMessage{}
+			}
+			s.mu.Lock()
+			s.deploymentSecrets = append([]json.RawMessage{}, secrets...)
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(managedView())
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
-		fmt.Fprint(w, `{}`)
 	})
 	iMux.HandleFunc("/v1/triggers/tr-1/events", func(w http.ResponseWriter, r *http.Request) {
 		count("events")
-		fmt.Fprint(w, `[]`)
+		fmt.Fprint(w, `{"data": []}`)
 	})
 	s.iSrv = httptest.NewServer(iMux)
 	t.Cleanup(s.iSrv.Close)
@@ -211,7 +267,18 @@ func TestSetupEndToEnd(t *testing.T) {
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
-	t.Setenv("MISTRAL_API_KEY", "test-key")
+	// Exercise the hidden-prompt key path: the key is "typed" (never echoed)
+	// and held in the process environment only. The leak assertions below
+	// then prove a PROMPTED key never reaches output or state through the
+	// whole engine. The env-var path is covered by
+	// TestStatusPageConcurrentWithEngine.
+	t.Setenv("MISTRAL_API_KEY", "")
+	t.Cleanup(func() { os.Unsetenv("MISTRAL_API_KEY") })
+	oldPrompt := promptHiddenKey
+	defer func() { promptHiddenKey = oldPrompt }()
+	promptHiddenKey = func(ctx context.Context, ui *terminalui.UI, prompt string) (string, error) {
+		return "test-key", nil
+	}
 
 	home := filepath.Join(t.TempDir(), "home")
 	stdout := &syncBuffer{}
@@ -500,3 +567,627 @@ var (
 	_ = github.NewClient
 	_ = json.Marshal
 )
+
+// ---------------------------------------------------------------------------
+// Issue #7 lifecycle: the final-page window of interactive web runs
+// ---------------------------------------------------------------------------
+
+// missingToolsRunner fails every tool lookup: preflight stops the setup
+// before any prompt or remote call.
+type missingToolsRunner struct{}
+
+func (missingToolsRunner) LookPath(file string) (string, error) { return "", fmt.Errorf("not found") }
+func (missingToolsRunner) Output(name string, args ...string) (string, error) {
+	return "", fmt.Errorf("not found")
+}
+
+// captureAssistant overrides the newAssistant seam: the created server gets
+// the given final-page window and is delivered on the returned channel.
+func captureAssistant(t *testing.T, grace, hardCap time.Duration) <-chan *webui.Server {
+	t.Helper()
+	old := newAssistant
+	t.Cleanup(func() { newAssistant = old })
+	ch := make(chan *webui.Server, 1)
+	newAssistant = func() (*webui.Server, error) {
+		s, err := webui.New()
+		if err != nil {
+			return nil, err
+		}
+		s.SetFinalWindow(grace, hardCap)
+		ch <- s
+		return s, nil
+	}
+	return ch
+}
+
+// visitingOpenFunc simulates the auto-opened browser: every loopback URL the
+// CLI opens is actually fetched, so the assistant records a visit before the
+// engine starts. Non-loopback URLs are never fetched (no external calls).
+func visitingOpenFunc(t *testing.T) func() func(string) error {
+	t.Helper()
+	return func() func(string) error {
+		return func(u string) error {
+			if !strings.HasPrefix(u, "http://127.0.0.1:") {
+				return nil
+			}
+			resp, err := http.Get(u)
+			if err != nil {
+				return err
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return nil
+		}
+	}
+}
+
+// seedCompletedState persists a state where every setup step is done: the
+// engine then skips all steps and Setup returns without any prompt.
+func seedCompletedState(t *testing.T, home string) {
+	t.Helper()
+	store := state.NewStore(home)
+	st := state.NewState(time.Now())
+	for _, id := range provision.SetupSteps {
+		st.Steps[id] = &state.StepRecord{Status: state.StatusDone, UpdatedAt: time.Now()}
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+}
+
+func waitForAssistantURL(t *testing.T, stdout *syncBuffer) string {
+	t.Helper()
+	re := regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if m := re.FindString(stdout.String()); m != "" {
+			return m
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("assistant URL never appeared\nstdout:\n%s", stdout.String())
+	return ""
+}
+
+// pollFinalPage fetches the home page until it renders the final state
+// (identified by the close form, which only exists after Finish).
+func pollFinalPage(t *testing.T, url, marker string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(url + "/")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			html := string(body)
+			if strings.Contains(html, marker) {
+				return html
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("final page (marker %q) never served on %s", marker, url)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestKeepAssistantForFinalPage proves the gating of the final-page window:
+// only a web run that a browser actually visited keeps the assistant alive
+// after the engine returns; terminal mode, runs no browser connected to and
+// already-interrupted runs exit without extra delay. stdin being a terminal
+// is deliberately not part of the signal.
+func TestKeepAssistantForFinalPage(t *testing.T) {
+	liveCtx := context.Background()
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name    string
+		uiMode  string
+		visited bool
+		ctx     context.Context
+		want    bool
+	}{
+		{"web run with a browser connected", "web", true, liveCtx, true},
+		{"web run no browser connected (automation)", "web", false, liveCtx, false},
+		{"web run already interrupted (Ctrl-C)", "web", true, cancelledCtx, false},
+		{"terminal mode keeps no window", "terminal", true, liveCtx, false},
+		{"terminal automation", "terminal", false, liveCtx, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := keepAssistantForFinalPage(tc.uiMode, tc.visited, tc.ctx); got != tc.want {
+				t.Errorf("keepAssistantForFinalPage(%q, visited=%v, ctx.Err=%v) = %v, want %v",
+					tc.uiMode, tc.visited, tc.ctx.Err() != nil, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSetupWebInteractiveServesFinalErrorPageThenExits drives a real web run
+// that fails fast (missing tools) with a browser actually connected (the
+// auto-open fetches the loopback page, and stdin is NOT a terminal — piped
+// automation style): the loopback assistant must stay up after the engine
+// returns, serve the error page with the resume instructions, and let the run
+// exit once the user closes the assistant — instead of killing the loopback
+// before the browser sees anything.
+func TestSetupWebInteractiveServesFinalErrorPageThenExits(t *testing.T) {
+	oldRunner, oldBrowser := newRunner, openBrowserFunc
+	t.Cleanup(func() { newRunner, openBrowserFunc = oldRunner, oldBrowser })
+	newRunner = func() preflight.Runner { return missingToolsRunner{} }
+	openBrowserFunc = visitingOpenFunc(t)
+	assistantCh := captureAssistant(t, time.Hour, time.Hour) // only the close click ends the window
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// The engine fails at preflight; the final error page is served while
+	// the run waits inside its bounded window.
+	html := pollFinalPage(t, assistant.URL(), "Setup stopped")
+	for _, want := range []string{
+		"Setup stopped",
+		"required tools are missing",
+		"Resume the setup",
+		"mistral-review setup",
+		`action="/api/close"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("error page missing %q", want)
+		}
+	}
+
+	// The run is still alive inside the final-page window.
+	select {
+	case code := <-done:
+		t.Fatalf("run exited early with code %d, want it to wait for the browser", code)
+	default:
+	}
+
+	// The user closes the assistant from the final page: the run exits 1.
+	resp, err := http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1 (setup failed)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the assistant was closed")
+	}
+	if !strings.Contains(stderr.String(), "Setup stopped") {
+		t.Error("stderr missing the setup-stopped report")
+	}
+}
+
+// TestSetupWebInteractiveServesFinalSuccessPageThenExits drives a real web
+// run whose steps are all already done (resume no-op) with a browser actually
+// connected: the assistant serves the completion page with its close form,
+// and the run exits 0 by itself when the bounded grace window after the first
+// serve elapses.
+func TestSetupWebInteractiveServesFinalSuccessPageThenExits(t *testing.T) {
+	oldBrowser := openBrowserFunc
+	t.Cleanup(func() { openBrowserFunc = oldBrowser })
+	openBrowserFunc = visitingOpenFunc(t)
+	// Leave enough scheduling headroom for the nonblocking alive check below
+	// on loaded -race runners; the automatic bounded exit is still asserted.
+	assistantCh := captureAssistant(t, time.Second, 5*time.Second)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedCompletedState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// Poll until the final page (close form) is served; that first serve
+	// starts the grace countdown.
+	html := pollFinalPage(t, assistant.URL(), `action="/api/close"`)
+	if !strings.Contains(html, "Setup complete") {
+		t.Error("final page missing the completion screen")
+	}
+	servedAt := time.Now()
+
+	// The run is still alive inside the window...
+	select {
+	case code := <-done:
+		t.Fatalf("run exited early with code %d, want it to wait for the browser", code)
+	default:
+	}
+
+	// ...and exits 0 by itself once the grace window elapses (bounded
+	// shutdown without any user click).
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the bounded window elapsed")
+	}
+	if elapsed := time.Since(servedAt); elapsed > 3*time.Second {
+		t.Errorf("run exited %v after the final page was served, want the ~1s grace window", elapsed)
+	}
+	if !strings.Contains(stdout.String(), "Setup finished") {
+		t.Error("stdout missing the setup-finished report")
+	}
+}
+
+// TestSetupWebAutomationExitsWithoutDelay proves the other side of the
+// gating: with a non-terminal stdin (automation, CI, pipes), a web run exits
+// as soon as the engine returns — no final-page window, no extra delay.
+func TestSetupWebAutomationExitsWithoutDelay(t *testing.T) {
+	// Long windows: if the gating wrongly entered the window, the run would
+	// block on them and the test would fail on the timeout below.
+	assistantCh := captureAssistant(t, time.Hour, time.Hour)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedCompletedState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web", "--no-browser"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("automation run did not exit promptly (final-page window wrongly entered?)")
+	}
+	if strings.Contains(stdout.String(), "stays available briefly") {
+		t.Error("automation run entered the interactive final-page window")
+	}
+	if !strings.Contains(stdout.String(), "Setup finished") {
+		t.Error("stdout missing the setup-finished report")
+	}
+
+	// The assistant was closed together with the run.
+	select {
+	case s := <-assistantCh:
+		closed := make(chan struct{})
+		go func() { s.WaitClosed(context.Background()); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Error("assistant still alive after the automation run exited")
+		}
+	default:
+		t.Error("assistant seam never used")
+	}
+}
+
+// TestSetupWebNoBrowserConnectedExitsWithoutDelay proves the hang fix on the
+// other side of the gating: even with a TERMINAL stdin (the old signal that
+// wrongly entered the final-page window), a web run that no browser ever
+// connected to exits as soon as the engine returns — it never waits out the
+// bounded window.
+func TestSetupWebNoBrowserConnectedExitsWithoutDelay(t *testing.T) {
+	oldStdin := stdinIsTerminal
+	t.Cleanup(func() { stdinIsTerminal = oldStdin })
+	stdinIsTerminal = func(io.Reader) bool { return true } // a TTY, but no browser
+	// Long windows: if the gating wrongly entered the window, the run would
+	// block on them and the test would fail on the timeout below.
+	assistantCh := captureAssistant(t, time.Hour, time.Hour)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedCompletedState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web", "--no-browser"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run without any browser connected did not exit promptly (final-page window wrongly entered?)")
+	}
+	if strings.Contains(stdout.String(), "stays available briefly") {
+		t.Error("run without a browser entered the interactive final-page window")
+	}
+
+	// The assistant was closed together with the run.
+	select {
+	case s := <-assistantCh:
+		if s.Visited() {
+			t.Error("assistant reports a visit although no browser connected")
+		}
+		closed := make(chan struct{})
+		go func() { s.WaitClosed(context.Background()); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Error("assistant still alive after the run exited")
+		}
+	default:
+		t.Error("assistant seam never used")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Update web mode: abort handler, accurate outcome, final-page lifecycle
+// ---------------------------------------------------------------------------
+
+// seedUpdateState persists a state that `mistral-review update` accepts: an
+// existing installation with a recorded deployment target block.
+func seedUpdateState(t *testing.T, home string) {
+	t.Helper()
+	store := state.NewStore(home)
+	st := state.NewState(time.Now())
+	st.Resources.GitHubAppID = 42
+	st.Resources.DeploymentName = "mistral-review-worker"
+	st.Resources.DeploymentBlock = json.RawMessage(`{"organizationId":"org-1","workspaceId":"ws-1","workflow":"mistral-review-worker"}`)
+	if err := store.Save(st); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+}
+
+// waitForStepStatus polls the persisted state until the step reaches the
+// wanted status.
+func waitForStepStatus(t *testing.T, home, id, want string) {
+	t.Helper()
+	store := state.NewStore(home)
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := store.Load()
+		if err == nil {
+			if rec := st.Steps[id]; rec != nil && rec.Status == want {
+				return
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("step %s never reached status %s", id, want)
+}
+
+// blockingRunner blocks the first tool lookup until released, so a test can
+// abort the run while the engine is mid-step.
+type blockingRunner struct {
+	release chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingRunner) LookPath(file string) (string, error) {
+	r.once.Do(func() { <-r.release })
+	return "", fmt.Errorf("not found")
+}
+func (r *blockingRunner) Output(name string, args ...string) (string, error) {
+	return "", fmt.Errorf("not found")
+}
+
+// TestUpdateWebServesFinalErrorPageThenExits drives `update --ui web` with no
+// existing installation: the engine refuses immediately, and because a browser
+// actually connected (auto-open visit, piped stdin) the assistant serves the
+// final error page with the UPDATE resume instructions until the user closes
+// it. It also proves the abort handler is installed (an idle abort is honored
+// instead of answering "no abort handler installed").
+func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
+	oldBrowser := openBrowserFunc
+	t.Cleanup(func() { openBrowserFunc = oldBrowser })
+	openBrowserFunc = visitingOpenFunc(t)
+	assistantCh := captureAssistant(t, time.Hour, time.Hour) // only the close click ends the window
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home") // empty: no existing installation
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// The final error page is served while the run waits inside its window.
+	html := pollFinalPage(t, assistant.URL(), "Update stopped")
+	for _, want := range []string{
+		"Update stopped",
+		"no existing installation",
+		"Resume the update",
+		"mistral-review update --release-version 0.1.1",
+		`action="/api/close"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("update error page missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"Setup stopped", "Resume the setup"} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("update error page shows setup copy %q", unwanted)
+		}
+	}
+
+	// The abort handler is installed: an idle abort (no prompt pending,
+	// empty identifier) is honored, not refused with "no abort handler".
+	resp, err := http.PostForm(assistant.URL()+"/api/abort", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "abort requested") {
+		t.Errorf("abort endpoint answered %q, want the honored-abort confirmation", body)
+	}
+
+	// The run is still alive inside the final-page window.
+	select {
+	case code := <-done:
+		t.Fatalf("run exited early with code %d, want it to wait for the browser", code)
+	default:
+	}
+
+	// The user closes the assistant from the final page: the run exits 1.
+	resp, err = http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1 (update failed)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the assistant was closed")
+	}
+	if !strings.Contains(stderr.String(), "Update stopped") {
+		t.Error("stderr missing the update-stopped report")
+	}
+	if !strings.Contains(stderr.String(), "Rerun `mistral-review update --release-version 0.1.1`") {
+		t.Error("stderr missing the update resume command")
+	}
+}
+
+// TestUpdateWebAbortCancelsRun proves the update abort button actually
+// cancels the run (the nil-handler bug): with the engine blocked mid-step,
+// an idle abort from the assistant page cancels the update context, the
+// engine unwinds as interrupted, the final page shows the aborted update with
+// its resume command, and closing the assistant exits the process non-zero.
+func TestUpdateWebAbortCancelsRun(t *testing.T) {
+	oldRunner, oldBrowser := newRunner, openBrowserFunc
+	t.Cleanup(func() { newRunner, openBrowserFunc = oldRunner, oldBrowser })
+	runner := &blockingRunner{release: make(chan struct{})}
+	newRunner = func() preflight.Runner { return runner }
+	openBrowserFunc = visitingOpenFunc(t)
+	assistantCh := captureAssistant(t, time.Hour, time.Hour)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedUpdateState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// The engine is blocked inside the preflight step.
+	waitForStepStatus(t, home, provision.StepPreflight, state.StatusInProgress)
+
+	// The browser aborts the run from the assistant page (idle abort: no
+	// prompt is pending, empty identifier).
+	resp, err := http.PostForm(assistant.URL()+"/api/abort", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("abort status = %d, want 200", resp.StatusCode)
+	}
+
+	// Release the blocked tool lookup: the engine unwinds with the
+	// cancelled context.
+	close(runner.release)
+
+	// The final page shows the aborted update with its resume command.
+	html := pollFinalPage(t, assistant.URL(), "Update aborted")
+	for _, want := range []string{
+		"Update aborted",
+		"mistral-review update --release-version 0.1.1",
+		`action="/api/close"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("aborted update page missing %q", want)
+		}
+	}
+
+	// Dismiss via Close: the process exits non-zero.
+	resp, err = http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	resp.Body.Close()
+	select {
+	case code := <-done:
+		if code == 0 {
+			t.Error("exit code = 0, want non-zero (aborted update)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the assistant was closed")
+	}
+	if !strings.Contains(stderr.String(), "Update stopped") {
+		t.Error("stderr missing the update-stopped report")
+	}
+}
+
+// TestUpdateTerminalReportsOutcomeAndResume proves the terminal update path
+// prints an accurate outcome and resume instruction (previously it returned
+// the bare engine error with no resume guidance).
+func TestUpdateTerminalReportsOutcomeAndResume(t *testing.T) {
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+	home := filepath.Join(t.TempDir(), "home") // no existing installation
+	var stdout, stderr bytes.Buffer
+	code := Run([]string{"update", "--home", home, "--release-version", "0.1.1"}, strings.NewReader(""), &stdout, &stderr)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(stderr.String(), "Update stopped") {
+		t.Errorf("stderr missing the update-stopped report:\n%s", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Rerun `mistral-review update --release-version 0.1.1`") {
+		t.Errorf("stderr missing the update resume command:\n%s", stderr.String())
+	}
+}

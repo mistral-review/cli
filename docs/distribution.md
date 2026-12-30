@@ -33,12 +33,27 @@ The release workflow (`.github/workflows/release.yaml`) runs GoReleaser
 **once**, in the read-only `build` job, with `--skip=publish` (the release
 pipe is also disabled in `.goreleaser.yaml`, so GoReleaser cannot publish
 even if run without the flag). The resulting seven files (six archives +
-`checksums.txt`) cross to the isolated `publish` job as a workflow
-artifact — the least common ancestor of the uploaded paths is `dist/`, so
-exactly those seven files land at the artifact root, no build directories
-and no `metadata.json`. The `build` job records the SHA256 of
-`checksums.txt` itself as a job output; the `publish` job re-verifies it
-before publishing, which detects any tampering with the artifact transfer.
+`checksums.txt`) cross to the read-only `verify` job and the isolated
+`publish` job as a workflow artifact — the least common ancestor of the
+uploaded paths is `dist/`, so exactly those seven files land at the artifact
+root, no build directories and no `metadata.json`. The `build` job records
+the SHA256 of `checksums.txt` itself as a job output; the `publish` job
+re-verifies it before publishing, which detects any tampering with the
+artifact transfer.
+
+Before anything is published, the read-only **verify** job — a six-leg
+matrix on standard GitHub-hosted runners only (`ubuntu-latest`,
+`ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`, `macos-26-intel`,
+`macos-15`; no paid larger runners) — downloads that same artifact, installs
+each leg's native archive with the repository's real installer and runs the
+process/browser/terminal journey suite against the installed binary (see
+[e2e.md](e2e.md)). Every contracted artifact is executed on its own
+OS/architecture; Windows arm64 runs the terminal and release journeys only,
+because Playwright ships no browsers for Windows arm64. A dedicated
+read-only **webui** job (Ubuntu) additionally runs
+`tests/webui/browser-check.mjs` with its own separate npm dependencies
+against the release SHA. The `publish` job only starts after all six verify
+legs and the webui job have passed.
 
 The `publish` job performs **no checkout and executes no repository code**:
 it uploads the exact same bytes to the GitHub Release with
@@ -50,7 +65,7 @@ target, so the GitHub Release and the ghcr.io package cannot diverge.
 
 Publication is **manual only**: the workflow triggers exclusively on
 `workflow_dispatch` — never on push, never on pull_request — and requires
-four independent gates:
+six independent gates:
 
 1. **Dispatch from `main` only + double entry.** `workflow_dispatch` can be
    launched from *any* branch in the Actions UI, and the workflow file that
@@ -77,9 +92,29 @@ four independent gates:
    (`release --clean --skip=publish`, no token passed). It then verifies the
    six expected asset names, the root `LICENSE` / `README.md` /
    `skill/SKILL.md` entries in every archive, and `sha256sum -c --strict`
-   against `checksums.txt`, records the hash of `checksums.txt`, and hands
-   the seven files to the publish job.
-4. **Publish job (isolated).** It runs in the GitHub Environment `release`
+   against `checksums.txt`, records the hash of `checksums.txt`, and uploads
+   the seven files as the `mistral-review-dist` workflow artifact.
+4. **Verify job (read-only, `contents: read`) — six legs on standard hosted
+   runners.** Each leg (`linux_amd64` on `ubuntu-latest`, `linux_arm64` on
+   `ubuntu-24.04-arm`, `windows_amd64` on `windows-latest`, `windows_arm64`
+   on `windows-11-arm`, `darwin_amd64` on `macos-26-intel`, `darwin_arm64`
+   on `macos-15` — standard GitHub-hosted labels only, no paid larger
+   runners) downloads the **same uploaded artifact**, installs its native
+   archive with the repository's real installer (`install.sh` / `install.ps1`,
+   served loopback-only by the e2e harness) and runs the journey suite
+   against that installed binary (`E2E_RELEASE_DIR=dist`). The harness
+   selects the native asset for the leg's OS/architecture and refuses to
+   substitute another binary; the release spec additionally requires all six
+   contracted assets in `dist` on every leg. Windows arm64 runs the
+   terminal and release journeys only (Playwright ships no browsers for
+   Windows arm64); WebKit runs everywhere except Windows. Every one of the
+   six artifacts is executed on its own OS/architecture before publication.
+5. **Webui job (read-only, `contents: read`, Ubuntu).** It runs
+   `tests/webui/browser-check.mjs` — the browser checks of the embedded
+   loopback web assistant — with its own separate npm dependencies
+   (`tests/webui/package.json` + `package-lock.json`) against the
+   checked-out release SHA.
+6. **Publish job (isolated).** It runs in the GitHub Environment `release`
    with `contents: write` + `packages: write`, but performs **no checkout**
    and executes **no repository code**. It re-validates tag → SHA through the
    GitHub API (lightweight *and* annotated tags), re-checks the commit's
@@ -95,7 +130,7 @@ four independent gates:
 The publish job declares `environment: release`. **As of writing, no
 required reviewers are configured on that environment** (GitHub creates it
 without protection rules on first use), so it is **not** an approval gate
-today — the four gates above are the actual control, and nothing in the
+today — the six gates above are the actual control, and nothing in the
 workflow depends on an approval happening. If maintainers later add required
 reviewers, note that GitHub's **Prevent self-review** protection rule can
 block the person who dispatched the workflow from approving their own
@@ -114,8 +149,10 @@ around the dispatcher approving their own run.
      confirm: X.Y.Z
 4. If (and only if) required reviewers were configured on the "release"
    environment, a second maintainer approves the deployment when GitHub asks.
-5. The workflow validates, builds once, and publishes the GitHub Release and
-   the ghcr.io OCI mirror. It aborts rather than replace an existing version.
+5. The workflow validates, builds once, executes all six artifacts on their
+   native runners (plus the Ubuntu webui browser checks), and only then
+   publishes the GitHub Release and the ghcr.io OCI mirror. It aborts rather
+   than replace an existing version.
 ```
 
 ### Repository setup
@@ -126,7 +163,7 @@ around the dispatcher approving their own run.
   Prevent-self-review caveat above in mind). No setup is strictly required
   for the workflow to run.
 - **Actions permissions:** the workflow declares per-job `permissions:`
-  blocks (`contents: read` for validate/build; `contents: write` +
+  blocks (`contents: read` for validate/build/verify/webui; `contents: write` +
   `packages: write` for publish); these blocks are authoritative regardless
   of the repository's default token settings. The ghcr.io push authenticates
   with the workflow's own `GITHUB_TOKEN` (`packages: write`).
@@ -225,6 +262,17 @@ pwsh -NoProfile -File install.ps1 -Version 1.2.3
   `install.ps1` appends the install dir to the **user** PATH (no admin)
   unless `-NoPathUpdate` is passed; restart the terminal afterwards.
 
+### Upgrading an existing v0.1.0 installation
+
+The installers upgrade the **CLI binary only**. They do not upgrade the worker,
+migrate remote resources or prove that an old state file is ready for
+`update`. Reuse the same `--home`/`MISTRAL_REVIEW_HOME`, start a fresh setup
+process, and follow the guarded migration rules in
+[release-contract.md](release-contract.md#version-compatibility). In particular,
+old name-only targets, fixed-prefix secrets and missing deployment blocks may
+require explicit reconciliation; do not use a different state directory or
+reuse an old browser callback page.
+
 ### Manual alternative
 
 ```bash
@@ -245,6 +293,7 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
   | --- | --- | --- |
   | `actions/checkout` | v4.4.0 | `11d5960a326750d5838078e36cf38b85af677262` |
   | `actions/setup-go` | v5.6.0 | `40f1582b2485089dde7abd97c1529aa768e1baff` |
+  | `actions/setup-node` | v4.4.0 | `49933ea5288caeca8642d1e84afbd3f7d6820020` |
   | `actions/upload-artifact` | v4.6.2 | `ea165f8d65b6e75b540449e92b4886f43607fa02` |
   | `actions/download-artifact` | v4.3.0 | `d3f86a106a0bac45b974a628896c90dbdf5c8093` |
   | `goreleaser/goreleaser-action` | v6.4.0 | `e435ccd777264be153ace6237001ef4d979d3a7a` |
@@ -252,11 +301,12 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
 
   Tool versions are pinned too: GoReleaser `2.20.7`, ORAS `1.5.0`.
 - **Minimal privileges.** Top-level `permissions: {}` in the release
-  workflow; the validate and build jobs get `contents: read` only, the
-  publish job gets `contents: write` + `packages: write`. The CI workflow
-  grants only `contents: read`.
-- **No privileged code execution.** Tests, vet and the GoReleaser build run
-  exclusively in the read-only build job. The publish job — the only job with
+  workflow; the validate, build, verify and webui jobs get `contents: read`
+  only, the publish job gets `contents: write` + `packages: write`. The CI
+  workflow grants only `contents: read`.
+- **No privileged code execution.** Tests, vet, the GoReleaser build and the
+  six-platform artifact execution run exclusively in read-only jobs
+  (`contents: read`). The publish job — the only job with
   write privileges — performs no checkout and runs no repository code; it
   only handles the seven already-built files, the `gh`/`oras` CLIs and the
   GitHub API.
@@ -319,6 +369,17 @@ publication, and without touching the real repository's refs:
 - every action pin in the table above was re-resolved against upstream
   (`git ls-remote`) on the day of this update.
 
+Update — six-platform execution gate (verify matrix + webui job): the new
+and changed jobs were validated **statically only** — `actionlint` 1.7.12
+reports zero errors on both workflows (its shellcheck integration was
+confirmed active with a deliberate-error probe) and the OCI tag guard
+regression suite (`tests/release/test_oci_tag_guard.sh`, which extracts the
+guard step from `release.yaml` at test time, never a copy) passes 16/16
+against the edited workflow. No Playwright run, no GoReleaser run, no Go
+test run and no hosted-runner execution was performed for this change; the
+bullets above describe the unchanged validate/build-verify/publish machinery
+verified earlier.
+
 **Not verified (needs the live repository):** a real `workflow_dispatch`
 run, the GitHub API revalidation leg of the publish job (`gh api` tag → SHA
 peeling and compare status), a real `gh release create --verify-tag` and
@@ -329,4 +390,12 @@ documented least-common-ancestor layout, and any layout surprise fails
 closed at the seven-file count check), the `release` environment behavior,
 and the Windows runner leg of CI. The `stable` resolution path depends on
 the GitHub API shape (`tag_name`), which is standard but was tested only
-against fixtures.
+against fixtures. Additionally, the new verify legs have never executed on
+their runners: the `ubuntu-24.04-arm`, `windows-11-arm`, `macos-15` and
+`macos-26-intel` labels are standard GitHub-hosted labels per the runner
+images documentation, but `actions/setup-go` / `actions/setup-node` on
+`windows-11-arm`, the e2e harness on each arm64 leg, and the webui job in
+CI and in the release gate are all unverified end-to-end. Hosted arm64
+macOS capacity has been flaky in the past (see the `ci.yaml` runner
+comment); an allocation failure on the `darwin_arm64` leg blocks publication
+until the workflow is re-dispatched.

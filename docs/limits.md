@@ -1,193 +1,196 @@
 # Limits and interfaces to verify
 
-Honest status of this implementation. Everything below is either simulated in
-tests or explicitly unverified; nothing here has been run against real
-accounts.
+This document separates local/simulated evidence from live validation. The
+implementation contains defensive fallbacks for several externally controlled
+interfaces; a fallback is not proof that the live service behaves as expected.
 
-## What is tested (local and simulated only)
+**The documented verification scope does not include a real GitHub or Mistral
+account, credential, paid deployment, direct REST deployment or end-to-end
+review.** Do not read a successful unit test, fake-upstream journey, setup
+summary or doctor report as a live guarantee.
 
-All tests run with fake services (`httptest` servers, scripted UIs, fake
-runners) — no real GitHub/Mistral account, no real credentials, no deployment:
+## What is covered locally and with fakes
 
-- release download, SHA256 verification, extraction safety, contract refusals
-  (any `deployment` key in the distributed archive — populated, empty or
-  `null` — credential files, path traversal, symlinks);
-- deployment block helpers: read-back of the complete raw block (unknown
-  fields preserved), validation refusals, reinjection into a clean extraction
-  (exclusive, idempotent, refusal on a different existing block);
-- update safety: block reinjected before the redeploy, staged commit (a
-  failed deploy leaves the active release untouched), refusal on an absent or
-  incoherent target, same-version idempotent redeploy, pre-existing deployment
-  flag preserved across redeploys, deployment name never guessed;
-- **real artifact test**: `TestFetchAgainstRealDistArtifacts` serves the actual
-  `../workflow/dist/{checksums.txt,mistral-review-workflow_0.1.0.tar.gz}` over
-  httptest and runs the Fetcher against them (SHA256, root `mistral.json`, no
-  personal target, fail-closed worker checks present in the extracted
-  `filters.py`); it skips cleanly when the neighboring repository is absent
-  (CI). `TestFetchAgainstRealDistArtifactsDetectsTampering` proves a modified
-  `checksums.txt` is rejected against the real archive;
-- fail-closed allowlist alignment: `WorkerEnv` never emits an empty
-  `ALLOWED_REPOSITORIES`/`ALLOWED_TRIGGER_AUTHORS`, `*` appears only via the
-  explicit global-authorization choice, `*` inside a typed list is rejected,
-  and the engine tests assert the exact values handed to the user for the
-  Studio secrets and the bindings transmitted in the PATCH;
-- full `setup` happy path against fake GitHub/Mistral/release services,
-  asserting exact request payloads;
-- resume after interruption (context cancel) without duplicate resources;
-- ambiguity model: interruption before any remote call leaves the step
-  pending; interruption after the remote-call marker, a crash while
-  in_progress with the marker set, and save errors all stop the run and make
-  the duplicate guards fire on resume (reconciliation mandatory);
-- resume after ambiguous failures (webhook/trigger/App) using the duplicate
-  guards;
-- refusal paths (target, cleanup) creating nothing;
-- `update` preserving App, credentials, webhook, trigger and target;
-- `spec.secrets` PATCH safety: no PATCH when the GET fails, when the list is
-  absent/malformed, on a target-name mismatch, or without a recorded
-  deployment name — manual Studio fallback instead; unknown fields on
-  preserved bindings survive the merge;
-- first-review verdict: pre-existing events never declare the review tested,
-  only post-baseline events count, no baseline means never tested, and the
-  result disclaims PR linkage;
-- secret redaction in state file, logs, UI messages, returned errors, doctor
-  and uninstall outputs; HTTP error bodies and the raw deploy output are
-  never surfaced (they may contain secrets);
-- web assistant security: loopback bind, Host validation, token + Origin
-  checks, single-use/expiring callback state, no code/credential rendering,
-  security headers, abort endpoint;
-- web status page vs engine concurrency under `-race` (the status page reads
-  the atomically-written persisted state, never the engine's memory);
-- `doctor` read-only behavior (asserts every remote call is a `GET`) and
-  mismatch/corruption detection;
-- `uninstall` confirmation flow, preservation of pre-existing resources, zero
-  remote calls, surgical local wipe (third-party files and symlink targets
-  preserved, dangerous directories refused).
+The repository's tests use `httptest` servers, scripted UIs, fake runners and
+fake credentials. Coverage includes:
 
-## Distribution — what is verified locally
+- release download, SHA256 verification, safe extraction, archive contract
+  refusals, credential-file scans, deployment-block read-back/reinjection and
+  update staging/refusal behavior;
+- resumable state transitions, remote-call markers, interruption and crash
+  ambiguity, duplicate guards, refusal paths and preservation of completed
+  steps;
+- stable target resolution and revalidation, including renamed workspaces,
+  changed IDs, name-only legacy state, key/target mismatch and post-deploy
+  workspace checks;
+- external deploy argument construction, separated stdout/stderr, defensive
+  JSON/modules parsing, structured error allowlists and redaction;
+- deployment before/after identity reconciliation, exact-ID/name matching,
+  duplicate/ambiguous candidates and reuse instead of blind redeploy;
+- workspace-secret naming, multiline values, permission/error classification,
+  per-install namespaces, operation versus intent metadata, explicit
+  uncertain-write reconciliation, read-merge-write preservation and post-PATCH
+  verification helpers;
+- web assistant loopback/Host/token/Origin checks, prompt IDs, recovery pages,
+  callback state, security headers and credential redaction;
+- terminal plain/accessible/interactive prompting, safe defaults, hidden-input
+  refusal on non-TTY input, cancellation, stage rendering and resume behavior;
+- doctor read-only behavior and uninstall inventory/local-wipe safety,
+  including namespaced secret ownership with per-record validation
+  (namespace, key/name, expected env, workspace ID and metadata coherence),
+  short-namespace and cross-workspace refusals, and ambiguous/legacy records
+  reported without content;
+- installer fixtures and release-equivalent artifact checks described in
+  [distribution.md](distribution.md) and [e2e.md](e2e.md).
 
-The binary distribution (`.goreleaser.yaml`, `.github/workflows/`,
-`install.sh`, `install.ps1`, `tests/install/`) is verified locally on the
-development machine (macOS arm64, Go 1.27.5) — against local fixtures and a
-disposable copy of the repository, not against live services:
+The committed wiring tests also exercise the real `stepSecrets` entrypoint:
+automatic routing with a confirmed workspace ID, manual fallback with an empty
+ID, refusal on a deployment-workspace mismatch, and a rerun without duplicate
+PUTs or PATCHes. These are fake-upstream integration tests, not packaged
+end-to-end or live-workspace evidence.
 
-- `goreleaser check` validates the configuration; a full
-  `goreleaser release --snapshot` in a disposable copy of the repo built all
-  six targets (darwin/linux/windows × amd64/arm64), produced the four
-  `.tar.gz` + two `.zip` archives with the binary at the archive root
-  (`.exe` on Windows, PE32+ verified), a `checksums.txt` that passes
-  `sha256sum -c`, and the version stamp injected via ldflags
-  (`mistral-review version` prints the snapshot version);
-- cross-compilation of all six targets with `GOOS`/`GOARCH` builds;
-- `actionlint` reports zero errors on both workflows; every action is pinned
-  to a commit SHA verified against the upstream repository (HTTP 200 on the
-  commit page) at the time of writing;
-- `shellcheck` and `sh -n` are clean on `install.sh` and
-  `tests/install/run.sh`;
-- `tests/install/run.sh`: 10/10 tests pass (pinned install with native
-  platform detection, stable resolution, checksum mismatch refusing and
-  keeping the existing install, missing checksum entry, missing
-  checksums.txt, invalid versions, unsupported arch/OS, Windows refused);
-- `tests/install/run.ps1`: 8/8 tests pass under pwsh 7.7 on macOS through the
-  documented `MISTRAL_REVIEW_OS=windows` test hook (the user-PATH test is
-  skipped off Windows and runs on the Windows CI runner);
-- pipe-mode installation — the documented `curl | sh` and `irm | iex`
-  one-liner shapes, with the installer script itself served by the local
-  fixture server: pinned and stable installs, PATH messaging (install dir on
-  `PATH` / not on `PATH`), SHA256 mismatch refusing and keeping the existing
-  install, missing `checksums.txt`, uppercase and CRLF `checksums.txt`
-  accepted, and the full script consumed in pipe mode (no stdin stealing);
-  for `install.ps1` additionally: the interactive session survives `iex`
-  (the installer only exits when run as a script file), the caller's
-  `$ErrorActionPreference` is restored, and a missing `LOCALAPPDATA` fails
-  with a clear message;
-- the installer test suites run against a local fixture HTTP server
-  (`tests/install/fixture_server.py`) — no network, no real releases.
+These are simulated or local checks. In particular, a test of
+`provisionWorkspaceSecrets` or a secret helper does not by itself prove that
+every packaged setup journey exercised the integrated path. Check the actual
+release/e2e result before claiming that a specific wired journey passed.
 
-**Not verified (needs the live repository):** a real `workflow_dispatch`
-release run, the GitHub Environment `release` approval flow (the environment
-with required reviewers does not exist yet), a real ghcr.io push and its
-public-visibility activation, the Windows/macOS/Linux runner legs of
-`.github/workflows/ci.yaml` (in particular `go test -race` on
-windows-latest, which needs the runner's C toolchain), and the `stable`
-resolution against the real GitHub API (tested only against fixtures).
+Public reference reachability was checked without credentials for this guide:
+`https://console.mistral.ai/api-keys` returned HTTP 200
+after redirecting to Mistral login, and the Mistral secrets, deploy-paths and
+deployments documentation URLs returned HTTP 200. This establishes only that
+the pages were reachable then; it does not validate key creation, scopes,
+API schemas, permissions or a live installation.
 
-## What is NOT verified yet (needs a real test account)
+## What is not verified yet
 
-Per the issue's own verification section, these remain to be done on a blank
-machine with a test account — deliberately not done here:
+The following require an authorized test account/disposable workspace or a
+real release environment, and remain explicit release checks:
 
-1. Real `gh` / `mistral` authentication flows and the exact shape of
-   `mistral context show` on a fresh machine.
-2. The GitHub manifest flow end-to-end in a real browser (creation,
-   redirect, code exchange within the hour, real slug derivation).
-3. `mistral apps deploy --from-disk` on a real workspace: **experimental
-   flag**, unvalidated for first deploy, redeploy and restart-after-stop
-   (issue #3). The pushed-commit alternative is documented but not automated.
-4. The Mistral API payloads against a real workspace (webhook, trigger,
-   `spec.secrets` PATCH) and the real response field names.
-5. A real end-to-end review (mention, `security` mention, refused author,
-   redelivery without duplicate) and the first-review polling.
-6. Real uninstall deletions in GitHub and Studio.
+1. Real GitHub App manifest creation, code exchange, installation and App JWT
+   behavior in a fresh browser and account.
+2. Real `mistral login`, `mistral whoami --json`, `mistral context show --json`
+   and the exact structured context schema on a fresh machine.
+3. Real `mistral apps deploy --from-disk` first deploy, redeploy, restart and
+   failure behavior. `--from-disk` is experimental in the external CLI; exit
+   codes alone do not identify the cause.
+4. Live Mistral webhook, trigger, deployment GET/PATCH and event-history
+   payloads, response fields, permissions and error semantics.
+5. Live automatic workspace-secret PUTs, Developer/other role requirements,
+   name/version behavior, collision handling, multiline PEM delivery, binding
+   read-back and restart/reload behavior.
+6. Ambiguous real writes (timeout, disconnect, 5xx, crash after remote call),
+   including whether reconciliation prevents duplicate or unintended changes.
+7. Direct REST archive upload/create/PATCH deployment. It is not implemented
+   or adopted; see [deployment-identity.md](deployment-identity.md) for the
+   exact packing, upload, rollout, identity, security and migration validation
+   required before considering it.
+8. A real `@<bot> review` or `@<bot> security` mention producing a review
+   comment, including allowlist refusals, redelivery behavior and first-review
+   evidence.
+9. Real billing/cost outcomes for setup, mention-only reviews and automatic
+   `opened`/`reopened`/`synchronize` triggers. No free-runtime promise is made.
+10. Real uninstall deletion in GitHub and Studio. The CLI intentionally prints
+    a manual checklist and makes no remote delete calls.
+11. A real manual `workflow_dispatch` release, GitHub Environment behavior,
+    ghcr.io publication/visibility and all hosted CI runner legs. Local
+    release-equivalent checks are not a live publication.
+12. Real packaged TTY and SSH journeys, including port forwarding, browser
+    location, screen readers and mobile/accessibility behavior. Fake browser
+    and non-TTY process coverage does not prove these environments.
 
-## Interfaces to verify before relying on them
+## Interfaces used defensively
 
-These are used defensively (best-effort, with manual fallbacks) but their
-exact contract is not confirmed in the consulted documentation:
-
-| Interface | Status in this CLI | To verify |
+| Interface | Current use | What still needs live verification |
 | --- | --- | --- |
-| `GET /v1/workflows/deployments/<name>` (read existing bindings) | used only when the response carries a well-formed `spec.secrets` list and the same deployment name; otherwise the secrets step falls back to a manual Studio checklist and never PATCHes | existence, auth scope, response schema |
-| `PATCH /v1/workflows/deployments/<name>` semantics | assumed to replace `spec.secrets` only (merge-patch on `spec`); unknown fields of preserved bindings are re-sent raw | whether the PATCH merges or replaces the whole `spec` — if it replaces, the manual Studio path is the only safe one |
-| Deployment block written by `mistral apps deploy` | assumed to appear as a `deployment` key in the work directory's `mistral.json` after a deploy; read back raw and persisted in `state.json` for reinjection on update | that the deploy tool actually writes this block, and its exact field semantics (`workflow` vs deployment name) |
-| `POST /v1/webhooks` response fields (`id`, `url`) | parsed defensively (`id`/`webhook_id`, `url`/`webhook_url`); manual URL prompt if absent | exact field names |
-| `POST /v1/triggers` response fields (`id`) | parsed defensively; duplicate guard asks for the ID | exact field names |
-| `GET /v1/triggers/<id>/events` item fields | parsed defensively (`status`/`state`, `created_at`/...) | exact item schema |
-| `mistral apps deploy --json` output shape | deployment name parsed defensively across common shapes; falls back to the configured default | exact JSON schema |
-| `DELETE /v1/webhooks/<id>`, `DELETE /v1/triggers/<id>` | **not called anywhere** — uninstall documents manual Studio deletion only | whether these endpoints exist and their semantics (some doc summaries mention them; unverified here) |
-| `PATCH /app/hook/config` with app JWT | implemented per GitHub docs referenced by issue #3 (RS256, `exp` < 10 min); manual UI fallback on failure | real behavior on a test App |
-| `GET /app/hook/config`, `GET /app/installations` with app JWT | implemented per GitHub docs referenced by the prototype | real behavior on a test App |
-| Worker release archive layout | contract defined in [release-contract.md](release-contract.md); the Fetcher is tested against the real `0.1.0` dist archive served over `httptest` (above), but no published worker release has been driven end-to-end | test `setup` against each published worker release |
+| `mistral context show --json` | Preferred structured target source; multiple shapes parsed defensively, IDs only when explicitly present; human-readable fallback | Exact schema, stable ID semantics, renamed/deleted/inaccessible targets and fresh-machine behavior |
+| `GET /v1/workflows/deployments` | Key workspace resolution and before/after deployment snapshots; cursor pagination is bounded | Required `workspace_id`, item ID/name/time fields, pagination, auth scopes and wrong-workspace behavior |
+| `GET /v1/workflows/deployments/<name>` | Best-effort read of `spec.secrets`; absent/malformed lists count as unknown | Existence, auth scope, exact name and response schema |
+| `PATCH /v1/workflows/deployments/<name>` | Replacing `spec.secrets` only after read-merge-write and confirmation; complete read-back required for verified record | Whether PATCH merges or replaces all of `spec`, concurrency behavior and preservation of unknown fields |
+| `PUT /v1/secrets/workspaces/{workspace_id}/{name}` | Automatic value writes with JSON `{"value":"..."}` and per-install names | Live auth/Developer role, name normalization/limits, versions, response behavior and collision semantics |
+| Secret list/read metadata | Not implemented because no documented endpoint was identified | Whether a supported safe list/metadata operation exists; do not invent one |
+| `POST /v1/webhooks` | Creates the Mistral webhook; ID/URL parsed defensively | Exact response fields and permission requirements |
+| `POST /v1/triggers` | Creates a start_workflow trigger; ID parsed defensively | Exact response fields and permission requirements |
+| `GET /v1/triggers/<id>/events` | Baseline and first-review polling; item fields parsed defensively | Exact item schema, ordering, statuses and whether an event can be tied to a PR |
+| `mistral apps deploy --json` | External deploy mechanism; separated output and defensive name/error parsing | Actual v-current CLI output, modules shape, deployment block writing and experimental `--from-disk` behavior |
+| Direct REST archive/deploy endpoints | Evaluation only; not called by this installer | Every item in the direct REST validation checklist in [deployment-identity.md](deployment-identity.md) |
+| `DELETE /v1/webhooks/<id>`, `DELETE /v1/triggers/<id>` | Not called; uninstall is manual | Whether endpoints exist and their semantics; no delete automation is assumed |
+| GitHub App JWT/hook/installation APIs | Implemented from the documented GitHub flows with manual fallbacks | Real App permissions, manifest conversion, hook configuration and installation visibility |
 
-## Known limits
+## Known limits and compatibility notes
 
-- **Deployment block assumption (cross-review fix).** The update path relies
-  on the deploy tool writing a `deployment` block into the work directory's
-  `mistral.json`; this is simulated in tests but unverified against the real
-  CLI. If a real deploy writes no block, `update` refuses (target absent) by
-  design — the deployment name and target must then be handled manually.
-- **Preflight trimmed to actual usage.** Only the Mistral CLI and
-  `MISTRAL_API_KEY` are required; `gh`/`git`/`curl` are not checked because
-  the installer never runs them (GitHub steps run in the browser, API calls
-  use the App JWT). If a future feature needs one of them, re-add the check.
-- **Surgical wipe granularity.** `uninstall` removes only installer-named
-  files; a third-party file that happens to share an installer name inside
-  the store directory (e.g. a `state.json` the user placed there) is removed
-  with it. Dangerous directories (root, home, symlinked home) are refused.
-- **Worker allowlist semantics changed (cross-review).** Since worker 0.1.0 the
-  allowlists fail closed (empty = refuse every event) and trigger defaults are
-  mention-only. The CLI is aligned (always transmits explicit lists, `*` only
-  on explicit choice); installations configured with the previous CLI revision
-  may have empty allowlist bindings and must re-run `setup`/`update` to bind
-  them.
-
-- **No delete automation.** `uninstall` cleans local state and prints a manual
-  checklist; remote resources stay until the user deletes them in GitHub /
-  Studio. This is intentional (no invented API).
-- **Secrets creation is manual.** The Mistral Secrets Manager creation API is
-  not part of the documented contract consulted; the CLI lists the exact
-  secrets to create in Studio and binds them afterwards.
-- **GitHub App creation and installation are manual** (browser confirmations);
-  a PAT cannot perform them silently.
-- **`--from-disk` is experimental** in the Mistral CLI; if it fails, the
-  documented fallback is pushing the extracted release to the user's own
-  repository and deploying from the pushed commit.
-- **Single user per state directory.** The state format has no multi-profile
-  support; use `MISTRAL_REVIEW_HOME`/`--home` to separate installations.
-- **No `latest` resolution.** `update` requires an explicit
-  `--release-version X.Y.Z` (asset names embed the version).
-- **Loopback HTTP without TLS** for the assistant (acceptable on loopback);
-  all credential-bearing calls go to HTTPS endpoints directly.
+- **External CLI required for deploy.** The direct REST path is not a drop-in
+  replacement yet. The external `--from-disk` flag is experimental; the
+  pushed-commit alternative is documented but not automated.
+- **Preflight is not a permission oracle.** It can detect concrete API
+  401/403 responses and advertised CLI flags, but cannot prove every live
+  workspace feature, GitHub approval or management scope before creation.
+- **Legacy secrets are not silently migrated.** Fixed-prefix v0.1.0 secrets,
+  bindings and metadata require explicit Studio/state reconciliation.
+  Namespaced automatic writes do not adopt them automatically.
+- **Readable old state is not a universal update guarantee.** Format version 1
+  remains readable, but stable IDs and a valid deployment block may be absent.
+  `update` refuses an absent/incoherent target rather than guessing. See
+  [release-contract.md](release-contract.md#version-compatibility).
+- **Allowlists fail closed.** Worker 0.1.0+ refuses every event while
+  `ALLOWED_REPOSITORIES` or `ALLOWED_TRIGGER_AUTHORS` is empty. Older empty
+  bindings must be rebound explicitly.
+- **No automatic restart.** Secret versions can change while a running worker
+  keeps its started value. Restart only the intended deployment in Studio when
+  authorized, then verify actual behavior.
+- **No delete automation.** Remote resources remain until the user follows the
+  manual GitHub/Studio checklist. Uninstall's local wipe is surgical and
+  refuses dangerous store paths, but no remote deletion is implied.
+- **Doctor/uninstall ownership labels are validated per record, not proof of
+  live state.** Since the #8/#12 integration fix, both integrations share one
+  classifier (`internal/doctor/ownership.go`): a record is claimed as owned
+  only after per-record validation of its namespace against the installation
+  namespace, the map key against the recorded name, the expected env var and
+  its derived name, the workspace ID against the confirmed workspace, and
+  metadata coherence. Legacy, cross-namespace, cross-workspace, malformed and
+  unverifiable records are reported as ambiguous with their content withheld
+  and no deletion suggested; created and updated records are labeled
+  distinctly. Tests cover short namespaces, cross-workspace records, legacy
+  records and malformed metadata. The residual limit: labels describe the
+  **persisted records**, not the live remote state — never use an OK/origin
+  label alone to delete or adopt a secret; verify the exact name, namespace
+  and ownership in Studio.
+- **These docs describe builds newer than the released v0.1.0.** The only
+  published CLI release at the time of writing is v0.1.0. The hidden local key
+  prompt, automatic namespaced workspace secrets, stable workspace/deployment
+  ID recording, and the workspace-secret inventory in `doctor`/`uninstall`
+  require a newer CLI (build from `main` or wait for the next release). On
+  v0.1.0: prefer `--ui terminal`, provide `MISTRAL_API_KEY` through safe shell
+  input (for example `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY`), and
+  expect the manual Studio secrets flow. See the version gates in
+  [provisioning.md](provisioning.md) and the README.
+- **Ambiguity cannot be eliminated.** Duplicate guards, intents and
+  read-backs reduce risk; a crashed remote call can still have an unknown
+  outcome. Follow reconciliation prompts and never retry billable/destructive
+  actions blindly.
+- **Single installation per state directory.** There is no multi-profile
+  support. Use `--home` or `MISTRAL_REVIEW_HOME` to separate independent
+  installations, and reuse the same home to resume one.
+- **No `latest` worker update.** `update` requires an explicit
+  `--release-version X.Y.Z` because asset names embed the version.
+- **Loopback HTTP without TLS.** This is intentional for the local assistant;
+  do not expose it through an untrusted proxy. Product credential calls use
+  HTTPS directly.
+- **Web/terminal completion is not end-to-end proof.** The UI can report step
+  status while a manual action or live review remains unverified. Check the
+  actual pull request and doctor warnings.
 - **English-only UI and docs** for this iteration.
-- The Vibe skill (`skill/SKILL.md`) delegates to the CLI binary; it is not
-  installed by the CLI itself — copy it to `~/.vibe/skills/mistral-review/`
-  (see README).
+- **The Vibe skill is not installed by the CLI.** Copy `skill/SKILL.md` to
+  `~/.vibe/skills/mistral-review/` as shown in the README; the skill delegates
+  to the binary and does not provide a second provisioning implementation.
+
+## Release evidence required before relying on a live installation
+
+Use an authorized disposable workspace and test account to validate the exact
+CLI/worker artifacts, permissions, deploy path, automatic secret writes,
+resume/ambiguity behavior, doctor/uninstall ownership and a real review
+mention. Observe billing and cleanup rather than assuming them. For direct
+REST, additionally complete every packing, signed-upload, rollout, hardened
+runtime, identity and migration check listed in
+[deployment-identity.md](deployment-identity.md#direct-rest-deploy-evaluation-only-external-cli-retained).
+Until then, describe the installation as simulated or unverified, not as a
+live-proven setup.

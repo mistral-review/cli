@@ -1,90 +1,188 @@
 # Security model of the local web assistant
 
-`mistral-review setup` starts an embedded HTTP server — the local web
-assistant — that drives the installation from the browser.
+`mistral-review setup` starts an embedded HTTP server on the local machine.
+In web mode it drives the installation from the browser; in terminal mode the
+same minimal server remains available for the GitHub App manifest callback.
+The server is not a central service and is not intended to be exposed to the
+network.
 
-## Loopback only
+## Loopback and Host validation
 
-- The listener binds `127.0.0.1` on a random free port. It is never reachable
-  from the network.
-- Every request's `Host` header must equal the listener address exactly;
-  anything else gets `403`. This blocks DNS-rebinding attacks where a malicious
-  website resolves to `127.0.0.1`.
+- The listener binds `127.0.0.1` on a random free port. It does not bind a
+  public interface.
+- Every request's `Host` header must equal the listener address exactly,
+  including the port. Other hosts receive `403`. This is a DNS-rebinding
+  defense; do not disable it to make a tunnel or proxy work.
+- The assistant uses plain HTTP on loopback. Credential-bearing product API
+  calls go directly to HTTPS endpoints from the CLI.
 
-## Action origin validation (CSRF)
+For SSH, forward the displayed port unchanged and open the printed URL; see
+[terminal.md](terminal.md#ssh-and-remote-terminals). `--no-browser` does not
+change these requirements.
 
-- Every state-changing endpoint (`POST /api/respond`, `POST /api/abort`)
-  requires the per-session token: 32 random bytes (256 bits), generated at
-  server start, embedded in the served pages and never written to disk or
-  logs. Comparison is constant-time.
-- When an `Origin` header is present it must match the server origin
-  (`http://127.0.0.1:<port>`).
-- A malicious website open in the same browser cannot read the token
-  (same-origin policy) and cannot forge the requests.
+## Action tokens and Origin validation
+
+Every state-changing endpoint (`POST /api/respond`, `POST /api/abort`, and the
+final-page `POST /api/close`) requires the per-session token: 32 random bytes
+(256 bits), generated at server start, embedded in the served forms and never
+intentionally written to disk or logs. Comparison is constant-time. The token can be supplied in the form or
+the `X-Mistral-Review-Token` header.
+
+When an `Origin` header is present, it must exactly match the server origin
+(`http://127.0.0.1:<port>`). A foreign origin is rejected. The implementation
+checks Origin when supplied; it does not claim that every possible non-browser
+client must send one, so the token, Host and prompt-ID checks remain separate
+layers.
+
+Responses use `Referrer-Policy: same-origin`, not `no-referrer`. This allows
+native same-origin form submissions to carry a usable Origin while still
+preventing referrer leakage to third-party sites. The strict checks are not
+relaxed to allow arbitrary origins.
+
+## Prompt replay and malformed submission protection
+
+- Every rendered prompt carries a unique random identifier (16 random bytes,
+  hex-encoded) in a hidden `prompt_id` field.
+- A response is accepted only when that identifier matches the currently
+  pending prompt and the answer shape matches the prompt kind. Stale,
+  repeated, out-of-order, missing or malformed submissions are refused before
+  consuming the pending prompt.
+- Double clicks, multiple tabs, reload/back and old forms therefore cannot
+  answer a newer confirmation. The legitimate current form can still be used
+  after a rejected stale submission.
+- Abort validates the same identifier when a prompt is pending. A nonempty
+  identifier submitted while idle is treated as stale; an intentional idle
+  abort with no identifier is handled separately.
+- The final-page close endpoint requires the same token and Origin checks, is
+  accepted only after a final outcome exists, and never consumes or advances a
+  prompt. It does not use a prompt identifier.
+- Recovery pages use fixed reason codes and a link back to the assistant.
+  They never echo the session token, submitted values, credentials or
+  sensitive headers. Depending on the reason, the response is 400, 403 or 409.
+
+These are application-level protections against stale and hostile forms; they
+are not a substitute for keeping the assistant loopback-only.
 
 ## GitHub callback state
 
 - The manifest flow `state` is 32 random bytes, stored server-side with a
-  1-hour expiry, compared in constant time, and **single-use**: the first
-  valid callback delivers the code exactly once — whether it lands before or
-  after the installer starts waiting — and any duplicate, replayed, expired
-  or code-less callback is rejected. The state is removed when the code is
-  consumed or the wait is abandoned.
-- The callback only records the temporary `code` locally; the code is exchanged
+  one-hour expiry, compared in constant time and delivered at most once.
+  Duplicate, replayed, expired, unknown or code-less callbacks are rejected.
+- A callback that arrives before the installer starts waiting is retained until
+  the wait consumes it or the wait is abandoned; it is still delivered only
+  once.
+- The callback records the temporary `code` locally. The CLI exchanges it
   server-side with `api.github.com` within the hour. Neither the code nor any
-  credential is ever rendered into a page.
-- Refusal (Abort button / Ctrl-C), expiration and errors are handled: the step
-  stays resumable and a fresh state is generated on rerun.
+  credential is rendered into a page.
+- Abort, expiration and errors leave the setup step resumable. A rerun creates
+  a fresh state; old browser pages and callback URLs must not be reused after
+  restarting the CLI.
+
+## Final-page lifecycle
+
+On a web run where a browser actually loaded the assistant home page, the
+assistant keeps serving the final success or error page for a bounded period
+after the engine returns, so the browser does not immediately lose the
+result. It then closes itself, or closes earlier when the user chooses
+**Close the assistant**. The window is gated on an observed browser visit
+(the home page being served), not on stdin being a terminal: a piped stdin
+with a connected browser still gets the final page, and a run no browser ever
+connected to — automation, CI, or a terminal stdin with `--no-browser` —
+exits immediately and never waits out the window. Terminal mode never enters
+the window at all. The final page is a status report, not proof of live review
+delivery; use the resume and doctor commands printed there.
+
+Both `setup` and `update` web runs use this lifecycle, and the final pages
+name the command that actually ran: an update run renders its own outcome,
+its own resume command (`mistral-review update --release-version X.Y.Z`) and
+only the stages an update re-runs — never setup instructions.
+
+### Close endpoint security
+
+- `POST /api/close` requires the same per-session token and Origin validation
+  as every state-changing endpoint; a wrong token or foreign origin is
+  refused with `403` and leaves the server running.
+- It is accepted only after a final outcome was recorded (the run finished or
+  stopped); before that it is refused with `409`, because no legitimate page
+  renders the close form earlier.
+- Closing never consumes, answers or advances a prompt, and involves no
+  prompt identifier: it only ends the bounded shutdown window.
+- The confirmation page is rendered into a buffer, written with an explicit
+  `Content-Length` and flushed BEFORE the shutdown is signaled, so the
+  browser receives the complete response even though the process exits
+  immediately after.
+- The shutdown remains bounded regardless: grace period after the final page
+  was served once, then a hard cap from the run's end. A user who walks away
+  never leaves the process hanging.
 
 ## Credential handling
 
-- Credentials (App PEM, client secret, webhook secret) live only in
-  `~/.mistral-review/credentials.json` (0600, directory 0700). The Mistral API
-  key is read from `MISTRAL_API_KEY` at call time and never persisted.
-- The store directory is created `0700` on first use. A pre-existing directory
-  is only used when it is already user-only: the filesystem root, the home
-  directory, a symlink and shared (non-user-only) folders — including a
-  custom `--home` — are refused with an explicit error before any
-  modification, so the CLI never replaces the permissions or ACLs of a
-  third-party directory.
-- The CLI talks directly to `api.github.com` and `api.mistral.ai` over HTTPS.
-  **No credential is ever transmitted to the project site, the landing page,
-  or any third party.** The web assistant only ever talks to its own loopback
-  server.
-- All persisted step details, log lines and returned errors are redacted
-  against known credential values before being written or displayed (tested:
-  `TestSecretsNeverLeak`, `TestDoctorRedactsSecrets`, `TestUninstallHappyPath`).
-- The release archive is scanned for credential files before use, and the
-  directory sent to Mistral never contains the state directory.
+- GitHub App credentials (PEM, client secret and webhook secret) live only in
+  the selected state directory's `credentials.json` (default
+  `~/.mistral-review/credentials.json`), with user-only permissions (0600 and
+  directory 0700, or the equivalent user-only ACL on Windows).
+- `MISTRAL_API_KEY` is read from the environment at call time. If the CLI
+  prompts for it, the value is held only in the process environment and cleared
+  on exit; an exported key is not cleared by the CLI. It is not intentionally
+  persisted in state, credentials, logs or the deployed environment.
+- The store directory is created user-only on first use. A pre-existing custom
+  `--home` directory is used only if it is already user-only; the CLI refuses
+  to replace permissions or ACLs on a shared/third-party directory. Empty
+  paths, filesystem root, home directory and symlinked store paths are
+  refused before modification.
+- The CLI talks directly to the intended `api.github.com` and `api.mistral.ai`
+  HTTPS endpoints. No credential is intentionally transmitted to the project
+  site, landing page or an unrelated third party. Automatic workspace-secret
+  writes send only the required values to the confirmed Mistral workspace;
+  the provisioning key, webhook signing secret and App client secret are not
+  bound to the worker. GitHub App credentials authenticate GitHub calls;
+  managed Mistral runtime uses its own workspace runtime identity (a
+  platform-mounted service-account token where provided, or its own configured
+  runtime credential), not the installer machine's temporary key by default.
+- Persisted step details, log lines and returned errors are redacted against
+  known credential values. HTTP error bodies and raw deploy output are
+  withheld because they may echo secrets.
+- Release archives are scanned for credential-like files before use, and the
+  directory sent to Mistral is isolated from the state directory.
 
-## Response headers
+## Response headers and embedded assets
 
-Every response carries:
+Every response carries the following policy (formatted here for readability):
 
 ```text
-Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
-  form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'
+Content-Security-Policy: default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'
 X-Content-Type-Options: nosniff
-Referrer-Policy: no-referrer
+Referrer-Policy: same-origin
 X-Frame-Options: DENY
 ```
 
-No JavaScript is served at all (`default-src 'none'`), no external resource is
-loaded, and the only allowed form targets are the assistant itself and
-`https://github.com` (the App creation form).
+The assistant serves its stylesheet, fonts and artwork from embedded,
+same-origin assets. It serves no JavaScript and loads no external font, CDN,
+tracker or analytics resource. The only allowed external form target is
+`https://github.com` for the App manifest. Idle/waiting pages can use a
+same-origin meta refresh as a no-JavaScript status fallback; pages with a
+pending prompt or finished setup do not auto-refresh.
 
-## Keyboard accessibility
+## Keyboard and accessible use
 
-The pages are plain HTML forms: semantic landmarks, a skip link, real
-`<label for>` associations, native `<button>`/`<input>`/`<textarea>` controls,
-visible `:focus-visible` outlines, and no mouse-only interaction. Every action
-is reachable and operable from the keyboard alone; no script is required.
+The templates use semantic landmarks, a skip link, labels, native controls,
+visible focus styling and native forms, so the documented flows do not require
+JavaScript or a mouse. Terminal mode also provides plain and accessible
+line-based prompting. These design provisions do not prove every browser,
+screen reader, mobile device or SSH client; real accessibility and packaged
+journey coverage remains a validation item in [limits.md](limits.md).
 
-## What is deliberately out of scope
+## Verification boundary and deliberate limits
 
-- Payload encryption on the Mistral side is not enabled by the worker; do not
-  send repositories or credentials that require it without reviewing Mistral's
-  payload-encryption guidance (worker README, "Security and operational
-  limits").
-- The assistant does not implement TLS: it is loopback-only, so plain HTTP is
-  acceptable; all credential-bearing calls go to HTTPS API endpoints directly.
+- Browser/process tests use fake GitHub, Mistral and release upstreams. They
+  can exercise real executable and form behavior without real accounts, but
+  they do not prove live GitHub/Mistral API schemas, permissions or review
+  delivery. See [e2e.md](e2e.md) and [limits.md](limits.md).
+- Payload encryption on the Mistral side is not enabled by the worker; review
+  Mistral's payload-encryption guidance before sending repositories or
+  credentials that require it.
+- The assistant does not implement TLS. Loopback-only HTTP is intentional;
+  do not expose it through an untrusted proxy or network interface.
+- Setup completion, a successful deploy and a doctor report are not proof of
+  an end-to-end review. Verify a real mention and the resulting pull-request
+  comment before claiming the chain works.

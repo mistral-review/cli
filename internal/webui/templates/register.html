@@ -4,30 +4,45 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Create the GitHub App — Mistral Review</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
-  a:focus-visible, button:focus-visible, textarea:focus-visible {
-    outline: 3px solid #005fcc; outline-offset: 2px;
-  }
-  button { font-size: 1rem; padding: 0.5rem 1rem; cursor: pointer; }
-  textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; width: 100%; box-sizing: border-box; }
-</style>
+<link rel="stylesheet" href="/assets/setup.css">
 </head>
 <body>
-<main>
-<h1>Create the GitHub App</h1>
-<p>Review the manifest below, then activate the button. GitHub will ask for a
-confirmation in your browser; this step cannot be automated. The App is
-created <strong>private</strong> and is <strong>not installed</strong> yet.</p>
-<p>No credential is present in this form. The manifest only declares the App
-name, permissions, events and URLs.</p>
-<form method="post" action="{{.ActionURL}}">
-  <p><label for="manifest">Manifest JSON</label></p>
-  <textarea id="manifest" name="manifest" rows="24">{{.ManifestJSON}}</textarea>
-  <p><button type="submit">Create GitHub App on github.com</button></p>
-</form>
-<p>After creation, GitHub redirects back to the local loopback callback with a
-single-use state. Then return to the <a href="/">setup assistant</a>.</p>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <p class="brand">
+      <img class="brand__logo" src="/assets/art/logo.svg" alt="" width="32" height="32">
+      <span class="brand__name">Mistral Review</span>
+    </p>
+    <p class="topbar__meta">
+      <span class="badge badge--local">On this computer</span>
+    </p>
+  </div>
+</header>
+<main id="main" class="wrap main">
+<div class="page-head">
+  <h1>Create the GitHub App</h1>
+  <p class="page-head__lede">Review the manifest below, then activate the button. GitHub will ask for a confirmation in your browser; this step cannot be automated. The App is created <strong>private</strong> and is <strong>not installed</strong> yet.</p>
+</div>
+<section class="card" aria-labelledby="manifest-heading">
+  <h2 class="card__title" id="manifest-heading">App manifest</h2>
+  <p>No credential is present in this form. The manifest only declares the App name, permissions, events and URLs.</p>
+  <form method="post" action="{{.ActionURL}}" class="form">
+    <div class="field">
+      <label class="field__label" for="manifest">Manifest JSON</label>
+      <textarea id="manifest" name="manifest" rows="24">{{.ManifestJSON}}</textarea>
+    </div>
+    <div class="form__actions">
+      <button class="btn btn--primary" type="submit">Create GitHub App on github.com</button>
+    </div>
+  </form>
+</section>
+<p class="status-line__hint">After creation, GitHub redirects back to the local loopback callback with a single-use state. Then return to the <a href="/">setup assistant</a>.</p>
 </main>
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <p class="footer__meta">Mistral Review · local setup assistant</p>
+  </div>
+</footer>
 </body>
 </html>

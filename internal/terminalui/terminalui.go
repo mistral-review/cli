@@ -1,31 +1,272 @@
-// Package terminalui is a plain stdin/stdout implementation of provision.UI,
-// used when the web assistant is disabled. The GitHub manifest callback
-// still requires the loopback web assistant (provision.Browser).
+// Package terminalui is the terminal implementation of provision.UI, used
+// when the web assistant is disabled or when a secret must be asked locally
+// (the provisioning key is never collected by a browser form). The GitHub
+// manifest callback still requires the loopback web assistant
+// (provision.Browser).
+//
+// Three interaction modes are selected automatically at New():
+//
+//   - ModePlain: stdin or stdout is not a terminal (pipes, CI, files,
+//     tests). Line-based prompts, zero ANSI sequences.
+//   - ModeAccessible: a terminal, but MISTRAL_REVIEW_ACCESSIBLE is set (or
+//     the caller forces it). Line-based prompts on the TTY, friendly to
+//     screen readers.
+//   - ModeInteractive: a terminal. Charm Huh forms (arrow keys, masked
+//     input) and Lip Gloss styling; NO_COLOR and CLICOLOR=0 disable color.
+//
+// Beyond provision.UI, UI exposes optional typed widgets — Select,
+// MultiSelect, Hidden, Note and ReportStage — with primitive-only
+// signatures so the engine can type-assert them without importing this
+// package (see docs/terminal.md, "Engine integration").
 package terminalui
 
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
+	"github.com/muesli/termenv"
 
 	"github.com/mistral-review/cli/internal/provision"
 )
 
-// UI prompts on the terminal.
+// Mode is how the UI reads input and renders output.
+type Mode int
+
+const (
+	// ModePlain is the line-based fallback for non-terminal stdin/stdout.
+	ModePlain Mode = iota
+	// ModeAccessible is line-based prompting on a terminal (screen readers).
+	ModeAccessible
+	// ModeInteractive uses Huh forms on a terminal.
+	ModeInteractive
+)
+
+// String implements fmt.Stringer.
+func (m Mode) String() string {
+	switch m {
+	case ModeAccessible:
+		return "accessible"
+	case ModeInteractive:
+		return "interactive"
+	default:
+		return "plain"
+	}
+}
+
+// Note kinds accepted by UI.Note.
+const (
+	NoteInfo    = "info"
+	NoteSuccess = "success"
+	NoteWarning = "warning"
+	NoteError   = "error"
+)
+
+// errNonTerminalSecret is returned by Hidden when stdin is not a terminal:
+// a secret must never be read from a pipe or file where it could be echoed
+// or captured.
+var errNonTerminalSecret = errors.New("cannot prompt for a secret on a non-terminal stdin: set MISTRAL_API_KEY in the environment instead (a secret is never echoed, logged or persisted)")
+
+// invalidFd is reported by syncWriter.Fd when the wrapped writer has no file
+// descriptor. Every TTY check (term.IsTerminal, console mode queries) fails
+// on it, which is exactly the "not a terminal" answer those callers need.
+const invalidFd = ^uintptr(0)
+
+// syncWriter serializes writes coming from the UI, the Huh forms and the
+// stage tracker, which all share the same output.
+//
+// It also implements term.File (Fd, Read, Close) so TTY-aware consumers —
+// bubbletea, which drives the Huh forms — still detect the wrapped terminal:
+// without Fd the form output looks like a plain pipe, window size queries
+// fail and, on Windows, bubbletea never enables virtual-terminal processing
+// on the console handle, so ANSI sequences would render as raw text. Read
+// and Close exist only to satisfy that interface: bubbletea never reads the
+// form output, and Close is deliberately a no-op so the shared underlying
+// writer is never closed from under the UI.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+	f  *os.File // wrapped file, nil when w is not an *os.File
+}
+
+// newSyncWriter wraps w for serialized writes, remembering the underlying
+// file when there is one so Fd can forward it.
+func newSyncWriter(w io.Writer) *syncWriter {
+	s := &syncWriter{w: w}
+	if f, ok := w.(*os.File); ok {
+		s.f = f
+	}
+	return s
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+// Fd implements term.File: it forwards the wrapped file's descriptor, or
+// invalidFd when the writer is not a file.
+func (s *syncWriter) Fd() uintptr {
+	if s.f == nil {
+		return invalidFd
+	}
+	return s.f.Fd()
+}
+
+// Read implements term.File. Nothing reads the form output; it forwards to
+// the wrapped reader when there is one so the interface contract stays
+// honest.
+func (s *syncWriter) Read(p []byte) (int, error) {
+	if r, ok := s.w.(io.Reader); ok {
+		return r.Read(p)
+	}
+	return 0, errors.New("terminalui: syncWriter is not readable")
+}
+
+// Close implements term.File as a no-op: the underlying writer is shared
+// with the UI and the stage tracker and must outlive any single form.
+func (s *syncWriter) Close() error { return nil }
+
+// UI prompts on the terminal. It implements provision.UI and the optional
+// typed widgets described in the package doc.
 type UI struct {
-	in  *bufio.Reader
-	out io.Writer
+	rawIn  io.Reader     // unbuffered input, handed to Huh forms
+	in     *bufio.Reader // buffered input for line-based prompts
+	out    *syncWriter   // serialized output shared with forms and stages
+	errOut io.Writer     // cue output for prompts that must stay visible when out is redirected (default os.Stderr)
+	mode   Mode
+	color  bool
+	width  int
+
+	// hiddenMu serializes hidden (no-echo) reads so two prompts can never
+	// disable echo or consume input concurrently on the same terminal.
+	hiddenMu sync.Mutex
+
+	// onCancel is called when the user aborts an interactive prompt
+	// (Ctrl-C / esc). The entrypoint wires it to the setup context cancel
+	// func so the engine takes its interrupted (resumable) path.
+	onCancel func()
+	// verbose forwards raw engine log lines to the LogWriter's next writer.
+	verbose bool
+	// now is the clock used for stage elapsed time (tests override it).
+	now func() time.Time
+
+	stages *stageTracker
+	// readSecret replaces the hidden terminal read (package tests only).
+	readSecret func() (string, error)
 }
 
-// New returns a terminal UI reading from in and writing to out.
+// New returns a terminal UI reading from in and writing to out, with the
+// interaction mode detected from the streams and the environment.
 func New(in io.Reader, out io.Writer) *UI {
-	return &UI{in: bufio.NewReader(in), out: out}
+	mode := DetectMode(in, out)
+	u := &UI{
+		rawIn:  in,
+		in:     bufio.NewReader(in),
+		out:    newSyncWriter(out),
+		errOut: os.Stderr,
+		mode:   mode,
+		now:    time.Now,
+	}
+	u.color = mode != ModePlain && colorsEnabled(out)
+	if mode != ModePlain && !u.color {
+		// Force a global no-color profile so Huh themes and Lip Gloss
+		// styles render plain text (NO_COLOR / CLICOLOR=0 / dumb term).
+		lipgloss.SetColorProfile(termenv.Ascii)
+	}
+	u.width = 80
+	if f, ok := out.(*os.File); ok && term.IsTerminal(f.Fd()) {
+		if w, _, err := term.GetSize(f.Fd()); err == nil && w > 0 {
+			u.width = clamp(w, 40, 100)
+		}
+	}
+	u.stages = newStageTracker(u)
+	return u
 }
 
-// Confirm implements provision.UI.
+// DetectMode returns the interaction mode for the given streams.
+func DetectMode(in io.Reader, out io.Writer) Mode {
+	fin, okIn := in.(*os.File)
+	fout, okOut := out.(*os.File)
+	if !okIn || !okOut {
+		return ModePlain
+	}
+	if !term.IsTerminal(fin.Fd()) || !term.IsTerminal(fout.Fd()) {
+		return ModePlain
+	}
+	if os.Getenv("TERM") == "dumb" {
+		return ModePlain
+	}
+	if os.Getenv("MISTRAL_REVIEW_ACCESSIBLE") != "" {
+		return ModeAccessible
+	}
+	return ModeInteractive
+}
+
+// StdinIsTerminal reports whether in is a terminal (used by the entrypoint
+// for non-interactive hints).
+func StdinIsTerminal(in io.Reader) bool {
+	f, ok := in.(*os.File)
+	return ok && term.IsTerminal(f.Fd())
+}
+
+// colorsEnabled reports whether colored output is appropriate for out.
+func colorsEnabled(out io.Writer) bool {
+	f, ok := out.(*os.File)
+	if !ok || !term.IsTerminal(f.Fd()) {
+		return false
+	}
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	if os.Getenv("CLICOLOR") == "0" {
+		return false
+	}
+	return os.Getenv("TERM") != "dumb"
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// Mode returns the detected interaction mode.
+func (u *UI) Mode() Mode { return u.mode }
+
+// SetOnCancel wires the abort hook called when an interactive prompt is
+// cancelled by the user (Ctrl-C / esc).
+func (u *UI) SetOnCancel(f func()) { u.onCancel = f }
+
+// SetVerbose enables forwarding of raw engine log lines by LogWriter.
+func (u *UI) SetVerbose(v bool) { u.verbose = v }
+
+// SetSteps overrides the stage order and total used by ReportStage and the
+// log bridge (default: provision.SetupSteps). The update command passes its
+// own subset.
+func (u *UI) SetSteps(steps []string) { u.stages.setSteps(steps) }
+
+// Confirm implements provision.UI. Interactive mode uses a Huh confirm with
+// the safe default (No) accepted by Enter; other modes keep the historic
+// line-based "[y/N]" prompt.
 func (u *UI) Confirm(ctx context.Context, message string) (bool, error) {
+	if u.mode == ModeInteractive {
+		return u.confirmInteractive(ctx, message)
+	}
 	for {
 		fmt.Fprintf(u.out, "%s [y/N] ", message)
 		line, err := u.readLine(ctx)
@@ -43,8 +284,20 @@ func (u *UI) Confirm(ctx context.Context, message string) (bool, error) {
 	}
 }
 
-// Ask implements provision.UI.
+// Ask implements provision.UI. Interactive mode prefills the displayed
+// default so Enter accepts it; an explicitly cleared field still falls back
+// to the default, matching the line-based semantics.
 func (u *UI) Ask(ctx context.Context, prompt, defaultValue string) (string, error) {
+	if u.mode == ModeInteractive {
+		value, err := u.askInteractive(ctx, prompt, defaultValue)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(value) == "" {
+			return defaultValue, nil
+		}
+		return value, nil
+	}
 	if defaultValue != "" {
 		fmt.Fprintf(u.out, "%s [%s] ", prompt, defaultValue)
 	} else {
@@ -61,20 +314,23 @@ func (u *UI) Ask(ctx context.Context, prompt, defaultValue string) (string, erro
 	return line, nil
 }
 
-// Show implements provision.UI.
+// Show implements provision.UI. While a stage is active the message is
+// indented under its header so transcripts read as stage content.
 func (u *UI) Show(ctx context.Context, message string) {
+	message = strings.TrimRight(message, "\n")
+	if u.stages.active() != "" {
+		fmt.Fprintf(u.out, "  %s\n", strings.ReplaceAll(message, "\n", "\n  "))
+		return
+	}
 	fmt.Fprintln(u.out, message)
 }
 
-// Manual implements provision.UI.
+// Manual implements provision.UI. The block is rendered with Lip Gloss
+// styling when color is available; the confirmation stays line-based in
+// every mode (Enter = done, "abort" = stop) so scripted and accessible
+// flows keep working.
 func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
-	fmt.Fprintf(u.out, "\n=== MANUAL STEP: %s ===\n", step.Title)
-	for i, instruction := range step.Instructions {
-		fmt.Fprintf(u.out, "%d. %s\n", i+1, instruction)
-	}
-	for _, link := range step.Links {
-		fmt.Fprintf(u.out, "   %s: %s\n", link.Label, link.URL)
-	}
+	u.renderManualBlock(step)
 	fmt.Fprintf(u.out, "Press Enter once done (%s), or type 'abort' to stop. ", step.ConfirmLabel)
 	line, err := u.readLine(ctx)
 	if err != nil {
@@ -88,7 +344,203 @@ func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 
 // Fail implements provision.UI.
 func (u *UI) Fail(ctx context.Context, err error) {
+	if u.color {
+		fmt.Fprintf(u.out, "%s %v\n", lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render("ERROR:"), err)
+		return
+	}
 	fmt.Fprintf(u.out, "ERROR: %v\n", err)
+}
+
+// Select is an optional typed widget (not part of provision.UI): it asks the
+// user to pick exactly one of options, with defaultValue pre-selected.
+// Interactive mode uses a Huh select; other modes print a numbered list and
+// accept a number, the literal value, or an empty line for the default.
+func (u *UI) Select(ctx context.Context, title string, options []string, defaultValue string) (string, error) {
+	if len(options) == 0 {
+		return "", fmt.Errorf("terminalui: Select called with no options")
+	}
+	if u.mode == ModeInteractive {
+		return u.selectInteractive(ctx, title, options, defaultValue)
+	}
+	fmt.Fprintln(u.out, title)
+	for i, o := range options {
+		fmt.Fprintf(u.out, "  %d. %s\n", i+1, o)
+	}
+	defIdx := indexOf(options, defaultValue)
+	for {
+		if defIdx >= 0 {
+			fmt.Fprintf(u.out, "Enter a number 1-%d [%d]: ", len(options), defIdx+1)
+		} else {
+			fmt.Fprintf(u.out, "Enter a number 1-%d: ", len(options))
+		}
+		line, err := u.readLine(ctx)
+		if err != nil {
+			return "", err
+		}
+		line = strings.TrimSpace(line)
+		if line == "" && defIdx >= 0 {
+			return options[defIdx], nil
+		}
+		if n, err := strconv.Atoi(line); err == nil && n >= 1 && n <= len(options) {
+			return options[n-1], nil
+		}
+		if idx := indexOf(options, line); idx >= 0 {
+			return options[idx], nil
+		}
+		fmt.Fprintln(u.out, "Please enter a listed number (or the exact value).")
+	}
+}
+
+// MultiSelect is an optional typed widget (not part of provision.UI): it
+// asks the user to pick any subset of options. Interactive mode uses a Huh
+// multi-select; other modes print a numbered checklist and accept
+// comma-separated numbers, an empty line (keep the shown defaults) or
+// "none" (clear the selection).
+func (u *UI) MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error) {
+	if len(options) == 0 {
+		return nil, fmt.Errorf("terminalui: MultiSelect called with no options")
+	}
+	if u.mode == ModeInteractive {
+		return u.multiSelectInteractive(ctx, title, options, defaults)
+	}
+	fmt.Fprintln(u.out, title)
+	for i, o := range options {
+		mark := " "
+		if indexOf(defaults, o) >= 0 {
+			mark = "x"
+		}
+		fmt.Fprintf(u.out, "  %d. [%s] %s\n", i+1, mark, o)
+	}
+	for {
+		fmt.Fprint(u.out, "Enter numbers comma-separated (empty keeps the shown selection, 'none' clears): ")
+		line, err := u.readLine(ctx)
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			return append([]string(nil), defaults...), nil
+		}
+		if strings.EqualFold(line, "none") {
+			return nil, nil
+		}
+		var picked []string
+		valid := true
+		for _, part := range strings.Split(line, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || n < 1 || n > len(options) {
+				fmt.Fprintf(u.out, "Invalid selection %q (numbers 1-%d).\n", strings.TrimSpace(part), len(options))
+				valid = false
+				break
+			}
+			picked = append(picked, options[n-1])
+		}
+		if valid {
+			return picked, nil
+		}
+	}
+}
+
+// Hidden is an optional typed widget (not part of provision.UI): it reads a
+// secret with no echo. The decision is based on stdin, not on the display
+// mode: whenever stdin is a terminal the secret is read from it with echo
+// disabled — interactive mode uses a masked Huh input, other modes (accessible,
+// TERM=dumb, or stdout redirected to a file or pipe) read the TTY directly.
+// When the UI output is not a terminal the prompt is written to errOut
+// (stderr by default) so it stays visible. Piped or redirected stdin is
+// always refused: a secret must never be read from a pipe or file where it
+// could be echoed or captured. The value is returned to the caller only; it
+// is never written to any output.
+func (u *UI) Hidden(ctx context.Context, prompt string) (string, error) {
+	if u.readSecret != nil {
+		fmt.Fprintf(u.out, "%s ", prompt)
+		return u.readSecret()
+	}
+	f, ok := u.rawIn.(*os.File)
+	if !ok || !term.IsTerminal(f.Fd()) {
+		return "", errNonTerminalSecret
+	}
+	if u.mode == ModeInteractive {
+		return u.hiddenInteractive(ctx, prompt)
+	}
+	u.hiddenMu.Lock()
+	defer u.hiddenMu.Unlock()
+	// The prompt goes to the UI output when it is a terminal; otherwise to
+	// errOut so the user still sees it when stdout is redirected.
+	w := io.Writer(u.out)
+	if !term.IsTerminal(u.out.Fd()) {
+		w = u.errOut
+		fmt.Fprintln(w, "note: stdout is not a terminal; the hidden prompt is shown here on stderr (input is never echoed).")
+	}
+	fmt.Fprintf(w, "%s ", prompt)
+	line, err := u.readPasswordCtx(ctx, f)
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// End the prompt line once the read completed (success or error),
+		// but not on cancellation, matching the historic behavior.
+		fmt.Fprintln(w)
+	}
+	return line, err
+}
+
+// Note is an optional typed widget (not part of provision.UI): it prints a
+// semantically labeled line (INFO / OK / WARN / ERROR).
+func (u *UI) Note(ctx context.Context, kind, message string) {
+	prefix := map[string]string{
+		NoteInfo:    "INFO",
+		NoteSuccess: "OK",
+		NoteWarning: "WARN",
+		NoteError:   "ERROR",
+	}[kind]
+	if prefix == "" {
+		prefix = "INFO"
+	}
+	if u.color {
+		style := lipgloss.NewStyle().Bold(true)
+		switch kind {
+		case NoteSuccess:
+			style = style.Foreground(lipgloss.Color("2"))
+		case NoteWarning:
+			style = style.Foreground(lipgloss.Color("3"))
+		case NoteError:
+			style = style.Foreground(lipgloss.Color("1"))
+		}
+		fmt.Fprintf(u.out, "%s %s\n", style.Render(prefix), message)
+		return
+	}
+	fmt.Fprintf(u.out, "%s %s\n", prefix, message)
+}
+
+// ReportStage is an optional typed widget (not part of provision.UI): it
+// renders one provisioning stage transition. status is one of "started",
+// "done", "failed", "interrupted", "skipped"; detail carries an optional
+// error line for "failed". The engine may call it directly (see
+// docs/terminal.md); today the LogWriter bridge derives the same calls from
+// the engine's progress log.
+func (u *UI) ReportStage(ctx context.Context, id, status, detail string) {
+	u.stages.report(id, status, detail)
+}
+
+// LogWriter returns an io.Writer to install as provision.Deps.Log. Engine
+// progress lines ("step <id>: started|done|failed|interrupted|already done")
+// are rendered as numbered stages on the UI output; every other line is
+// forwarded to next only in verbose mode. It is a temporary bridge until the
+// engine calls ReportStage directly (see docs/terminal.md).
+func (u *UI) LogWriter(next io.Writer) io.Writer {
+	return u.stages.logWriter(next)
+}
+
+// readPasswordCtx reads one line from the TTY f with echo disabled, honoring
+// ctx cancellation. The read is cancellable on every supported platform
+// (see readpassword_*.go): the terminal state is restored before return on
+// every path — including Ctrl-C, which the entrypoint maps to ctx
+// cancellation — and no reader goroutine is left blocked on the terminal to
+// steal the next prompt's input.
+func (u *UI) readPasswordCtx(ctx context.Context, f *os.File) (string, error) {
+	line, err := readPasswordTTY(ctx, f)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }
 
 func (u *UI) readLine(ctx context.Context) (string, error) {
@@ -106,8 +558,23 @@ func (u *UI) readLine(ctx context.Context) (string, error) {
 		if r.err != nil && r.line == "" {
 			return "", r.err
 		}
+		if u.mode == ModePlain {
+			// No terminal echo reaches the output in plain mode (pipes,
+			// files, CI): end the prompt line ourselves so captures stay
+			// readable. TTY modes rely on the terminal echo instead.
+			fmt.Fprintln(u.out)
+		}
 		return strings.TrimRight(r.line, "\r\n"), nil
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
+}
+
+func indexOf(list []string, value string) int {
+	for i, v := range list {
+		if v == value {
+			return i
+		}
+	}
+	return -1
 }

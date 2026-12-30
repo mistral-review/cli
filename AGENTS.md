@@ -3,7 +3,8 @@
 Go CLI (`github.com/mistral-review/cli`, Go 1.24) that provisions, updates,
 and diagnoses the Mistral Review worker from the local machine. The worker
 itself runs on Mistral Apps afterwards; this repository is the local
-installer only.
+installer only. Deployment currently wraps the external Mistral CLI; direct
+REST deployment is an evaluation, not an implemented alternative.
 
 ## Commands
 
@@ -20,18 +21,33 @@ installer only.
 ## Repository layout
 
 - `cmd/mistral-review/main.go`: entry point.
-- `internal/cli/`: command dispatch (`setup`, `update`, `doctor`, `uninstall`).
-- `internal/provision/`: guided provisioning and the local web assistant.
+- `internal/cli/`: command dispatch (`setup`, `update`, `doctor`, `uninstall`),
+  setup briefing and the hidden local provisioning-key prompt.
+- `internal/provision/`: guided provisioning, stable target/deployment
+  identity, resumable state transitions and workspace-secret safety.
 - `internal/config/`, `internal/state/`: configuration and local state.
 - `internal/github/`: GitHub API calls (App JWT over HTTPS).
+- `internal/mistralapi/`: documented Mistral API calls, deployment listing and
+  namespaced workspace-secret writes.
 - `internal/release/`: fetch and verify worker release archives.
-- `internal/doctor/`: read-only diagnostics.
-- `internal/uninstall/`: inventory and guided removal.
-- `internal/terminalui/`: terminal UI helpers.
+- `internal/doctor/`: read-only diagnostics, including identity and secret
+  metadata warnings.
+- `internal/uninstall/`: inventory, ownership-aware manual remote checklist,
+  and guided local removal.
+- `internal/terminalui/`: terminal UI helpers and plain/accessible modes.
+- `internal/webui/`: embedded loopback web assistant and its security model.
 - Tests live next to the code as `*_test.go` files.
-- `docs/`: `security.md` (security model of the local web assistant),
-  `release-contract.md` (release assets), `distribution.md` (binary
-  distribution and release process), `provisioning.md`, `limits.md`.
+- `docs/`: user and maintainer documentation:
+  - `provisioning.md`: complete setup/update/doctor/uninstall procedure;
+  - `terminal.md`: web/terminal modes, SSH and key cleanup;
+  - `workspace-secrets.md`: namespaced secrets, legacy fallback and resume
+    reconciliation;
+  - `deployment-identity.md`: stable identities and the direct REST evaluation;
+  - `security.md`: local web assistant and credential security;
+  - `release-contract.md`: artifact and version compatibility contracts;
+  - `distribution.md`: binary distribution and release process;
+  - `limits.md`: simulated versus live verification and known limits;
+  - `e2e.md`: browser/process journey harness.
 - `skill/SKILL.md`: user-facing skill distributed with the binary.
 - `install.sh` / `install.ps1`: user-space installers (macOS/Linux,
   Windows); `tests/install/`: their fixture-based test suites. Keep
@@ -45,15 +61,29 @@ installer only.
 ## Rules
 
 - Never print, log, or persist secrets. `MISTRAL_API_KEY` is read from the
-  environment at call time; credentials live only in
-  `~/.mistral-review/credentials.json` (0600, directory 0700). Read
-  `docs/security.md` before touching anything that handles credentials.
-- `doctor` is read-only: it never displays secrets and never modifies state.
+  environment at call time; a prompted key is held only in the process
+  environment and cleared on exit. Credentials live only in the selected
+  state directory's `credentials.json` (0600, directory 0700, or the
+  equivalent user-only ACL on Windows). Read `docs/security.md` before
+  touching anything that handles credentials.
+- `doctor` is read-only: it never displays secrets and never modifies state
+  or remote resources. Its remote calls are `GET` requests.
 - The local web assistant binds `127.0.0.1` only, validates the `Host`
-  header, and requires the per-session token on every state-changing
-  endpoint. Keep those properties; `docs/security.md` describes the model.
+  header, requires the per-session token on every state-changing endpoint,
+  validates Origin when present, and binds each response to a unique prompt
+  ID. Keep those properties; `docs/security.md` describes the model.
+- Automatic workspace-secret writes require a confirmed stable
+  `state.WorkspaceID`, a per-install namespace, explicit authorization and
+  persisted operation/intent metadata. Never silently adopt legacy
+  fixed-prefix resources or treat an intent/confirmation as ownership.
+- The external Mistral CLI remains the deploy mechanism until the direct REST
+  flow has authorized disposable-workspace validation, packing parity,
+  rollout/identity checks and a migration path. Do not document it as live or
+  adopted prematurely.
 - Tests use simulated scopes and fake credentials; no real account is
-  required, and none may appear in tests, fixtures, or logs.
+  required, and none may appear in tests, fixtures, or logs. Documentation
+  must distinguish simulated verification from live validation and must not
+  contain internal coordination notes.
 - Governance files (`LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`,
   `CODE_OF_CONDUCT.md`, `.github/`) are maintainer-managed; propose changes
   through a pull request, and see [CONTRIBUTING.md](CONTRIBUTING.md) for

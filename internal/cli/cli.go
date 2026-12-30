@@ -32,6 +32,8 @@ var (
 	newRunner       = func() preflight.Runner { return preflight.ExecRunner{} }
 	deployFunc      = provision.ExecDeploy
 	openBrowserFunc = provision.OpenBrowser
+	stdinIsTerminal = terminalui.StdinIsTerminal
+	newAssistant    = func() (*webui.Server, error) { return webui.New() }
 )
 
 const usage = `mistral-review — local installer for the Mistral Review worker
@@ -50,17 +52,40 @@ Common flags:
   --mistral-api-url URL      Mistral API base (default https://api.mistral.ai)
 
 Environment:
-  MISTRAL_API_KEY            required for the Mistral API calls (never stored, never displayed)
+  MISTRAL_API_KEY            temporary provisioning key for the Mistral management API calls
+                             (webhook, trigger, secret bindings). Never stored, never displayed.
+                             If absent, setup/update ask once on the local terminal with hidden
+                             input — before the web or terminal UI starts, never in a browser
+                             form. Automation: provide it via the environment.
   MISTRAL_REVIEW_HOME        state directory override
+  NO_COLOR                   disable colored output (also CLICOLOR=0)
+  MISTRAL_REVIEW_ACCESSIBLE  set to 1 for line-based, screen-reader-friendly prompts on a TTY
+  TERM=dumb                  force plain line-based output
 
 setup flags:
   --release-version X.Y.Z    worker release to install (default 0.1.0)
   --from-disk                deploy the extracted archive with ` + "`mistral apps deploy --from-disk`" + ` (experimental; default true)
-  --ui web|terminal          interaction surface (default web; the loopback assistant always runs for the GitHub callback)
-  --no-browser               do not auto-open the browser
+  --ui web|terminal          interaction surface (default web):
+                               web      guided wizard in the browser (loopback assistant, 127.0.0.1 only)
+                               terminal prompts here; the browser is used only for GitHub/Studio
+                                        steps, which print copyable URLs
+                             The loopback assistant always runs for the GitHub manifest callback.
+  --no-browser               do not auto-open URLs; browser-only steps print copyable links
+  --verbose                  show raw engine diagnostics on stderr (retry counters, subprocess commands)
 
 update flags:
   --release-version X.Y.Z    target worker release (required)
+  --ui web|terminal          interaction surface (default terminal)
+  --no-browser               do not auto-open URLs; browser-only steps print copyable links
+  --verbose                  show raw engine diagnostics on stderr
+
+Notes:
+  - Non-terminal stdin/stdout (pipes, CI, files) always gets plain output without ANSI sequences.
+  - Over SSH, use --ui terminal --no-browser (copyable URLs) or forward the loopback port for --ui web.
+  - Ctrl-C cancels the current prompt; the run stays resumable — rerun the same command.
+  - In web mode the loopback assistant stays available briefly after the run ends ONLY when a
+    browser actually loaded the assistant page, so the final outcome stays visible; runs no
+    browser connected to (automation, terminal mode) exit immediately.
 
 uninstall flags:
   --yes                      skip the typed confirmation
@@ -161,18 +186,47 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	version := fs.String("release-version", provision.DefaultReleaseVersion, "worker release version (X.Y.Z)")
 	fromDisk := fs.Bool("from-disk", true, "deploy the extracted archive with --from-disk (experimental)")
 	uiMode := fs.String("ui", "web", "interaction surface: web or terminal")
-	noBrowser := fs.Bool("no-browser", false, "do not auto-open the browser")
+	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
+	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *uiMode != "web" && *uiMode != "terminal" {
+		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
 	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
 
+	// One terminal UI up front: it asks for the provisioning key (hidden)
+	// before either interaction mode starts, and drives the terminal mode.
+	termUI := terminalui.New(stdin, stdout)
+	termUI.SetVerbose(*verbose)
+
+	printSetupBriefing(stdout, *uiMode)
+	if *uiMode == "web" && !stdinIsTerminal(stdin) {
+		fmt.Fprintln(stdout, "Note: stdin is not a terminal. For a fully terminal-driven install use --ui terminal --no-browser")
+		fmt.Fprintln(stdout, "(browser-only steps print copyable URLs); over SSH, forward the loopback port or use terminal mode.")
+	}
+	if *noBrowser {
+		fmt.Fprintln(stdout, "Browser auto-open is disabled (--no-browser): every browser-only step below prints a copyable URL.")
+	}
+	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	// Explicit refusal paths (assistant Abort button, Ctrl-C in a terminal
+	// prompt) cancel the setup context; the current step stays resumable.
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	defer cancelSetup()
+	termUI.SetOnCancel(cancelSetup)
+
 	// The loopback web assistant always runs: it hosts the GitHub manifest
 	// callback even when prompts happen on the terminal.
-	assistant, err := webui.New()
+	assistant, err := newAssistant()
 	if err != nil {
 		return err
 	}
@@ -186,11 +240,14 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	case "web":
 		ui = assistant
 	case "terminal":
-		ui = terminalui.New(stdin, stdout)
-	default:
-		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
+		ui = termUI
 	}
 
+	logOutput := io.Writer(stderr)
+	if *uiMode == "terminal" {
+		// Render engine progress as numbered stages on the terminal.
+		logOutput = termUI.LogWriter(stderr)
+	}
 	deps := provision.Deps{
 		Store:   store,
 		Runner:  newRunner(),
@@ -200,35 +257,13 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Deploy:  deployFunc,
 		UI:      ui,
 		Browser: assistant,
-		Log:     stderr,
+		Log:     logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
 		return err
 	}
-	assistant.SetStatusFunc(func() []webui.StepView {
-		// Read the PERSISTED state instead of the engine's in-memory
-		// state: the HTTP handlers run on their own goroutines while the
-		// engine mutates its state concurrently. state.json is written
-		// atomically (temp file + rename), so concurrent reads are safe
-		// and never observe a partial file.
-		views := make([]webui.StepView, 0, len(provision.SetupSteps))
-		st, err := store.Load()
-		for _, id := range provision.SetupSteps {
-			status := state.StatusPending
-			if err == nil {
-				if rec := st.Steps[id]; rec != nil {
-					status = rec.Status
-				}
-			}
-			views = append(views, webui.StepView{ID: id, Status: status})
-		}
-		return views
-	})
-	// Explicit refusal path from the assistant page: cancel the setup
-	// context; the current step stays resumable.
-	setupCtx, cancelSetup := context.WithCancel(ctx)
-	defer cancelSetup()
+	assistant.SetStatusFunc(stepStatusFunc(store, provision.SetupSteps))
 	assistant.SetAbortFunc(cancelSetup)
 	assistant.Start()
 	fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
@@ -243,13 +278,71 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		ReleaseVersion: *version,
 		FromDisk:       *fromDisk,
 	})
+	printKeyFootnotes(stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "\nSetup stopped: %v\n", err)
 		fmt.Fprintf(stderr, "Rerun `mistral-review setup` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n")
-		return err
+	} else {
+		fmt.Fprintf(stdout, "\nSetup finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
 	}
-	fmt.Fprintf(stdout, "\nSetup finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
-	return nil
+	// Issue #7 lifecycle: an interactive web run keeps the loopback
+	// assistant alive in a bounded way after the engine returns, so the
+	// browser user sees the final page — the completion screen, or the
+	// error with resume instructions — instead of a dead connection.
+	// The window is entered only when a browser actually loaded the
+	// assistant home page (assistant.Visited): terminal mode, automation
+	// without a browser and already-interrupted runs close immediately,
+	// so they never wait — even on a terminal stdin with no browser, and
+	// even when stdin is piped while a browser is actively connected.
+	if keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
+		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
+		assistant.Finish(err)
+		assistant.WaitClosed(ctx)
+	}
+	return err
+}
+
+// keepAssistantForFinalPage reports whether the run should keep the loopback
+// assistant alive in a bounded way after the engine returns, so the browser
+// user sees the final page (issue #7). Only a web run where a browser actually
+// loaded the assistant home page qualifies: terminal mode uses the assistant
+// solely for the GitHub manifest callback, and automation — or any run no
+// browser connected to — must exit without extra delay. stdin being a
+// terminal is deliberately NOT the signal: a piped stdin with an active
+// browser still gets the final page, and a terminal stdin without any
+// browser never waits.
+func keepAssistantForFinalPage(uiMode string, visited bool, ctx context.Context) bool {
+	return uiMode == "web" && visited && ctx.Err() == nil
+}
+
+// updateSteps is the step order of `mistral-review update`: a subset of the
+// setup stages. It mirrors provision.Engine.Update; the terminal step list
+// and the web assistant status provider both read it.
+var updateSteps = []string{
+	provision.StepPreflight, provision.StepRelease, provision.StepDeploy,
+	provision.StepSecrets, provision.StepVerify,
+}
+
+// stepStatusFunc returns the assistant status provider over the given step
+// IDs. It reads the PERSISTED state instead of the engine's in-memory state:
+// the HTTP handlers run on their own goroutines while the engine mutates its
+// state concurrently. state.json is written atomically (temp file + rename),
+// so concurrent reads are safe and never observe a partial file.
+func stepStatusFunc(store *state.Store, ids []string) func() []webui.StepView {
+	return func() []webui.StepView {
+		views := make([]webui.StepView, 0, len(ids))
+		st, err := store.Load()
+		for _, id := range ids {
+			status := state.StatusPending
+			if err == nil {
+				if rec := st.Steps[id]; rec != nil {
+					status = rec.Status
+				}
+			}
+			views = append(views, webui.StepView{ID: id, Status: status})
+		}
+		return views
+	}
 }
 
 func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -259,26 +352,62 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	version := fs.String("release-version", "", "target worker release version (X.Y.Z), required")
 	fromDisk := fs.Bool("from-disk", true, "deploy with --from-disk (experimental)")
 	uiMode := fs.String("ui", "terminal", "interaction surface: web or terminal")
+	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
+	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *version == "" {
 		return fmt.Errorf("update requires --release-version X.Y.Z")
 	}
+	if *uiMode != "web" && *uiMode != "terminal" {
+		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
+	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
-	var ui provision.UI = terminalui.New(stdin, stdout)
+	termUI := terminalui.New(stdin, stdout)
+	termUI.SetVerbose(*verbose)
+	// Update runs a subset of the setup stages, in this order.
+	termUI.SetSteps(updateSteps)
+	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	updateCtx, cancelUpdate := context.WithCancel(ctx)
+	defer cancelUpdate()
+	termUI.SetOnCancel(cancelUpdate)
+
+	var ui provision.UI = termUI
+	logOutput := io.Writer(termUI.LogWriter(stderr))
+	var assistant *webui.Server
 	if *uiMode == "web" {
-		assistant, err := webui.New()
+		assistant, err = newAssistant()
 		if err != nil {
 			return err
 		}
 		defer assistant.Close()
+		// The Abort button cancels the update context: the current step
+		// stops and stays resumable — the same contract as setup. Without
+		// this handler the button was a no-op.
+		assistant.SetAbortFunc(cancelUpdate)
+		assistant.SetStatusFunc(stepStatusFunc(store, updateSteps))
+		// The final pages and the abort button must name the update
+		// command and its resume instructions, not setup's.
+		assistant.SetRunInfo("update", "mistral-review update --release-version "+*version)
+		if !*noBrowser {
+			assistant.SetOpenFunc(openBrowserFunc())
+		}
 		assistant.Start()
-		fmt.Fprintf(stdout, "Local web assistant listening on %s\n", assistant.URL())
+		fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
+		fmt.Fprintf(stdout, "Open %s in your browser to follow the update.\n", assistant.URL())
+		if err := assistant.Open(assistant.URL()); err != nil {
+			fmt.Fprintf(stderr, "could not open the browser automatically: %v\n", err)
+		}
 		ui = assistant
+		logOutput = stderr
 	}
 	deps := provision.Deps{
 		Store:   store,
@@ -288,13 +417,29 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		Mistral: common.mistralClient(),
 		Deploy:  deployFunc,
 		UI:      ui,
-		Log:     stderr,
+		Log:     logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
 		return err
 	}
-	return engine.Update(ctx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
+	err = engine.Update(updateCtx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
+	printKeyFootnotes(stdout)
+	if err != nil {
+		fmt.Fprintf(stderr, "\nUpdate stopped: %v\n", err)
+		fmt.Fprintf(stderr, "Rerun `mistral-review update --release-version %s` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n", *version)
+	} else {
+		fmt.Fprintf(stdout, "\nUpdate finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
+	}
+	// Issue #7 lifecycle, same as setup: only when a browser actually
+	// loaded the assistant does the run keep it alive in a bounded way for
+	// the final page; automation without a browser exits immediately.
+	if assistant != nil && keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
+		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
+		assistant.Finish(err)
+		assistant.WaitClosed(ctx)
+	}
+	return err
 }
 
 func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {

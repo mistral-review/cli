@@ -14,7 +14,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/mistral-review/cli/internal/doctor"
 	"github.com/mistral-review/cli/internal/github"
+	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/state"
 )
 
@@ -22,7 +24,7 @@ import (
 type Resource struct {
 	Name       string
 	Identifier string
-	Origin     string // "created by installer", "pre-existing (preserved)", "shared (preserved)", "local"
+	Origin     string // "created by installer", "updated by installer (…)", "pre-existing (preserved)", "shared (preserved)", "ambiguous (manual verification required)", "local"
 	Action     string
 }
 
@@ -96,12 +98,108 @@ func Inventory(st *state.State, githubClient *github.Client) []Resource {
 			Action:     "manual: Mistral Studio > Triggers",
 		})
 	}
-	out = append(out, Resource{
-		Name:       "Workspace secrets",
-		Identifier: "mistral-review-* (created manually in Secrets Manager)",
-		Origin:     "shared (preserved)",
-		Action:     "manual: Mistral Studio > Secrets Manager — delete only the secrets you created for this installation",
-	})
+	// Workspace secrets inventory (issue #12): use the persisted per-install
+	// metadata instead of global-name assumptions, and claim ownership only
+	// for records that pass the shared per-record validation (record
+	// namespace, key/name, expected env, workspace ID and metadata coherence
+	// — see doctor.ClassifyOwnership). Intents and legacy, mismatched,
+	// malformed or unverifiable records stay in an ambiguous/manual-
+	// verification bucket: their content is withheld and no deletion is
+	// suggested for them.
+	meta, metaErr := provision.ReadWorkspaceSecretMetadata(st.Config)
+	switch {
+	case metaErr != nil:
+		out = append(out, Resource{
+			Name:       "Workspace secrets",
+			Identifier: "metadata corrupted: " + firstLineUninstall(metaErr.Error()),
+			Origin:     "ambiguous (manual verification required)",
+			Action:     "manual: reconcile the state file, then verify exact secret names in Mistral Studio > Secrets Manager before deleting anything",
+		})
+	case meta.Namespace == "" && len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil:
+		// No automatic provisioning metadata: legacy manual install.
+		out = append(out, Resource{
+			Name:       "Workspace secrets",
+			Identifier: "mistral-review-* (created manually in Secrets Manager; no per-install namespace recorded)",
+			Origin:     "shared (preserved)",
+			Action:     "manual: Mistral Studio > Secrets Manager — delete only the secrets you created for this installation",
+		})
+	default:
+		class := doctor.ClassifyOwnership(meta, st.WorkspaceID, st.Resources.DeploymentName)
+		if class.Namespace == "" {
+			// Legacy fixed-prefix metadata (or an invalid namespace, which
+			// the classifier withholds): no record is claimable and no
+			// record content is displayed.
+			out = append(out, Resource{
+				Name:       "Workspace secrets (legacy)",
+				Identifier: fmt.Sprintf("fixed-prefix records without a valid per-install namespace (%d operation record(s), %d write intent(s)); none claimed as owned", len(meta.Operations), len(meta.WriteIntents)),
+				Origin:     "ambiguous (manual verification required)",
+				Action:     "manual: verify ownership in Mistral Studio > Secrets Manager before changing anything; legacy records are never adopted and no deletion is suggested by this inventory",
+			})
+		} else {
+			// Owned operations: the names passed per-record validation, so
+			// they are safe to display. The origin distinguishes created
+			// from updated so an update record is never mislabeled as a
+			// creation.
+			for _, owned := range class.Owned {
+				origin := "created by installer"
+				if owned.Kind == provision.SecretOpUpdated {
+					origin = "updated by installer (new version of an installer-owned name)"
+				}
+				out = append(out, Resource{
+					Name:       "Workspace secret",
+					Identifier: fmt.Sprintf("%s (env %s, %s)", owned.Name, owned.EnvVar, owned.Kind),
+					Origin:     origin,
+					Action:     "manual: Mistral Studio > Secrets Manager > " + owned.Name + " — verify the exact name and ownership before deleting",
+				})
+			}
+			// Rejected operation records: aggregated, content withheld, no
+			// deletion suggested.
+			if n := doctor.RejectedTotal(class.RejectedOperations); n > 0 {
+				out = append(out, Resource{
+					Name:       "Workspace secret records (not validated)",
+					Identifier: fmt.Sprintf("%d operation record(s) failed ownership validation (%s); names withheld", n, doctor.DescribeRejections(class.RejectedOperations)),
+					Origin:     "ambiguous (manual verification required)",
+					Action:     "manual: verify the current secrets in Mistral Studio > Secrets Manager; unvalidated records are not claimed as owned and no deletion is suggested by this inventory",
+				})
+			}
+			// Coherent write intents: aggregated by status, names withheld.
+			// Intents are never ownership records.
+			if len(class.IntentCounts) > 0 {
+				parts := make([]string, 0, len(class.IntentCounts))
+				for _, status := range []provision.WorkspaceSecretIntentStatus{provision.SecretIntentUncertain, provision.SecretIntentInProgress, provision.SecretIntentRejected} {
+					if count := class.IntentCounts[status]; count > 0 {
+						parts = append(parts, fmt.Sprintf("%d %s", count, status))
+					}
+				}
+				out = append(out, Resource{
+					Name:       "Workspace secret write intents (ambiguous)",
+					Identifier: strings.Join(parts, ", ") + "; names withheld",
+					Origin:     "ambiguous (manual verification required)",
+					Action:     "manual: a previous write may have applied; verify the current secrets and versions in Mistral Studio > Secrets Manager — intents are never ownership records and no deletion is suggested by this inventory",
+				})
+			}
+			if n := doctor.RejectedTotal(class.RejectedIntents); n > 0 {
+				out = append(out, Resource{
+					Name:       "Workspace secret write intents (not validated)",
+					Identifier: fmt.Sprintf("%d intent record(s) failed coherence validation (%s); names withheld", n, doctor.DescribeRejections(class.RejectedIntents)),
+					Origin:     "ambiguous (manual verification required)",
+					Action:     "manual: verify the current secrets in Mistral Studio > Secrets Manager; unvalidated intents are not claimed and no deletion is suggested by this inventory",
+				})
+			}
+			if class.BindingIntent.Present {
+				identifier := "binding intent record failed coherence validation (" + string(class.BindingIntent.Rejection) + "); details withheld"
+				if class.BindingIntent.Coherent {
+					identifier = fmt.Sprintf("ambiguous binding intent (status %s) for the recorded deployment", class.BindingIntent.Status)
+				}
+				out = append(out, Resource{
+					Name:       "Workspace secret binding (ambiguous intent)",
+					Identifier: identifier,
+					Origin:     "ambiguous (manual verification required)",
+					Action:     "manual: verify the deployment bindings in Mistral Studio > Deployments before changing anything — an intent is not proof and no change is suggested by this inventory",
+				})
+			}
+		}
+	}
 	out = append(out, Resource{
 		Name:       "Local state directory",
 		Identifier: "",
@@ -109,6 +207,27 @@ func Inventory(st *state.State, githubClient *github.Client) []Resource {
 		Action:     "removed by this command after confirmation (unless --keep-local)",
 	})
 	return out
+}
+
+// firstLineUninstall truncates an error to its first line, bounded, for
+// display in the inventory.
+func firstLineUninstall(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// installerWrittenOrigin reports whether an origin labels a resource as
+// written by this installer (created, or updated as a new version of an
+// installer-owned name). Only those resources go on the manual remote
+// checklist; ambiguous origins never do.
+func installerWrittenOrigin(origin string) bool {
+	return strings.HasPrefix(origin, "created by installer") || strings.HasPrefix(origin, "updated by installer")
 }
 
 // Run performs the uninstall flow. It makes no remote call at all.
@@ -170,7 +289,7 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Remaining manual steps (remote resources are still present):")
 	for _, r := range inventory {
-		if strings.HasPrefix(r.Origin, "created by installer") {
+		if installerWrittenOrigin(r.Origin) {
 			fmt.Fprintf(out, "- %s: %s\n", r.Name, r.Action)
 		}
 	}

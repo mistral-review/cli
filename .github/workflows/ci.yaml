@@ -5,8 +5,8 @@
 #     read-only and no secrets are exposed, so pull-request code runs without
 #     any privilege;
 #   - top-level permissions: contents: read only;
-#   - every action is pinned to a full-length commit SHA (see the table in
-#     docs/distribution.md);
+#   - every action is pinned to a full-length commit SHA (see
+#     docs/distribution.md and docs/e2e.md);
 #   - the release workflow is separate and manual-only; nothing here can
 #     publish.
 name: ci
@@ -56,6 +56,75 @@ jobs:
       # -race needs CGO; all three hosted runner images ship a C toolchain.
       - name: Test with the race detector
         run: go test -race ./...
+
+  e2e:
+    # Actual compiled/installed CLI journeys with loopback-only fake services.
+    # WebKit is unavailable on Windows; Chromium and terminal mode still run
+    # there. No real GitHub/Mistral credentials or cloud resources are used.
+    name: e2e (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          - os: macos-latest
+            runner: macos-26-intel
+          - os: windows-latest
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/e2e/package.json
+      - name: Install the pinned pnpm release
+        run: npm install --global pnpm@11.25.0
+      - name: Install e2e dependencies from the frozen lockfile
+        run: pnpm --dir tests/e2e install --frozen-lockfile
+      - name: Install Chromium and WebKit with Linux dependencies
+        if: runner.os == 'Linux'
+        run: pnpm --dir tests/e2e exec playwright install --with-deps chromium webkit
+      - name: Install Chromium and WebKit on macOS
+        if: runner.os == 'macOS'
+        run: pnpm --dir tests/e2e exec playwright install chromium webkit
+      - name: Install Chromium on Windows
+        if: runner.os == 'Windows'
+        run: pnpm --dir tests/e2e exec playwright install chromium
+      - name: Run compiled CLI, native browser, terminal and installed-artifact journeys
+        run: pnpm --dir tests/e2e test
+
+  webui:
+    # Browser checks for the embedded loopback web assistant
+    # (tests/webui/browser-check.mjs) with its OWN separate npm dependencies
+    # (tests/webui/package.json + package-lock.json — npm, not the pnpm
+    # setup of tests/e2e). Ubuntu only: both Chromium and WebKit run there.
+    # The harness uses synthetic prompts on loopback: no real GitHub/Mistral
+    # credentials or cloud resources are used.
+    name: webui (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/webui/package.json
+      - name: Install the webui check dependencies from the frozen lockfile
+        working-directory: tests/webui
+        run: npm ci
+      - name: Install Chromium and WebKit with Linux dependencies
+        working-directory: tests/webui
+        run: npx playwright install --with-deps chromium webkit
+      - name: Run the webui browser checks
+        working-directory: tests/webui
+        run: node browser-check.mjs
 
   install-sh:
     # Same decoupling as the go job: check name stays `install.sh (macos-latest)`

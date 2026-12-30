@@ -4,18 +4,35 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GitHub callback received — Mistral Review</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
-  a:focus-visible { outline: 3px solid #005fcc; outline-offset: 2px; }
-</style>
+<link rel="stylesheet" href="/assets/setup.css">
 </head>
 <body>
-<main>
-<h1>Callback received</h1>
-<p>The GitHub redirect was validated (single-use state, not expired) and the
-temporary code was recorded locally. The code is exchanged with api.github.com
-directly by the installer; it is never displayed on this page.</p>
-<p>Return to the <a href="/">setup assistant</a> to continue.</p>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <p class="brand">
+      <img class="brand__logo" src="/assets/art/logo.svg" alt="" width="32" height="32">
+      <span class="brand__name">Mistral Review</span>
+    </p>
+    <p class="topbar__meta">
+      <span class="badge badge--local">On this computer</span>
+    </p>
+  </div>
+</header>
+<main id="main" class="wrap main">
+<section class="card" aria-labelledby="callback-heading">
+  <h1 class="card__title" id="callback-heading">Callback received</h1>
+  <div class="notice notice--success" role="status">
+    <p class="notice__title">GitHub redirect validated</p>
+    <p>The redirect was validated (single-use state, not expired) and the temporary code was recorded locally. The code is exchanged with api.github.com directly by the installer; it is never displayed on this page.</p>
+  </div>
+  <p class="form__actions"><a class="btn btn--primary" href="/">Return to the setup assistant</a></p>
+</section>
 </main>
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <p class="footer__meta">Mistral Review · local setup assistant</p>
+  </div>
+</footer>
 </body>
 </html>

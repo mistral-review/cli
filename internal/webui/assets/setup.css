@@ -1,0 +1,1558 @@
+/* ==========================================================================
+   Mistral Review — local setup assistant: wizard design system
+   --------------------------------------------------------------------------
+   Reusable stylesheet for the embedded loopback web installer
+   (github.com/mistral-review/cli, issues #7 and #8). Design tokens, pixel
+   frames, buttons and artwork derive from the mistral-review/landing design
+   system (Apache-2.0); fonts are SIL OFL 1.1 — see NOTICES.md.
+
+   SERVING (integrator: webui handler)
+   - Serve this directory same-origin under /assets/, e.g.:
+       //go:embed assets
+       var assetsFS embed.FS
+       mux.Handle("/assets/", http.StripPrefix("/assets/",
+         http.FileServer(http.FS(assetsFS))))
+     with correct Content-Type per extension (text/css, font/woff2,
+     image/svg+xml, image/png) and a long Cache-Control (assets are
+     fingerprinted by the binary version).
+   - Templates reference it as <link rel="stylesheet" href="/assets/setup.css">
+     and art as /assets/art/logo.svg etc. Relative urls inside this file
+     (fonts/, art/) resolve under /assets/.
+   - CSP must allow same-origin styles, fonts and images, e.g.:
+       default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self';
+       form-action 'self' https://github.com; base-uri 'none';
+       frame-ancestors 'none'
+     (the previous style-src 'unsafe-inline' can be dropped once templates
+     carry no inline <style>). No scripts are needed or allowed anywhere.
+   - Art may also be inlined as <svg> markup in templates; then img-src can
+     stay 'none' for those images.
+
+   MARKUP CONTRACT (demonstrated with synthetic data in the standalone mock;
+   every class below is exercised there)
+   - Page skeleton:
+       <a class="skip-link" href="#main">Skip to main content</a>
+       <header class="topbar"> <div class="wrap topbar__inner">
+         <p class="brand"><img class="brand__logo" src="/assets/art/logo.svg"
+           alt="" width="32" height="32"><span class="brand__name">Mistral
+           Review</span></p>
+         <p class="topbar__meta"><span class="badge badge--local">On this
+           computer</span> <code class="topbar__url">http://127.0.0.1:PORT</code></p>
+       </div> </header>
+       <main id="main" class="wrap"> ... </main>
+       <footer class="footer"> <div class="wrap"> ... </div> </footer>
+   - Step indicator (persistent, one <ol>, any number of stages):
+       <nav class="steps-nav" aria-label="Setup progress">
+         <p class="steps-nav__summary">Step <strong>3</strong> of
+           <strong>8</strong> · <strong>GitHub App</strong></p>
+         <ol class="steps">
+           <li class="step step--done">
+             <span class="step__marker" aria-hidden="true"></span>
+             <span class="step__label">Preflight</span>
+             <span class="step__mode badge badge--auto">Automatic</span>
+             <span class="step__state">Done</span>
+           </li>
+           <li class="step step--current" aria-current="step"> ...
+             <span class="step__mode badge badge--manual">You</span>
+             <span class="step__state">Waiting for you</span></li>
+           <li class="step"> ... <span class="step__state">Upcoming</span></li>
+         </ol>
+       </nav>
+     States: .step--done, .step--current (always with aria-current="step"),
+     .step--error (failed, needs action), plain .step = upcoming.
+     .step__state text is mandatory (never color
+     alone). .steps-nav__summary is only visible on narrow screens. On
+     narrow screens .steps scrolls horizontally: give the <ol> tabindex="0"
+     and role="group" so keyboard users can scroll it.
+   - Cards: <section class="card" aria-labelledby="...">
+       <h2 class="card__title" id="...">...</h2> ... </section>
+     Variants: .card--cream (secondary panel), .card--prompt (pending
+     action, sun top edge). Pixel-notched corners need 2 dots of free
+     space: .card already carries its margin; do not nest cards directly.
+   - Buttons: <button class="btn btn--primary"> / .btn--secondary /
+     .btn--danger / .btn--ghost. One primary action per view; abort and
+     refuse are .btn--danger or .btn--secondary, never primary.
+     Button rows: <div class="form__actions"> ... </div>.
+   - Notices: <div class="notice notice--info|--cost|--warning|--error|
+     --success" role="note|alert"> <p class="notice__title">...</p>
+     <p>...</p> </div>. Use role="alert" for errors rendered after a
+     submission. --cost is for resource-creation/billing disclosure before
+     consent; --info (blue) is reserved for what happens on this computer.
+   - Forms: <div class="field"> <label for="x">...</label>
+       <input id="x" ...> <p class="field__help" id="x-help">...</p>
+       <p class="field__error" id="x-error">...</p> </div>
+     Invalid input: aria-invalid="true" + aria-describedby pointing at
+     help and error ids. Group related inputs in
+     <fieldset class="fieldset"> <legend>...</legend> ... </fieldset>.
+     Checkbox rows: <div class="field field--check"> <input type="checkbox"
+     id="x"> <div><label for="x">...</label>
+     <p class="field__help">...</p></div> </div>.
+   - Waiting status: <div class="windsock" role="img" aria-label="Work in
+     progress"></div> plus <p class="status-line"> with
+     <span class="status-line__elapsed">Elapsed: 2 min 14 s</span>.
+     Auto-refresh without JS: <meta http-equiv="refresh" content="5"> in
+     <head> of the waiting view only, plus a visible "Refresh status" link
+     (.btn--ghost) as the explicit fallback.
+   - Logs (never the primary UI): <details class="logs">
+       <summary class="logs__summary">Diagnostics log</summary>
+       <div class="logs__body"> <p class="logs__note">Credential values are
+       redacted before display.</p>
+       <pre class="logs__pre" tabindex="0">...</pre> </div> </details>
+   - Command blocks (completion screen): <div class="command">
+       <pre><code>mistral-review doctor</code></pre> </div>
+   - Key/value summary rows: <dl class="summary"> <div><dt>Organization</dt>
+       <dd><code>acme-widgets</code></dd></div> ... </dl>
+   - Lists: <ul class="ticks"> (pixel check bullets) and <ol class="steps-list">
+       (numbered ink squares) take inline content directly — do not wrap
+       items in extra elements. Link lists: <ul class="link-list"> with
+       <a>Label<span class="link-list__hint">hint</span></a>.
+   - Badges: <span class="badge badge--local|--manual|--auto|--cost">…</span>
+   - Utilities: .visually-hidden, .nowrap, .skip-link.
+
+   ACCESSIBILITY
+   - Fully keyboard operable, no JavaScript. Visible 4px focus ring
+     (--focus: local blue on light backgrounds, sun on night backgrounds).
+   - Text contrast meets WCAG AA; state is never conveyed by color alone.
+   - Bourrasque (display) is drawn on a 16px grid: only 2rem, 3rem, 4rem.
+   - Pixel art is only shown at whole multiples of its own size
+     (image-rendering: pixelated).
+   - All animation is gated behind prefers-reduced-motion: no-preference;
+     reduced motion gets a static windsock and instant state changes.
+   ========================================================================== */
+
+/* Fonts -------------------------------------------------------------------- */
+/* Served same-origin from /assets/fonts/. OFL 1.1: license texts ship next
+   to the font files (fonts/OFL-*.txt) and in NOTICES.md. */
+
+@font-face {
+	font-family: Bourrasque;
+	src: url('fonts/bourrasque.woff2') format('woff2');
+	font-display: swap;
+}
+@font-face {
+	font-family: 'Atkinson Hyperlegible Next';
+	src: url('fonts/atkinson-hyperlegible-next.woff2') format('woff2');
+	font-weight: 200 800;
+	font-display: swap;
+}
+@font-face {
+	font-family: 'Atkinson Hyperlegible Mono';
+	src: url('fonts/atkinson-hyperlegible-mono.woff2') format('woff2');
+	font-weight: 200 800;
+	font-display: swap;
+}
+
+/* Tokens ------------------------------------------------------------------- */
+/* Palette and type scale mirror the landing design system. */
+
+:root {
+	color-scheme: light;
+
+	/* The five bands of the windsock, with their lit and shaded sides. */
+	--sun-lit: #ffdd73;
+	--sun: #ffaf01;
+	--sun-shade: #d39101;
+	--tangerine-lit: #ffb060;
+	--tangerine: #ff8204;
+	--tangerine-shade: #db6903;
+	--ember-lit: #ff8e61;
+	--ember: #fa500f;
+	--ember-shade: #c23700;
+	--red-lit: #ff6660;
+	--red: #e51300;
+	--red-shade: #ad0e00;
+	--crimson-lit: #e51300;
+	--crimson: #c4001d;
+	--crimson-shade: #7a0a00;
+
+	/* Day */
+	--ivory: #fafaf4;
+	--cream: #f2f1e8;
+	--sand: #e4e2d6;
+	--stone: #bfbcac;
+	--wheat: #fff4d2;
+
+	/* Night */
+	--ink: #151524;
+	--night: #242433;
+	--night-raised: #343446;
+	--slate: #56566c;
+
+	/* Only for what happens on the visitor's computer, and for focus. */
+	--local: #0082e6;
+	--local-lit: #b9daff;
+	--local-shade: #044298;
+
+	/* Error fill, from the landing diff deletions. */
+	--error-fill: #ffd9cc;
+
+	--body: 'Atkinson Hyperlegible Next', system-ui, sans-serif;
+	--code: 'Atkinson Hyperlegible Mono', ui-monospace, monospace;
+	/* Drawn on a 16 px grid: only use it at 2rem, 3rem or 4rem. */
+	--display: Bourrasque, 'Atkinson Hyperlegible Next', system-ui, sans-serif;
+
+	--gutter: 1.25rem;
+	--dot: 3px; /* pixel of frames and buttons */
+	--focus: var(--local);
+	--measure: 48rem; /* max readable line length */
+}
+
+@media (min-width: 40rem) {
+	:root {
+		--gutter: 2.5rem;
+		--dot: 4px;
+	}
+}
+
+/* Base --------------------------------------------------------------------- */
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html {
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
+}
+
+body {
+	margin: 0;
+	background: var(--ivory);
+	color: var(--ink);
+	font: 400 1.125rem/1.55 var(--body);
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+ul,
+ol,
+dl,
+dd,
+figure,
+pre {
+	margin: 0;
+	padding: 0;
+}
+
+ul,
+ol {
+	list-style: none;
+}
+
+h1 {
+	font: 400 2rem/2.25rem var(--display);
+	text-wrap: balance;
+}
+
+h2 {
+	font: 400 2rem/2.25rem var(--display);
+	text-wrap: balance;
+}
+
+h3 {
+	font: 700 1.375rem/1.3 var(--body);
+	text-wrap: balance;
+}
+
+h4 {
+	font: 700 1.125rem/1.4 var(--body);
+}
+
+@media (min-width: 60rem) {
+	h1 {
+		font-size: 3rem;
+		line-height: 3.25rem;
+	}
+}
+
+code {
+	font-family: var(--code);
+	font-size: 0.9375em;
+	overflow-wrap: break-word;
+}
+
+img {
+	display: block;
+	image-rendering: pixelated;
+}
+
+a {
+	color: inherit;
+	text-decoration-thickness: 2px;
+	text-underline-offset: 0.2em;
+}
+
+a:hover {
+	text-decoration-thickness: 4px;
+}
+
+:focus-visible {
+	outline: 4px solid var(--focus);
+	outline-offset: 4px;
+}
+
+main:focus {
+	outline: none;
+}
+
+[id] {
+	scroll-margin-top: 1.5rem;
+}
+
+/* Utilities ----------------------------------------------------------------- */
+
+.wrap {
+	width: min(75rem, 100% - 2 * var(--gutter));
+	margin-inline: auto;
+}
+
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+}
+
+.nowrap {
+	white-space: nowrap;
+}
+
+.skip-link {
+	position: absolute;
+	z-index: 10;
+	top: 0.75rem;
+	left: 0.75rem;
+	padding: 0.75rem 1rem;
+	background: var(--ink);
+	color: var(--ivory);
+	transform: translateY(-200%);
+}
+
+.skip-link:focus {
+	transform: none;
+}
+
+/* Top bar ------------------------------------------------------------------- */
+
+.topbar {
+	border-bottom: var(--dot) solid var(--ink);
+	background: var(--cream);
+}
+
+.topbar__inner {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem 1.5rem;
+	padding-block: 0.875rem;
+}
+
+.brand {
+	display: flex;
+	align-items: center;
+	gap: 0.75rem;
+	font: 400 2rem/2rem var(--display);
+	white-space: nowrap;
+}
+
+.brand__logo {
+	width: 2rem;
+	height: 2rem;
+}
+
+.topbar__meta {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 0.75rem;
+	font-size: 1rem;
+	line-height: 1.4;
+}
+
+.topbar__url {
+	font-size: 0.9375rem;
+	color: var(--slate);
+}
+
+/* Badges -------------------------------------------------------------------- */
+/* .badge--local (blue) is reserved for what happens on this computer;
+   .badge--manual marks steps only the user can perform; .badge--auto
+   marks automatic steps. */
+
+.badge {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.375rem;
+	padding: 0.125rem 0.5rem;
+	font-size: 0.875rem;
+	font-weight: 700;
+	line-height: 1.5;
+	white-space: nowrap;
+}
+
+.badge--local,
+.badge--manual {
+	background: var(--local-lit);
+	color: var(--local-shade);
+}
+
+.badge--auto {
+	background: var(--sand);
+	color: var(--slate);
+}
+
+.badge--cost {
+	background: var(--wheat);
+	color: var(--ink);
+	box-shadow: inset 0 0 0 2px var(--sun-shade);
+}
+
+/* Layout -------------------------------------------------------------------- */
+
+.main {
+	display: grid;
+	gap: 2rem;
+	align-content: start;
+	padding-block: 2rem 3rem;
+	max-width: var(--measure);
+}
+
+.main > * {
+	min-width: 0;
+}
+
+.page-head {
+	display: grid;
+	gap: 0.75rem;
+}
+
+.page-head__lede {
+	max-width: 36rem;
+	font-size: 1.25rem;
+	line-height: 1.5;
+}
+
+@media (min-width: 60rem) {
+	.main {
+		padding-block: 3rem 4rem;
+		gap: 2.5rem;
+	}
+}
+
+/* Step indicator ------------------------------------------------------------ */
+/* One <ol> for every breakpoint. Narrow screens get a summary line plus a
+   horizontally scrollable strip (give the <ol> tabindex="0"); wide screens
+   show every stage on one connected row. */
+
+.steps-nav {
+	display: grid;
+	gap: 0.75rem;
+}
+
+.steps-nav__summary {
+	font-size: 1rem;
+	line-height: 1.4;
+	color: var(--slate);
+}
+
+.steps-nav__summary strong {
+	color: var(--ink);
+}
+
+.steps {
+	counter-reset: step;
+	display: flex;
+	gap: 0.75rem;
+	overflow-x: auto;
+	scroll-snap-type: x mandatory;
+	padding: var(--dot) 0 calc(2 * var(--dot));
+}
+
+.steps:focus-visible {
+	outline-offset: 2px;
+}
+
+/* Progressive enhancement (Chrome 128+, Safari 18+): when the strip
+   scrolls, start it scrolled to the current step. No JavaScript; browsers
+   without support simply start at the first step. */
+.step--current,
+.step--error {
+	scroll-initial-target: nearest;
+}
+
+.step {
+	counter-increment: step;
+	scroll-snap-align: start;
+	position: relative;
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	grid-template-areas:
+		'marker label'
+		'marker mode'
+		'marker state';
+	align-content: center;
+	gap: 0.125rem 0.625rem;
+	flex: 0 0 auto;
+	min-width: 9.5rem;
+	padding: 0.625rem 0.75rem;
+	background: var(--cream);
+	box-shadow: inset 0 0 0 2px var(--sand);
+	font-size: 0.9375rem;
+	line-height: 1.35;
+}
+
+.step__marker {
+	grid-area: marker;
+	align-self: center;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2rem;
+	height: 2rem;
+	background: var(--ivory);
+	box-shadow: inset 0 0 0 2px var(--stone);
+	color: var(--slate);
+	font-size: 1rem;
+	font-weight: 700;
+}
+
+.step__marker::before {
+	content: counter(step);
+}
+
+.step__label {
+	grid-area: label;
+	font-weight: 700;
+	color: var(--slate);
+	overflow-wrap: break-word;
+}
+
+.step__mode {
+	grid-area: mode;
+	justify-self: start;
+	margin-top: 0.25rem;
+}
+
+.step__state {
+	grid-area: state;
+	justify-self: start;
+	font-size: 0.8125rem;
+	color: var(--slate);
+}
+
+/* Done: ink marker with a pixel check drawn in CSS (no image fetch). */
+.step--done {
+	background: var(--ivory);
+	box-shadow: inset 0 0 0 2px var(--ink);
+}
+
+.step--done .step__marker {
+	background: var(--ink);
+	box-shadow: none;
+}
+
+.step--done .step__marker::before {
+	content: '';
+	width: 0.75rem;
+	height: 0.375rem;
+	border-inline: 3px solid var(--ivory);
+	border-bottom: 3px solid var(--ivory);
+	transform: rotate(-45deg) translate(1px, -1px);
+}
+
+.step--done .step__label {
+	color: var(--ink);
+}
+
+/* Current: sun marker, wheat card, ink label. */
+.step--current {
+	background: var(--wheat);
+	box-shadow: inset 0 0 0 3px var(--sun-shade);
+}
+
+.step--current .step__marker {
+	background: var(--sun);
+	box-shadow: inset 0 0 0 2px var(--ink);
+	color: var(--ink);
+}
+
+.step--current .step__label {
+	color: var(--ink);
+}
+
+.step--current .step__state {
+	color: var(--ink);
+	font-weight: 700;
+}
+
+/* Failed: crimson marker with a pixel exclamation mark. */
+.step--error {
+	background: var(--error-fill);
+	box-shadow: inset 0 0 0 3px var(--crimson);
+}
+
+.step--error .step__marker {
+	background: var(--crimson);
+	box-shadow: none;
+	color: #ffffff;
+}
+
+.step--error .step__marker::before {
+	content: '!';
+}
+
+.step--error .step__label {
+	color: var(--ink);
+}
+
+.step--error .step__state {
+	color: var(--crimson);
+	font-weight: 700;
+}
+
+@media (min-width: 60rem) {
+	.steps-nav__summary {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+
+	.steps {
+		display: grid;
+		grid-auto-flow: column;
+		grid-auto-columns: minmax(0, 1fr);
+		gap: 0;
+		overflow-x: visible;
+		padding: var(--dot) 0 0;
+		margin: 0;
+	}
+
+	.step {
+		min-width: 0;
+		padding: 0 0.5rem;
+		background: none;
+		box-shadow: none;
+		grid-template-columns: none;
+		grid-template-areas:
+			'marker'
+			'label'
+			'mode'
+			'state';
+		justify-items: center;
+		align-content: start;
+		text-align: center;
+		gap: 0.375rem;
+	}
+
+	/* Connector from this marker to the next: left 50% + width 100% lands
+	   exactly on the next cell's center, whatever the stage count. Done
+	   steps draw an ink connector, so the rail shows progress. */
+	.step::after {
+		content: '';
+		position: absolute;
+		top: calc(1rem - var(--dot) / 2);
+		left: 50%;
+		width: 100%;
+		height: var(--dot);
+		background: var(--stone);
+	}
+
+	.step:last-child::after {
+		content: none;
+	}
+
+	.step--done::after {
+		background: var(--ink);
+	}
+
+	.step__marker {
+		position: relative;
+		z-index: 1;
+	}
+
+	.step__mode {
+		justify-self: center;
+		margin-top: 0;
+	}
+
+	.step__state {
+		justify-self: center;
+	}
+
+	/* Badges shrink to fit the narrower stage columns. */
+	.step .badge {
+		padding: 0.125rem 0.25rem;
+		font-size: 0.75rem;
+	}
+
+	/* Reserve two lines for every label so badges and states align across
+	   stages even when one label wraps. */
+	.step__label {
+		min-height: 2.7em;
+	}
+
+	.step--done,
+	.step--current,
+	.step--error {
+		background: none;
+		box-shadow: none;
+	}
+
+	.step--current .step__label {
+		text-decoration: underline;
+		text-decoration-color: var(--sun);
+		text-decoration-thickness: 4px;
+		text-underline-offset: 0.3em;
+	}
+}
+
+/* Cards --------------------------------------------------------------------- */
+/* Pixel-notched frame drawn with shadows so focus outlines are never
+   clipped (technique from the landing design system). Needs 2 dots of free
+   space around it: .card carries its own margin. */
+
+.card {
+	--fill: #ffffff;
+	--line: var(--ink);
+	--n: calc(-1 * var(--dot));
+	--p: var(--dot);
+	position: relative;
+	margin: calc(2 * var(--dot));
+	padding: 1.25rem 1.25rem 1.5rem;
+	background: var(--fill);
+	box-shadow:
+		0 var(--n) var(--fill),
+		0 var(--p) var(--fill),
+		var(--n) 0 var(--fill),
+		var(--p) 0 var(--fill),
+		var(--n) var(--n) var(--line),
+		var(--p) var(--n) var(--line),
+		var(--n) var(--p) var(--line),
+		var(--p) var(--p) var(--line),
+		0 calc(2 * var(--n)) var(--line),
+		0 calc(2 * var(--p)) var(--line),
+		calc(2 * var(--n)) 0 var(--line),
+		calc(2 * var(--p)) 0 var(--line);
+	display: grid;
+	gap: 1rem;
+	align-content: start;
+}
+
+.card--cream {
+	--fill: var(--cream);
+}
+
+/* Pending-action card: a sun band on top marks the one thing to do now. */
+.card--prompt {
+	border-top: calc(2 * var(--dot)) solid var(--sun);
+}
+
+.card__title {
+	font-size: 2rem;
+	line-height: 2.25rem;
+}
+
+/* Small label above a card title (for example "Action required"). */
+.card__eyebrow {
+	font-size: 1rem;
+	font-weight: 700;
+	line-height: 1.4;
+	color: var(--slate);
+}
+
+.card__lead {
+	max-width: 36rem;
+}
+
+.card__section {
+	display: grid;
+	gap: 0.75rem;
+	padding-top: 1rem;
+	border-top: 2px solid var(--sand);
+}
+
+.card__section-title {
+	font: 700 1.125rem/1.4 var(--body);
+}
+
+/* Buttons ------------------------------------------------------------------- */
+/* Pixel-edged: the background extends one dot up and sideways, the shade
+   forms a bottom edge (technique from the landing design system). The focus
+   ring is offset so it lands on the page background, not the button fill. */
+
+.btn {
+	--btn-bg: var(--sand);
+	--btn-shade: var(--stone);
+	--btn-fg: var(--ink);
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 0.5rem;
+	min-height: 2.75rem;
+	padding: 0.625rem 1.25rem;
+	border: 0;
+	border-radius: 0;
+	background: var(--btn-bg);
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--btn-bg),
+		0 var(--dot) var(--btn-shade),
+		var(--dot) 0 var(--btn-bg),
+		calc(-1 * var(--dot)) 0 var(--btn-bg);
+	color: var(--btn-fg);
+	font: 700 1.125rem/1.2 var(--body);
+	text-align: center;
+	text-decoration: none;
+	cursor: pointer;
+}
+
+.btn:hover {
+	--btn-bg: var(--sun-lit);
+	--btn-shade: var(--sun-shade);
+}
+
+.btn:active {
+	--btn-bg: var(--sun-shade);
+	--btn-shade: var(--sun-shade);
+	transform: translateY(var(--dot));
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--btn-bg),
+		var(--dot) 0 var(--btn-bg),
+		calc(-1 * var(--dot)) 0 var(--btn-bg);
+}
+
+.btn:focus-visible {
+	outline-offset: calc(2 * var(--dot) + 2px);
+}
+
+.btn--primary {
+	--btn-bg: var(--sun);
+	--btn-shade: var(--sun-shade);
+	--btn-fg: var(--ink);
+}
+
+.btn--primary:hover {
+	--btn-bg: var(--sun-lit);
+	--btn-shade: var(--sun-shade);
+}
+
+.btn--secondary {
+	--btn-bg: var(--sand);
+	--btn-shade: var(--stone);
+	--btn-fg: var(--ink);
+}
+
+.btn--secondary:hover {
+	--btn-bg: var(--cream);
+	--btn-shade: var(--stone);
+}
+
+.btn--secondary:active {
+	--btn-bg: var(--stone);
+	--btn-shade: var(--stone);
+}
+
+/* Destructive actions (abort, refuse) are outlined, never filled: they must
+   never read as the primary action. */
+.btn--danger {
+	--btn-bg: var(--ivory);
+	--btn-shade: var(--crimson);
+	--btn-fg: var(--crimson);
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--crimson),
+		0 var(--dot) var(--crimson),
+		var(--dot) 0 var(--crimson),
+		calc(-1 * var(--dot)) 0 var(--crimson);
+	background: var(--ivory);
+}
+
+.btn--danger:hover {
+	--btn-bg: var(--error-fill);
+	background: var(--error-fill);
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--crimson),
+		0 var(--dot) var(--crimson),
+		var(--dot) 0 var(--crimson),
+		calc(-1 * var(--dot)) 0 var(--crimson);
+}
+
+.btn--danger:active {
+	--btn-bg: var(--error-fill);
+	background: var(--error-fill);
+	transform: translateY(var(--dot));
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--crimson),
+		var(--dot) 0 var(--crimson),
+		calc(-1 * var(--dot)) 0 var(--crimson);
+}
+
+/* Link-style action (refresh, cancel): looks like a link, keeps button
+   semantics and touch target. */
+.btn--ghost {
+	min-height: 2.75rem;
+	padding: 0.25rem 0.25rem;
+	background: none;
+	box-shadow: none;
+	color: var(--ink);
+	font: 700 1.125rem/1.4 var(--body);
+	text-decoration: underline;
+	text-decoration-thickness: 2px;
+	text-underline-offset: 0.2em;
+}
+
+.btn--ghost:hover {
+	background: none;
+	box-shadow: none;
+	text-decoration-thickness: 4px;
+}
+
+.btn--ghost:active {
+	transform: none;
+	box-shadow: none;
+}
+
+.btn[disabled] {
+	--btn-bg: var(--sand);
+	--btn-shade: var(--stone);
+	--btn-fg: var(--slate);
+	cursor: not-allowed;
+}
+
+.form__actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 1rem 1.25rem;
+	padding-top: 0.25rem;
+}
+
+/* Notices ------------------------------------------------------------------- */
+/* --info (blue) is reserved for what happens on this computer; --cost
+   discloses resource creation or billing before consent; --error uses
+   role="alert" when rendered after a submission. */
+
+.notice {
+	--notice-bg: var(--cream);
+	--notice-edge: var(--ink);
+	display: grid;
+	gap: 0.375rem;
+	padding: 0.875rem 1rem;
+	border: var(--dot) solid var(--notice-edge);
+	border-left-width: calc(3 * var(--dot));
+	background: var(--notice-bg);
+	font-size: 1rem;
+	line-height: 1.5;
+}
+
+.notice__title {
+	font-weight: 700;
+}
+
+/* Pixel marker drawn in CSS, no image fetch. Inline-block so the title
+   text (which may contain code) keeps flowing normally. */
+.notice__title::before {
+	content: '';
+	display: inline-block;
+	vertical-align: -0.125em;
+	margin-right: 0.5rem;
+	width: 1rem;
+	height: 1rem;
+	background: var(--notice-edge);
+}
+
+.notice--success .notice__title::before {
+	background: none;
+	width: 0.875rem;
+	height: 0.5rem;
+	border-inline: 3px solid var(--sun-shade);
+	border-bottom: 3px solid var(--sun-shade);
+	transform: rotate(-45deg);
+	vertical-align: 0.125em;
+}
+
+.notice--error .notice__title::before {
+	content: '!';
+	background: var(--crimson);
+	color: #ffffff;
+	font-size: 0.8125rem;
+	line-height: 1rem;
+	text-align: center;
+}
+
+.notice--info {
+	--notice-bg: var(--local-lit);
+	--notice-edge: var(--local-shade);
+}
+
+.notice--cost {
+	--notice-bg: var(--wheat);
+	--notice-edge: var(--sun-shade);
+}
+
+.notice--warning {
+	--notice-bg: var(--tangerine-lit);
+	--notice-edge: var(--tangerine-shade);
+}
+
+.notice--error {
+	--notice-bg: var(--error-fill);
+	--notice-edge: var(--crimson);
+}
+
+.notice--error .notice__title {
+	color: var(--crimson);
+}
+
+.notice--success {
+	--notice-bg: var(--sun-lit);
+	--notice-edge: var(--sun-shade);
+}
+
+/* Forms --------------------------------------------------------------------- */
+
+.field {
+	display: grid;
+	gap: 0.375rem;
+	align-content: start;
+}
+
+.field__label,
+.field label {
+	font-weight: 700;
+	line-height: 1.4;
+}
+
+.field input[type='text'],
+.field input[type='password'],
+.field input[type='url'],
+.field select,
+.field textarea {
+	width: 100%;
+	min-height: 3rem;
+	padding: 0.5rem 0.75rem;
+	border: var(--dot) solid var(--ink);
+	border-radius: 0;
+	background: #ffffff;
+	color: var(--ink);
+	font: 400 1.125rem/1.4 var(--body);
+}
+
+.field input[type='text'][data-code],
+.field input[type='password'],
+.field textarea {
+	font-family: var(--code);
+	font-size: 1rem;
+}
+
+.field input[aria-invalid='true'],
+.field select[aria-invalid='true'],
+.field textarea[aria-invalid='true'] {
+	border-color: var(--crimson);
+	background: #fff5f2;
+}
+
+.field__help {
+	font-size: 1rem;
+	line-height: 1.4;
+	color: var(--slate);
+}
+
+.field__error {
+	position: relative;
+	padding-left: 1.75rem;
+	font-size: 1rem;
+	font-weight: 700;
+	line-height: 1.4;
+	color: var(--crimson);
+}
+
+.field__error::before {
+	content: '!';
+	position: absolute;
+	left: 0;
+	top: 0.0625rem;
+	width: 1.25rem;
+	height: 1.25rem;
+	background: var(--crimson);
+	color: #ffffff;
+	font-size: 0.8125rem;
+	line-height: 1.25rem;
+	text-align: center;
+}
+
+/* Native checkbox/radio kept, brand accent, large touch target. */
+.field--check {
+	display: flex;
+	align-items: flex-start;
+	gap: 0.75rem;
+}
+
+.field--check input[type='checkbox'],
+.field--check input[type='radio'] {
+	flex: none;
+	width: 1.5rem;
+	height: 1.5rem;
+	margin: 0.125rem 0 0;
+	accent-color: var(--sun-shade);
+}
+
+.field--check label {
+	font-weight: 700;
+	line-height: 1.4;
+}
+
+.field--check .field__help {
+	margin-top: 0.25rem;
+}
+
+.fieldset {
+	display: grid;
+	gap: 1rem;
+	margin: 0;
+	padding: 1rem 1.25rem 1.25rem;
+	border: var(--dot) solid var(--sand);
+	min-width: 0;
+}
+
+.fieldset legend {
+	padding-inline: 0.5rem;
+	font-weight: 700;
+	line-height: 1.4;
+}
+
+.form {
+	display: grid;
+	gap: 1.25rem;
+}
+
+/* Waiting status ------------------------------------------------------------ */
+/* The windsock sprite (art/windsock-gust.png) is 800x98: eight 100x98
+   frames. It is only ever shown at a whole multiple of its own size. The
+   gust loop exists only when the user allows motion; otherwise the sock
+   stays still, fully extended. */
+
+.status {
+	display: grid;
+	gap: 1rem;
+	justify-items: start;
+}
+
+.windsock {
+	--px: 2px;
+	width: calc(100 * var(--px));
+	height: calc(98 * var(--px));
+	background: url('art/windsock-gust.png') calc(-700 * var(--px)) 0 /
+		calc(800 * var(--px)) calc(98 * var(--px)) no-repeat;
+	image-rendering: pixelated;
+}
+
+@media (min-width: 40rem) {
+	.windsock {
+		--px: 3px;
+	}
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.windsock {
+		animation: windsock-gust 2.8s steps(7) infinite alternate;
+	}
+}
+
+@keyframes windsock-gust {
+	from {
+		background-position-x: 0;
+	}
+}
+
+.status-line {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.25rem 1.5rem;
+	font-size: 1rem;
+	line-height: 1.5;
+}
+
+.status-line__label {
+	font-weight: 700;
+}
+
+.status-line__elapsed {
+	font-family: var(--code);
+	font-size: 0.9375rem;
+	color: var(--slate);
+}
+
+.status-line__hint {
+	max-width: 36rem;
+	font-size: 1rem;
+	line-height: 1.5;
+	color: var(--slate);
+}
+
+/* Logs ---------------------------------------------------------------------- */
+/* Collapsible diagnostics, never the primary UI. The <pre> keeps
+   tabindex="0" so keyboard users can scroll it. */
+
+.logs {
+	border-top: var(--dot) solid var(--ink);
+	border-bottom: var(--dot) solid var(--ink);
+}
+
+.logs__summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	padding-block: 0.875rem;
+	font-size: 1.125rem;
+	font-weight: 700;
+	line-height: 1.4;
+	list-style: none;
+	cursor: pointer;
+}
+
+.logs__summary::-webkit-details-marker {
+	display: none;
+}
+
+.logs__summary::after {
+	content: '';
+	flex: none;
+	width: 20px;
+	height: 20px;
+	background:
+		linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat,
+		linear-gradient(currentColor 0 0) 50% 50% / 4px 20px no-repeat;
+}
+
+.logs[open] .logs__summary::after {
+	background: linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat;
+}
+
+.logs__count {
+	margin-left: auto;
+	padding-right: 1rem;
+	font-size: 0.9375rem;
+	font-weight: 400;
+	color: var(--slate);
+}
+
+.logs__body {
+	display: grid;
+	gap: 0.75rem;
+	padding-bottom: 1.25rem;
+}
+
+.logs__note {
+	font-size: 1rem;
+	line-height: 1.4;
+	color: var(--slate);
+}
+
+.logs__pre {
+	max-height: 16rem;
+	overflow: auto;
+	padding: 0.75rem 1rem;
+	background: var(--cream);
+	box-shadow: inset 0 0 0 2px var(--sand);
+	font: 400 0.875rem/1.6 var(--code);
+	white-space: pre-wrap;
+	overflow-wrap: break-word;
+}
+
+.logs__pre:focus-visible {
+	outline-offset: -4px;
+}
+
+/* Generic disclosure (same pattern as the diagnostics log) for secondary
+   content such as the credentials-and-costs explainer. */
+
+.disclosure {
+	border-top: var(--dot) solid var(--ink);
+	border-bottom: var(--dot) solid var(--ink);
+}
+
+.disclosure__summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	padding-block: 0.875rem;
+	font-size: 1.125rem;
+	font-weight: 700;
+	line-height: 1.4;
+	list-style: none;
+	cursor: pointer;
+}
+
+.disclosure__summary::-webkit-details-marker {
+	display: none;
+}
+
+.disclosure__summary::after {
+	content: '';
+	flex: none;
+	width: 20px;
+	height: 20px;
+	background:
+		linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat,
+		linear-gradient(currentColor 0 0) 50% 50% / 4px 20px no-repeat;
+}
+
+.disclosure[open] .disclosure__summary::after {
+	background: linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat;
+}
+
+.disclosure__body {
+	display: grid;
+	gap: 0.75rem;
+	padding-bottom: 1.25rem;
+}
+
+/* Command blocks ------------------------------------------------------------ */
+/* Terminal commands to run later (completion screen). Ink block, sun prompt
+   marker, pixel edges; the text stays selectable, no copy button (no JS). */
+
+.command {
+	--bg: var(--ink);
+	--fg: var(--ivory);
+	margin: var(--dot);
+}
+
+.command pre {
+	display: flex;
+	align-items: center;
+	min-height: 3.5rem;
+	padding: 0.5rem 0.75rem;
+	background: var(--bg);
+	box-shadow:
+		0 calc(-1 * var(--dot)) var(--bg),
+		0 var(--dot) var(--bg),
+		calc(-1 * var(--dot)) 0 var(--bg),
+		var(--dot) 0 var(--bg);
+	color: var(--fg);
+	font: 400 1rem/1.4 var(--code);
+	white-space: pre-wrap;
+	overflow-wrap: break-word;
+}
+
+.command pre::before {
+	content: '$' / '';
+	margin-right: 0.6em;
+	color: var(--sun);
+}
+
+.command code {
+	font-size: inherit;
+}
+
+.command:focus-within,
+.command pre:focus-visible {
+	--focus: var(--sun);
+}
+
+/* Summary rows -------------------------------------------------------------- */
+/* Key/value pairs: selected organization and workspace, provisioned
+   resources, remaining manual steps. */
+
+.summary {
+	display: grid;
+}
+
+.summary > div {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: baseline;
+	gap: 0.125rem 1rem;
+	padding-block: 0.5rem;
+	border-top: 2px solid var(--sand);
+}
+
+.summary > div:first-child {
+	border-top: 0;
+}
+
+.summary dt {
+	color: var(--slate);
+	font-size: 1rem;
+}
+
+.summary dd {
+	margin: 0;
+	font-weight: 700;
+	text-align: right;
+	overflow-wrap: anywhere;
+}
+
+.summary dd code {
+	font-weight: 400;
+}
+
+/* Lists with pixel ticks ------------------------------------------------------ */
+
+.ticks {
+	display: grid;
+	gap: 0.625rem;
+}
+
+/* Block list items with an absolutely positioned pixel check: inline
+   content (code, strong) must keep flowing as text, not become flex items. */
+.ticks li {
+	position: relative;
+	padding-left: 1.5rem;
+}
+
+.ticks li::before {
+	content: '';
+	position: absolute;
+	left: 0;
+	top: 0.5em;
+	width: 0.75rem;
+	height: 0.375rem;
+	border-inline: 3px solid var(--sun-shade);
+	border-bottom: 3px solid var(--sun-shade);
+	transform: rotate(-45deg);
+}
+
+.steps-list {
+	display: grid;
+	gap: 0.75rem;
+	counter-reset: item;
+}
+
+/* Block items with an absolutely positioned counter: inline content keeps
+   flowing as text instead of becoming grid items. */
+.steps-list > li {
+	counter-increment: item;
+	position: relative;
+	min-height: 2rem;
+	padding-left: 2.75rem;
+}
+
+.steps-list > li::before {
+	content: counter(item);
+	position: absolute;
+	left: 0;
+	top: 0;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 2rem;
+	height: 2rem;
+	background: var(--ink);
+	color: var(--ivory);
+	font-size: 1rem;
+	font-weight: 700;
+}
+
+/* Link lists (manual steps): labeled external links with a hint. */
+
+.link-list {
+	display: grid;
+	gap: 0.5rem;
+}
+
+.link-list a {
+	font-weight: 700;
+}
+
+.link-list__hint {
+	display: block;
+	font-size: 1rem;
+	font-weight: 400;
+	color: var(--slate);
+}
+
+/* Footer --------------------------------------------------------------------- */
+
+.footer {
+	--focus: var(--sun);
+	margin-top: 2rem;
+	padding-block: 1.5rem 2.5rem;
+	background: var(--night);
+	color: var(--ivory);
+	font-size: 1rem;
+	line-height: 1.5;
+}
+
+.footer__inner {
+	display: grid;
+	gap: 0.75rem;
+	max-width: var(--measure);
+}
+
+.footer__meta {
+	color: var(--stone);
+	font-size: 0.9375rem;
+}
+
+.footer a {
+	color: var(--sun-lit);
+}
+
+/* Motion --------------------------------------------------------------------- */
+/* Restrained transitions only, and none when the user prefers reduced
+   motion. */
+
+@media (prefers-reduced-motion: no-preference) {
+	.btn,
+	.logs__summary,
+	a {
+		transition:
+			background-color 120ms linear,
+			color 120ms linear;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.01ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.01ms !important;
+		scroll-behavior: auto !important;
+	}
+}
+
+/* Forced colors (Windows high contrast): keep every control visible. */
+
+@media (forced-colors: active) {
+	.card,
+	.btn,
+	.notice,
+	.step,
+	.field input,
+	.field select,
+	.field textarea,
+	.fieldset,
+	.logs__pre,
+	.command pre {
+		box-shadow: none;
+		border: 1px solid CanvasText;
+	}
+
+	.step__marker,
+	.steps-list > li::before,
+	.field__error::before,
+	.notice__title::before {
+		forced-color-adjust: none;
+		background: CanvasText;
+		color: Canvas;
+	}
+
+	.windsock {
+		forced-color-adjust: none;
+	}
+}

@@ -79,6 +79,25 @@ type UI interface {
 	Fail(ctx context.Context, err error)
 }
 
+// Optional typed widgets the engine may type-assert on deps.UI. They use
+// primitive-only signatures so the engine never imports the concrete UI
+// package (avoiding an import cycle) and the web assistant can adopt them
+// incrementally. When the active UI does not implement a widget, the engine
+// falls back to the base UI.Ask/Confirm with the same safe defaults.
+//
+//   - selector:    pick exactly one of a finite option set (default pre-selected)
+//   - multiSelector: pick any subset of a finite option set (defaults pre-checked)
+//
+// Confirm stays the gate for every allow-all or cost-incurring choice: those
+// must remain explicit, fail-closed decisions, never implicit defaults.
+type selector interface {
+	Select(ctx context.Context, title string, options []string, defaultValue string) (string, error)
+}
+
+type multiSelector interface {
+	MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error)
+}
+
 // Browser abstracts the loopback web assistant features the GitHub manifest
 // flow needs.
 type Browser interface {
@@ -137,6 +156,9 @@ type Engine struct {
 	// pollInterval is the wait between two trigger-event polls in
 	// stepVerify (10s in production; overridden in tests).
 	pollInterval time.Duration
+	// fromDisk records the deploy mode of the current run so the preflight
+	// can verify the required CLI flag before any resource is created.
+	fromDisk bool
 }
 
 // prevAttempt captures what a step looked like before the current attempt.
@@ -294,6 +316,7 @@ func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 	if opts.ReleaseVersion == "" {
 		opts.ReleaseVersion = DefaultReleaseVersion
 	}
+	e.fromDisk = opts.FromDisk
 	steps := map[string]func(ctx context.Context) error{
 		StepPreflight: e.stepPreflight,
 		StepConfig:    e.stepConfig,
@@ -337,6 +360,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
 		return fmt.Errorf("update: the recorded deployment target is incoherent (%v); refusing to guess — redeploy manually or rerun setup", err)
 	}
 	e.updateRun = true
+	e.fromDisk = opts.FromDisk
 	e.deps.UI.Show(ctx, "Update preserves the GitHub App, configuration, secrets, webhook and trigger. Only the worker release is replaced.")
 	steps := []struct {
 		id    string
@@ -388,6 +412,16 @@ func (e *Engine) stepPreflight(ctx context.Context) error {
 	if missing {
 		return fmt.Errorf("required tools are missing; install them and rerun setup")
 	}
+	// Verify the deploy flags the installer relies on, read-only, BEFORE
+	// any resource (GitHub App included) is created. An unreadable help
+	// output is "unverified", not "missing".
+	caps := preflight.DeployCapabilitiesOf(e.deps.Runner)
+	if err := caps.Require(e.fromDisk); err != nil {
+		return err
+	}
+	if !caps.Verified {
+		e.deps.UI.Show(ctx, "Could not verify the `mistral apps deploy` flags from the CLI help output; the deploy step will surface any missing flag directly.")
+	}
 	// GitHub steps (manifest flow, App settings, installation) run in the
 	// user's browser and the API calls use the App JWT: no gh session is
 	// required by the installer.
@@ -404,10 +438,23 @@ func (e *Engine) stepPreflight(ctx context.Context) error {
 		return fmt.Errorf("MISTRAL_API_KEY is required for the Mistral API calls")
 	}
 
-	org, workspace, err := preflight.MistralContext(e.deps.Runner)
-	if err != nil {
+	// Resolve the target through both identity spaces (CLI session and API
+	// key) and stop on a verified mismatch before anything is created.
+	s := e.resolveTargetSnapshot(ctx)
+	if s.cliErr != nil {
+		return s.cliErr
+	}
+	if err := e.noteKeyVerification(ctx, s, "preflight"); err != nil {
 		return err
 	}
+	org, workspace := s.cli.OrganizationName, s.cli.WorkspaceName
+	if s.cli.HasIDs() {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Resolved stable target IDs: organization id %s, workspace id %s (display names can change on rename; the IDs are authoritative).", s.cli.OrganizationID, s.cli.WorkspaceID))
+	}
+	if err := e.confirmCoherence(ctx, s, "preflight"); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, "Two Mistral credentials are involved: the CLI login session selects the organization/workspace `mistral apps deploy` targets, and MISTRAL_API_KEY (a temporary provisioning key that belongs to one workspace) authorizes the API calls. Both must point at the same workspace — the installer verified this above when live IDs were available.")
 	e.deps.UI.Show(ctx, fmt.Sprintf("Mistral target before any creation — Organization: %s | Workspace: %s (this workspace will be billed).", org, workspace))
 	for _, line := range preflight.MissingRights() {
 		e.deps.UI.Show(ctx, "Rights note: "+line)
@@ -421,6 +468,11 @@ func (e *Engine) stepPreflight(ctx context.Context) error {
 	}
 	e.answers().Organization = org
 	e.answers().Workspace = workspace
+	if e.recordConfirmedIDs(s) {
+		if err := e.save(); err != nil {
+			return err
+		}
+	}
 	return e.saveConfig()
 }
 
@@ -437,7 +489,77 @@ func (e *Engine) stepPreflightLight(ctx context.Context) error {
 	if !preflight.MistralAPIKeyPresent() {
 		return fmt.Errorf("MISTRAL_API_KEY is not set")
 	}
+	// Revalidate the recorded target before any billed redeploy: a renamed
+	// or switched workspace must be re-confirmed explicitly, never silently
+	// substituted.
+	if err := e.revalidateTarget(ctx, "update"); err != nil {
+		return err
+	}
 	return nil
+}
+
+// askSelect asks one finite choice through the optional selector widget when
+// the active UI implements it, falling back to a free-text Ask with the same
+// safe default otherwise. The result is always validated against options:
+// an out-of-set answer is refused rather than silently accepted.
+func (e *Engine) askSelect(ctx context.Context, title string, options []string, defaultValue string) (string, error) {
+	if sel, ok := e.deps.UI.(selector); ok {
+		value, err := sel.Select(ctx, title, options, defaultValue)
+		if err != nil {
+			return "", err
+		}
+		for _, o := range options {
+			if value == o {
+				return value, nil
+			}
+		}
+		return "", fmt.Errorf("invalid choice %q for %s (allowed: %s)", value, title, strings.Join(options, ", "))
+	}
+	value, err := e.deps.UI.Ask(ctx, title+" ("+strings.Join(options, "|")+")", defaultValue)
+	if err != nil {
+		return "", err
+	}
+	value = strings.TrimSpace(value)
+	for _, o := range options {
+		if value == o {
+			return value, nil
+		}
+	}
+	return "", fmt.Errorf("invalid choice %q for %s (allowed: %s)", value, title, strings.Join(options, ", "))
+}
+
+// askMultiSelect asks a finite subset through the optional multiSelector
+// widget when the active UI implements it, falling back to a comma-separated
+// Ask otherwise. Every returned value is validated against options; an empty
+// selection is refused by the caller when at least one choice is required.
+func (e *Engine) askMultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error) {
+	var picked []string
+	if ms, ok := e.deps.UI.(multiSelector); ok {
+		value, err := ms.MultiSelect(ctx, title, options, defaults)
+		if err != nil {
+			return nil, err
+		}
+		picked = value
+	} else {
+		value, err := e.deps.UI.Ask(ctx, title+" (comma-separated: "+strings.Join(options, ",")+")", strings.Join(defaults, ","))
+		if err != nil {
+			return nil, err
+		}
+		picked = splitList(value)
+	}
+	for _, p := range picked {
+		found := false
+		for _, o := range options {
+			if p == o {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("invalid choice %q for %s (allowed: %s)", p, title, strings.Join(options, ", "))
+		}
+	}
+	return picked, nil
 }
 
 func (e *Engine) stepConfig(ctx context.Context) error {
@@ -453,7 +575,7 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 	}
 
 	def := config.DefaultAnswers()
-	ownerType, err := e.deps.UI.Ask(ctx, "GitHub owner type (user or org)", def.OwnerType)
+	ownerType, err := e.askSelect(ctx, "GitHub owner type", []string{"user", "org"}, def.OwnerType)
 	if err != nil {
 		return err
 	}
@@ -494,18 +616,9 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 	if auto {
 		a.PullRequestAutoReviewAck = true
 		a.TriggerEvents = []string{config.EventIssueComment, config.EventPullRequest}
-		actionChoice, err := e.deps.UI.Ask(ctx, "Which pull_request actions? 'opened', 'opened,reopened' or 'opened,reopened,synchronize' (synchronize reviews EVERY push and costs the most)", config.ActionOpened)
+		prActions, err := e.askMultiSelect(ctx, "Which pull_request actions? (synchronize reviews EVERY push and costs the most)", []string{config.ActionOpened, config.ActionReopened, config.ActionSynchronize}, []string{config.ActionOpened})
 		if err != nil {
 			return err
-		}
-		var prActions []string
-		for _, act := range splitList(actionChoice) {
-			switch act {
-			case config.ActionOpened, config.ActionReopened, config.ActionSynchronize:
-				prActions = append(prActions, act)
-			default:
-				return fmt.Errorf("unsupported pull_request action %q (allowed: opened, reopened, synchronize)", act)
-			}
 		}
 		if len(prActions) == 0 {
 			return fmt.Errorf("at least one pull_request action is required when automatic reviews are enabled")
@@ -535,7 +648,7 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 		return err
 	}
 	a.Model = strings.TrimSpace(model)
-	effort, err := e.deps.UI.Ask(ctx, "Reasoning effort (none|minimal|low|medium|high|xhigh|max) — higher effort increases latency and cost", def.ReasoningEffort)
+	effort, err := e.askSelect(ctx, "Reasoning effort (higher effort increases latency and cost)", config.ReasoningEfforts, def.ReasoningEffort)
 	if err != nil {
 		return err
 	}
@@ -659,6 +772,13 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 }
 
 func (e *Engine) stepGitHubApp(ctx context.Context) error {
+	// Resume safety: revalidate the billed target BEFORE any further
+	// provisioning, even when the preflight step itself was completed in a
+	// previous run (issue #11: a workspace renamed between runs must be
+	// re-confirmed, never silently substituted).
+	if err := e.revalidateTarget(ctx, "github_app"); err != nil {
+		return err
+	}
 	if e.creds != nil && e.creds.GitHubAppID != 0 {
 		e.st.Resources.GitHubAppID = e.creds.GitHubAppID
 		e.st.Resources.GitHubAppSlug = e.creds.GitHubAppSlug
@@ -764,6 +884,11 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	if a.Organization == "" || a.Workspace == "" {
 		return fmt.Errorf("deployment target is not configured")
 	}
+	// Revalidate the billed target immediately before the deploy: a renamed
+	// or switched workspace must be re-confirmed explicitly (issue #11).
+	if err := e.revalidateTarget(ctx, "deploy"); err != nil {
+		return err
+	}
 	workDir := e.st.Resources.WorkDir
 	if e.updateRun {
 		if e.pendingRelease == nil {
@@ -781,73 +906,170 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	if workDir == "" {
 		return fmt.Errorf("deploy: no release work directory available")
 	}
-	// Duplicate guard: a previous deploy attempt that ended ambiguously may
-	// already have created a deployment remotely.
-	if e.ambiguous(StepDeploy) && e.st.Resources.DeploymentName == "" {
-		ok, err := e.deps.UI.Confirm(ctx, "A previous deploy attempt ended ambiguously: a worker deployment may already exist in Studio > Deployments. Redeploying could create a SECOND deployment. Do you confirm that no worker deployment exists yet and that you want to deploy now?")
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("deploy: stopped to avoid a duplicate deployment; record the existing deployment name or remove it in Studio, then rerun")
+	fromDisk := opts.FromDisk
+	if fromDisk {
+		e.deps.UI.Show(ctx, "Deploy mode: --from-disk (the extracted release has no git remote). This flag is EXPERIMENTAL in the Mistral CLI; if it fails, push the extracted release to your own repository and deploy from the pushed commit instead (see docs/provisioning.md).")
+	}
+
+	// Snapshot the deployments visible to the API key BEFORE deploying
+	// (issue #13): same-name pre-existing resources become verified
+	// candidates instead of being blindly redeployed onto, and the
+	// before/after diff determines the created/updated origin automatically.
+	pre := e.snapshotDeployments(ctx)
+	firstDeploy := e.st.Resources.DeploymentName == ""
+
+	// Ambiguous previous attempt: reconcile against the live list instead
+	// of blindly retrying a billable deploy (issue #11).
+	if e.ambiguous(StepDeploy) && firstDeploy {
+		if pre.ok {
+			candidates := matchingDeployments(pre, expectedDeployNames(a, "", workDir))
+			switch len(candidates) {
+			case 0:
+				e.deps.UI.Show(ctx, "A previous deploy attempt ended ambiguously, but no deployment matching this installation is visible in the confirmed workspace; the redeploy proceeds behind the normal confirmation below.")
+			case 1:
+				e.deps.UI.Show(ctx, "A previous deploy attempt ended ambiguously. Verified matching deployment in the confirmed workspace:"+describeCandidates(candidates))
+				reuse, err := e.deps.UI.Confirm(ctx, "Reuse this existing deployment (skip the redeploy and record it as pre-existing)? Answer No to deploy again instead.")
+				if err != nil {
+					return err
+				}
+				if reuse {
+					return e.recordReusedDeployment(ctx, candidates[0], pre.workspaceID)
+				}
+			default:
+				e.deps.UI.Show(ctx, "A previous deploy attempt ended ambiguously, and several deployments match this installation in the confirmed workspace:"+describeCandidates(candidates))
+				d, chosen, err := e.pickVerifiedCandidate(ctx, candidates)
+				if err != nil {
+					return err
+				}
+				if !chosen {
+					return fmt.Errorf("deploy: stopped to avoid a duplicate deployment; reconcile the candidates in Mistral Studio > Deployments, then rerun")
+				}
+				return e.recordReusedDeployment(ctx, d, pre.workspaceID)
+			}
+		} else {
+			// Degraded path (deployments API unreachable): keep the explicit
+			// duplicate guard.
+			ok, err := e.deps.UI.Confirm(ctx, "A previous deploy attempt ended ambiguously: a worker deployment may already exist in Studio > Deployments. Redeploying could create a SECOND deployment. Do you confirm that no worker deployment exists yet and that you want to deploy now?")
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("deploy: stopped to avoid a duplicate deployment; record the existing deployment name or remove it in Studio, then rerun")
+			}
 		}
 	}
 	if e.st.Resources.DeploymentName != "" {
 		e.deps.UI.Show(ctx, fmt.Sprintf("Deployment %q already exists from a previous run.", e.st.Resources.DeploymentName))
 	}
-	fromDisk := opts.FromDisk
-	if fromDisk {
-		e.deps.UI.Show(ctx, "Deploy mode: --from-disk (the extracted release has no git remote). This flag is EXPERIMENTAL in the Mistral CLI; if it fails, push the extracted release to your own repository and deploy from the pushed commit instead (see docs/provisioning.md).")
+
+	// First deploy with a live snapshot: a same-name deployment that already
+	// exists would be UPDATED by the deploy — surface it as a verified
+	// candidate instead of overwriting it blindly (issue #13).
+	if firstDeploy && pre.ok && e.st.Resources.DeploymentID == "" {
+		candidates := matchingDeployments(pre, expectedDeployNames(a, "", workDir))
+		if len(candidates) > 0 {
+			e.deps.UI.Show(ctx, "A deployment matching this installation already exists in the confirmed workspace; deploying now would UPDATE it:"+describeCandidates(candidates))
+			ok, err := e.deps.UI.Confirm(ctx, "Deploy onto the existing deployment shown above (it will be recorded as pre-existing and preserved at uninstall)? Answer No to stop without deploying.")
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return fmt.Errorf("deploy: stopped to avoid overwriting an existing deployment; remove it in Mistral Studio or choose a different app name, then rerun")
+			}
+		}
 	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Deploy the worker to organization %q / workspace %q? The workspace will be billed.", a.Organization, a.Workspace))
+
+	// Deploy by stable IDs when they were confirmed, so a renamed workspace
+	// cannot stale the target (issue #11); otherwise by the confirmed names.
+	orgArg, wsArg := a.Organization, a.Workspace
+	if e.st.OrganizationID != "" && e.st.WorkspaceID != "" {
+		orgArg, wsArg = e.st.OrganizationID, e.st.WorkspaceID
+		e.deps.UI.Show(ctx, fmt.Sprintf("Deploying by stable target IDs (organization id %s, workspace id %s) — display-name renames cannot stale this target.", orgArg, wsArg))
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Deploy the worker to organization %q / workspace %q? The workspace will be billed.", orgArg, wsArg))
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return fmt.Errorf("deployment refused by user")
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Running: mistral apps deploy --organization %s --workspace %s%s (this can take up to 15 minutes)...", a.Organization, a.Workspace, map[bool]string{true: " --from-disk", false: ""}[fromDisk]))
+	e.deps.UI.Show(ctx, fmt.Sprintf("Running: mistral apps deploy --organization %s --workspace %s%s (this can take up to 15 minutes)...", orgArg, wsArg, map[bool]string{true: " --from-disk", false: ""}[fromDisk]))
 	if err := e.markRemoteCall(StepDeploy); err != nil {
 		return err
 	}
-	name, err := e.deps.Deploy(ctx, workDir, a.Organization, a.Workspace, fromDisk, e.deps.Log)
+	name, err := e.deps.Deploy(ctx, workDir, orgArg, wsArg, fromDisk, e.deps.Log)
 	if err != nil {
+		var depErr *DeployError
+		if errors.As(err, &depErr) {
+			return fmt.Errorf("deploy: %w — recovery: %s", err, depErr.Recovery())
+		}
 		return fmt.Errorf("deploy: %w", err)
 	}
-	// Never guess the deployment name: take it from the deploy output, or
-	// ask the user for the real name from Studio.
-	firstDeploy := e.st.Resources.DeploymentName == ""
-	if name == "" {
-		if !firstDeploy {
-			// Redeploy: the recorded name remains the target.
+
+	// Discover the deployment identity automatically from the after-snapshot
+	// (issue #13). When the API cooperates, the routine "paste the name" and
+	// "created or pre-existing?" prompts are replaced by verified
+	// reconciliation; when it does not, the identity is genuinely ambiguous
+	// and the explicit fallback below asks.
+	post := e.snapshotDeployments(ctx)
+	ident := reconcileDeployedDeployment(pre, post, name, e.st.Resources.DeploymentName, e.st.Resources.DeploymentID)
+	switch {
+	case ident.ok:
+		e.recordReconciledIdentity(ctx, ident, firstDeploy)
+	case len(ident.ambiguous) > 0:
+		e.deps.UI.Show(ctx, "The deploy succeeded but the deployment identity is ambiguous. Verified candidates in the confirmed workspace:"+describeCandidates(ident.ambiguous))
+		d, chosen, pickErr := e.pickVerifiedCandidate(ctx, ident.ambiguous)
+		if pickErr != nil {
+			return pickErr
+		}
+		if !chosen {
+			return fmt.Errorf("deploy: identity ambiguous and no verified candidate was chosen; stopping WITHOUT recording a guess — reconcile in Mistral Studio > Deployments, then rerun setup (the deploy itself succeeded; completed steps are preserved)")
+		}
+		e.st.Resources.DeploymentName = d.Name
+		if d.ID != "" {
+			e.st.Resources.DeploymentID = d.ID
+		}
+		// An adopted deployment is never recorded as created by the installer.
+		e.st.Resources.DeploymentPreexisting = true
+		e.deps.UI.Show(ctx, fmt.Sprintf("Recorded the chosen deployment %q (id %s) as pre-existing.", d.Name, d.ID))
+	default:
+		// Degraded path: the identity could not be verified automatically.
+		// Never guess the deployment name: take it from the deploy output,
+		// or ask the user for the real name from Studio.
+		if name == "" {
+			if !firstDeploy {
+				// Redeploy: the recorded name remains the target.
+				name = e.st.Resources.DeploymentName
+			} else {
+				answer, askErr := e.deps.UI.Ask(ctx, "The deploy output did not include a deployment name. Paste the real deployment name from Mistral Studio > Deployments (it is never guessed):", "")
+				if askErr != nil {
+					return askErr
+				}
+				name = strings.TrimSpace(answer)
+				if name == "" {
+					return fmt.Errorf("deploy: no deployment name available; refusing to guess one")
+				}
+			}
+		} else if !firstDeploy && name != e.st.Resources.DeploymentName {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Warning: the deploy output reports name %q but the recorded deployment is %q; keeping the recorded name for further API calls — verify the target in Studio.", name, e.st.Resources.DeploymentName))
 			name = e.st.Resources.DeploymentName
+		}
+		if firstDeploy {
+			// A pre-existing deployment must never be recorded as created by
+			// the installer: ask which case this deploy was (genuinely
+			// ambiguous without the API).
+			created, confirmErr := e.deps.UI.Confirm(ctx, fmt.Sprintf("Did this deploy CREATE a new deployment %q, or did it update one that already existed in Studio? (Yes = created new; No = pre-existing, preserved at uninstall.)", name))
+			if confirmErr != nil {
+				return confirmErr
+			}
+			e.st.Resources.DeploymentName = name
+			e.st.Resources.DeploymentPreexisting = !created
 		} else {
-			answer, askErr := e.deps.UI.Ask(ctx, "The deploy output did not include a deployment name. Paste the real deployment name from Mistral Studio > Deployments (it is never guessed):", "")
-			if askErr != nil {
-				return askErr
-			}
-			name = strings.TrimSpace(answer)
-			if name == "" {
-				return fmt.Errorf("deploy: no deployment name available; refusing to guess one")
-			}
+			// Redeploy: preserve the recorded name and origin flag.
+			e.st.Resources.DeploymentName = name
 		}
-	} else if !firstDeploy && name != e.st.Resources.DeploymentName {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Warning: the deploy output reports name %q but the recorded deployment is %q; keeping the recorded name for further API calls — verify the target in Studio.", name, e.st.Resources.DeploymentName))
-		name = e.st.Resources.DeploymentName
 	}
-	if firstDeploy {
-		// A pre-existing deployment must never be recorded as created by
-		// the installer: ask which case this deploy was.
-		created, confirmErr := e.deps.UI.Confirm(ctx, fmt.Sprintf("Did this deploy CREATE a new deployment %q, or did it update one that already existed in Studio? (Yes = created new; No = pre-existing, preserved at uninstall.)", name))
-		if confirmErr != nil {
-			return confirmErr
-		}
-		e.st.Resources.DeploymentName = name
-		e.st.Resources.DeploymentPreexisting = !created
-	} else {
-		// Redeploy: preserve the recorded name and origin flag.
-		e.st.Resources.DeploymentName = name
-	}
+
 	// Persist the complete real deployment block written by the deploy tool
 	// into mistral.json — here in the state store, outside the work
 	// directory that a future update replaces.
@@ -861,6 +1083,15 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 		e.deps.UI.Show(ctx, "Warning: the deployment block written by the deploy tool is incoherent; it was not persisted. A future update will refuse to guess the target.")
 	default:
 		e.st.Resources.DeploymentBlock = block
+		// The block carries the authoritative stable IDs of where the worker
+		// actually went; confirm them against the API key workspace and
+		// record the confirmed workspace for the secrets step (issue #12).
+		var ref release.DeploymentRef
+		if err := json.Unmarshal(block, &ref); err == nil {
+			if err := e.confirmPostDeployWorkspace(ctx, ref.WorkspaceID, ref.OrganizationID); err != nil {
+				return err
+			}
+		}
 	}
 	// Commit the staged release as the active one — only now, after a
 	// successful deploy. A failed update never changes the active state.
@@ -874,11 +1105,35 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	if err := e.save(); err != nil {
 		return err
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Worker deployed as %q.", name))
+	e.deps.UI.Show(ctx, fmt.Sprintf("Worker deployed as %q.", e.st.Resources.DeploymentName))
 	return nil
 }
 
 func (e *Engine) stepSecrets(ctx context.Context) error {
+	// Automatic workspace secret provisioning (issue #12) requires a
+	// confirmed stable workspace ID: state.State.WorkspaceID is recorded
+	// only when the API key workspace is verified AND matches the CLI
+	// session target or the post-deploy block (issues #11/#13). When it is
+	// empty (legacy name-only install or degraded sources), the workspace
+	// is unverified and must never be guessed — fall back to the legacy
+	// manual Studio flow below.
+	if e.st.WorkspaceID != "" {
+		// Automatic mutation requires both confirmed local stable IDs. An
+		// empty ID is never a warning that permits name-only adoption.
+		if e.st.Resources.DeploymentWorkspaceID != "" && e.st.Resources.DeploymentWorkspaceID != e.st.WorkspaceID {
+			return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", e.st.Resources.DeploymentWorkspaceID, e.st.WorkspaceID)
+		}
+		if e.st.Resources.DeploymentWorkspaceID == "" {
+			return fmt.Errorf("secrets: stable deployment workspace ID is missing; refusing automatic secret writes or PATCH on an unverified target")
+		}
+		if e.st.Resources.DeploymentID == "" {
+			return fmt.Errorf("secrets: stable deployment ID is missing; refusing automatic secret writes or PATCH rather than adopting a deployment by name")
+		}
+		return e.provisionWorkspaceSecrets(ctx, e.st.WorkspaceID)
+	}
+	// Legacy path: no confirmed stable workspace ID. Preserve the manual
+	// Studio flow for installs that predate stable identity recording.
+	e.deps.UI.Show(ctx, "No confirmed stable workspace ID is recorded (legacy installation). Falling back to the manual Studio secrets flow; rerun setup with a reachable Mistral API to migrate to automatic provisioning.")
 	a := e.answers()
 	botLogin := e.st.Resources.BotLogin
 	keyword := e.st.Resources.TriggerKeyword
@@ -918,47 +1173,15 @@ func (e *Engine) stepSecrets(ctx context.Context) error {
 		return err
 	}
 
-	// The PATCH replaces the WHOLE spec.secrets list. It is sent only when
-	// the current list was read back reliably and the target is confirmed;
-	// in every other case the step falls back to a manual Studio path and
-	// never overwrites anything.
+	// Legacy/name-only state has no confirmed stable workspace and
+	// deployment identity. Keep the manual Studio flow, but never turn it
+	// into an automatic name-based PATCH after the user confirms secret
+	// creation; that confirmation is not proof of target identity.
 	depName := e.st.Resources.DeploymentName
 	if depName == "" {
 		return fmt.Errorf("secrets: no deployment name recorded; refusing to guess the PATCH target")
 	}
-	dep, err := e.deps.Mistral.GetDeployment(ctx, depName)
-	if err != nil {
-		e.deps.UI.Show(ctx, "Could not read the current deployment bindings automatically (this GET endpoint is not part of the verified contract).")
-		return e.manualSecrets(ctx, depName, bindings, "the existing bindings could not be read")
-	}
-	if dep.Name != "" && dep.Name != depName {
-		return fmt.Errorf("secrets: the GET response names deployment %q but the recorded target is %q; refusing to PATCH an incoherent target — verify the deployment in Studio", dep.Name, depName)
-	}
-	if !dep.SecretsPresent {
-		e.deps.UI.Show(ctx, "The deployment response did not include a well-formed spec.secrets list; the existing bindings are unknown.")
-		return e.manualSecrets(ctx, depName, bindings, "the existing bindings list is absent or unreadable")
-	}
-
-	merged := mergeBindings(dep.Secrets, bindings)
-	names := make([]string, 0, len(merged))
-	for _, b := range merged {
-		names = append(names, mistralapi.BindingEnvVar(b))
-	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Bind these environment variables on deployment %q: %s. The list replaces all existing bindings; unrelated bindings are preserved unchanged (unknown fields included). Confirm the target deployment %q?", depName, strings.Join(names, ", "), depName))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("secret binding refused by user")
-	}
-	if err := e.markRemoteCall(StepSecrets); err != nil {
-		return err
-	}
-	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
-		return err
-	}
-	e.deps.UI.Show(ctx, "Secret bindings applied. If a secret value is rotated later, restart the deployment so the worker reads the new version.")
-	return nil
+	return e.manualSecrets(ctx, depName, bindings, "no confirmed stable workspace/deployment identity; the legacy manual flow never sends an automatic PATCH")
 }
 
 // manualSecrets falls back to a manual Studio step. No PATCH is sent when
