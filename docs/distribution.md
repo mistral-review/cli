@@ -225,6 +225,17 @@ pwsh -NoProfile -File install.ps1 -Version 1.2.3
   `install.ps1` appends the install dir to the **user** PATH (no admin)
   unless `-NoPathUpdate` is passed; restart the terminal afterwards.
 
+### Upgrading an existing v0.1.0 installation
+
+The installers upgrade the **CLI binary only**. They do not upgrade the worker,
+migrate remote resources or prove that an old state file is ready for
+`update`. Reuse the same `--home`/`MISTRAL_REVIEW_HOME`, start a fresh setup
+process, and follow the guarded migration rules in
+[release-contract.md](release-contract.md#version-compatibility). In particular,
+old name-only targets, fixed-prefix secrets and missing deployment blocks may
+require explicit reconciliation; do not use a different state directory or
+reuse an old browser callback page.
+
 ### Manual alternative
 
 ```bash

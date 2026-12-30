@@ -1,175 +1,198 @@
 # Deployment and workspace identity
 
-How `mistral-review` identifies the billed Mistral target and the worker
-deployment with **stable IDs instead of display names** (issues #11, #13),
-and how the confirmed workspace ID is handed to the automatic secrets
-provisioning (issue #12).
+The installer must answer two different questions before it creates or changes
+resources:
 
-## The problem
+1. Where will the external Mistral CLI deploy the worker?
+2. Where will the provisioning API key act for deployment reads, webhooks,
+   triggers, secrets and binding PATCHes?
 
-Display names are mutable. A workspace renamed after `mistral login` leaves
-the CLI session holding a stale name, and `mistral apps deploy --workspace
-"Default Workspace"` then fails with exit 7:
+A coherent installation needs both answers to identify the **same workspace**.
+Display names are mutable; stable IDs are preferred whenever live sources
+provide them. The CLI never guesses an ID or silently substitutes another
+billed workspace.
 
-```json
-{"ok":false,"modules":[{"name":"worker","outcome":"skipped"}],"error":{"code":"invalid","exitCode":7,"message":"No workspace matching \"Default Workspace\". You can use: <renamed workspace>."}}
-```
+## Two identity spaces
 
-The same fragility applied to the deployment identity: the installer used to
-ask the user to paste the deployment name from Studio and to state whether
-the deploy had created it or updated a pre-existing one.
+| Side | What it selects | Credential | Identity source used by the CLI |
+| --- | --- | --- | --- |
+| CLI session | The organization/workspace passed to `mistral apps deploy` | `mistral login` session; the CLI can use the session even when `MISTRAL_API_KEY` is set | Defensive `mistral context show --json` parsing, with human-readable fallback, then the deploy tool's `mistral.json` deployment block |
+| API key | The workspace affected by REST calls | `MISTRAL_API_KEY`; a key belongs to one workspace | `GET /v1/workflows/deployments` and its top-level `workspace_id` when returned |
 
-## Two identity spaces that must agree
+The exact JSON schema of `mistral context show --json` is not treated as a
+verified live contract. The parser accepts several shapes and extracts an ID
+only when it is explicitly present as a string. Unparseable or absent IDs mean
+**unverified**, not permission to invent one.
 
-| Side | What it selects | Credential | Stable ID source |
-|---|---|---|---|
-| CLI session | where `mistral apps deploy` deploys the worker | `mistral login` session (used even when `MISTRAL_API_KEY` is set — official docs, "Deploy with an API key") | `mistral context show --json` (defensive parse), then the deploy tool's `mistral.json` deployment block |
-| API key | where every REST call acts (webhooks, triggers, secrets, deployment PATCH) | `MISTRAL_API_KEY` — a key belongs to exactly **one** workspace | `GET /v1/workflows/deployments` → top-level `workspace_id` (documented required field, Bearer-only auth) |
+## Target confirmation and revalidation
 
-A coherent installation needs both sides to be the **same workspace**.
-The installer therefore:
+Preflight performs read-only checks before creating a GitHub App or other
+resource:
 
-1. **Preflight (before any resource is created, GitHub App included):**
-   resolves both sides, verifies the required `mistral apps deploy` flags
-   from the CLI's own `--help`, and stops with a concrete remediation when
-   the two sides verifiably disagree or the key is rejected (401/403).
-2. **Records confirmed IDs** in `state.json` (`organizationId`,
-   `workspaceId`) — only when a live source verified them. Display names
-   alone never populate these fields.
-3. **Revalidates on resume** before the GitHub App step and again before
-   the billed deploy: match by stable ID when available (a rename with the
-   same ID passes silently and updates the recorded display name); any
-   detected change **stops the run**, resets the preflight step, and
-   requires an explicit re-confirmation — never a silent substitution.
-4. **Deploys by stable ID** when both IDs are confirmed (`--organization
-   <id> --workspace <id>`; the official CLI accepts "id or name"), so a
-   rename cannot stale the target.
-5. **After the deploy**, reads the deployment block the deploy tool wrote
-   into `mistral.json` (`organizationId`, `workspaceId`) and confirms it
-   against the API key workspace. A verified mismatch stops the run before
-   any webhook/trigger/secret is created in the wrong workspace.
+- verifies the Mistral CLI, authentication and required deploy flags when the
+  CLI help exposes them;
+- resolves the CLI target and API key workspace where possible;
+- stops on a concrete 401/403 key failure or a verified cross-workspace
+  mismatch, with a remediation message;
+- displays the target and billing warning and requires explicit confirmation;
+- records `organizationId` and `workspaceId` only when live sources verify
+  them. Display names alone never populate these fields.
 
-### Verification levels
+The target is revalidated before the GitHub App step and again before the
+billed deploy. A rename with the same stable ID passes and updates the display
+name. A changed ID, a name mismatch when IDs are unavailable, or an
+incoherent post-deploy workspace stops the run and requires explicit
+re-confirmation. If the CLI target itself cannot be read, the run stops rather
+than deploying blind. If only the API key workspace cannot be verified, the
+CLI reports the reduced verification level and continues only on the previously
+confirmed target; it does not silently switch targets.
 
-| Level | Meaning | Behavior |
-|---|---|---|
-| `id` | stable IDs resolved live and matched | silent pass; renames detected by ID |
-| `name` | only display names available | names must match the recording; any mismatch stops the run |
-| `none` | live sources unreachable | continue on the previously confirmed target **with an explicit note**; never a guessed ID, never a silent switch |
+| Verification level | Meaning | Behavior |
+| --- | --- | --- |
+| `id` | Stable IDs resolved live and matched | Match by ID; a rename with the same ID is accepted. |
+| `name` | Only display names are available | Names must match the recording; any mismatch stops. |
+| `none` / degraded | A live source is unavailable or incomplete | Report the limitation; never guess an ID or silently change workspace. A CLI-target read failure stops; an API-key verification failure may continue only on the previously confirmed target with an explicit note. |
 
-## Deployment identity (issue #13)
+## Deployment identity and ownership
 
-The routine "paste the deployment name" and "created or pre-existing?"
-prompts are replaced by automatic reconciliation whenever the deployments
-API is reachable:
+The deployment step uses the external Mistral CLI and reconciles identity
+around the deploy call:
 
-- **Before the deploy**, the deployments visible in the confirmed workspace
-  are listed (`GET /v1/workflows/deployments`, cursor-paginated). A
-  same-name pre-existing deployment is surfaced as a **verified candidate**
-  (name + stable ID + creation time) and requires an explicit confirmation
-  before the deploy updates it — it is never overwritten blindly.
-- **After the deploy**, the list is taken again and the deployment is
-  matched by exact stable ID first, then by exact name. The origin is
-  derived from the before/after diff: absent before + present after =
-  `created`; present before = `updated`/`pre-existing`. Duplicate names, a
-  vanished recorded ID, or a nameless deploy produce **verified candidates
-  the user picks from** — never an automatic adoption based on a name or a
-  timestamp.
-- **Ambiguous previous attempt** (failed/interrupted/crashed after the
-  remote call): the resume reconciles against the live list and offers to
-  **reuse** the verified deployment instead of blindly retrying a billable
-  deploy. When the API is unreachable, the historical explicit duplicate
-  guard is kept.
-- Recorded persistently: `resources.deploymentName`, `deploymentId`,
-  `deploymentWorkspaceId`, `deploymentPreexisting`, plus the complete
-  `deploymentBlock` from `mistral.json` (reinjected on update so a redeploy
-  targets the same deployment).
+1. **Before deploy:** when the deployments API is reachable, list visible
+   deployments in the confirmed workspace with bounded cursor pagination.
+   Same-name pre-existing deployments are displayed as verified candidates
+   (name, stable ID and creation time when available) and require explicit
+   confirmation before the deploy updates them.
+2. **After deploy:** take another snapshot. Match by exact stable ID first,
+   then exact name. The before/after difference determines `created`,
+   `updated` or `pre-existing` origin when the evidence is sufficient.
+3. **Ambiguous result:** duplicate names, a vanished recorded ID, multiple new
+   candidates or a nameless result produce verified candidates for an explicit
+   choice, or a recoverable error. The CLI never adopts a deployment solely
+   because of a name, newest timestamp or successful deploy exit.
+4. **Ambiguous previous attempt:** resume reconciles against the live list and
+   offers to reuse a verified deployment instead of blindly repeating a
+   billable deploy. If the API is unavailable, the explicit duplicate guard is
+   retained.
+5. **Persistent record:** the CLI stores `resources.deploymentName`,
+   `deploymentId`, `deploymentWorkspaceId`, `deploymentPreexisting` and the
+   complete valid `deploymentBlock` from `mistral.json`. The block is kept
+   outside the replaceable release work directory and reinjected exclusively
+   on update so a redeploy targets the same deployment.
 
-When the API is unreachable the identity is genuinely ambiguous and the
-explicit fallback prompts are kept — the installer never guesses.
+Routine copy-the-deployment-name and created/pre-existing questions are thus
+avoided when the API provides enough evidence. They remain as explicit
+fallbacks when identity is genuinely ambiguous; the CLI does not claim that
+automatic discovery works against every live CLI/API response.
 
-## Structured deploy errors and stream separation
+## Structured deploy errors
 
-`mistral apps deploy` output is captured with **stdout and stderr
-separated** (previously `CombinedOutput` mixed progress lines into the JSON
-document). Failures surface a structured `DeployError` built from an
-**allowlist** of safe JSON fields only — `error.code`, `error.exitCode`,
-`error.message` (bounded to 300 chars) — plus a concrete `Recovery()`
-action. Raw subprocess output is never logged, persisted, or returned (it
-may contain secrets); the error tells the user how to inspect it locally.
-All persisted details and displayed errors are redacted against known
-credential values as before.
+`mistral apps deploy` stdout and stderr are captured separately so progress
+lines are not mixed into a JSON document. Failures expose only an allowlist of
+safe structured fields:
 
-## Contract for the secrets provisioning (issue #12)
+- `error.code`;
+- `error.exitCode`;
+- `error.message`, bounded to 300 characters;
+- a concrete recovery suggestion and safe output-length metadata when useful.
 
-`state.State.WorkspaceID` (json `workspaceId`) is the **confirmed common
-workspace**: set only when the API key workspace is verified *and* matches
-the CLI session target ID or the post-deploy block's `workspaceId`. The
-automatic secrets step addresses `PUT /v1/secrets/workspaces/{workspace_id}/{name}`
-with it. When empty (legacy or degraded installs), consumers must treat the
-workspace as **unverified** and fall back safely — the installer never
-guesses it. `resources.deploymentWorkspaceId` records where the worker
-actually runs (from the deploy block); `doctor` flags any divergence.
+Raw subprocess output and API error bodies are not logged, persisted or
+returned because they may contain credentials. Known credential values are
+redacted from persisted details and displayed errors. An exit code such as 7
+is not, by itself, proof of a stale workspace, build failure or any other
+specific cause; use the structured message and local logs to diagnose it.
 
-## Name-only migration
+## Name-only and v0.1.0 state
 
-State written by v0.1.0 carries display names only. On the next run the
-installer resolves live IDs and, when they match the recorded names (and
-the key workspace), persists them **without touching completed steps**.
-When IDs cannot be resolved, the names keep working with an explicit
-verification-level note; a name *mismatch* stops the run for explicit
-re-confirmation. `doctor` reports name-only recordings as WARN with the
-migration hint.
+State written by CLI v0.1.0 uses the same format version 1 but may carry only
+display names and lack `WorkspaceID`, `DeploymentID`,
+`DeploymentWorkspaceID` and namespaced secret metadata.
 
-## Direct REST deploy: evaluated, not adopted
+On a newer setup run, live IDs are persisted only when they match the recorded
+names and the API key workspace. Completed steps are preserved where possible.
+If IDs cannot be resolved, matching names can continue with an explicit
+verification-level note; a name mismatch stops for re-confirmation. Doctor
+reports name-only recordings as warnings with a migration hint.
 
-The official docs document a CLI-free deploy path
-([deploy-paths](https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths)):
+This is a guarded migration, not a promise of seamless upgrading. In
+particular, `update` refuses an absent or incoherent recorded deployment
+name/block, and automatic namespaced secrets do not silently adopt legacy
+fixed-prefix resources. See
+[release-contract.md](release-contract.md#version-compatibility) and
+[workspace-secrets.md](workspace-secrets.md).
 
-1. `POST /v1/workflows/deployments/archives` with `{"size": <bytes>}`
-   (max 256 MiB) → `{upload_url, upload_headers, archive_id}`;
-2. `PUT <upload_url>` with **only the returned `upload_headers`** (the
-   Bearer token must not be forwarded to the signed-URL host);
-3. `POST /v1/workflows/deployments` with `{"name": ..., "spec": {"archive_id": ...}}`;
-4. updates via `PATCH /v1/workflows/deployments/{name}` with the new
-   `archive_id`.
+## Direct REST deploy: evaluation only, external CLI retained
 
-**Decision: the CLI path is retained.** The direct flow is documented, but
-it has not been validated against a real disposable workspace from this
-installer (no real API calls are made during development), and switching
-would require re-validating archive packing parity with the CLI
-(git-ignored files, `.env` exclusion), build/rollout polling, `hardened`
-handling, and migration for existing CLI-made installations. The identity
-work above (stable IDs, reconciliation, structured errors) is
-mechanism-independent and benefits either path. Adopting direct REST
-requires: an authorized disposable-workspace validation, a packing-parity
-check against `mistral apps deploy --from-disk`, and a migration path —
-tracked as follow-up work, not smuggled into this change.
+The official documentation describes a CLI-free deployment flow:
+
+1. `POST /v1/workflows/deployments/archives` with `{"size": <bytes>}` (the
+   documented maximum is 256 MiB), returning an upload URL, upload headers and
+   archive ID;
+2. `PUT` the archive to the returned signed URL with **only** the returned
+   upload headers, without forwarding the Bearer token to the signed-URL host;
+3. `POST /v1/workflows/deployments` with a name and `spec.archive_id`;
+4. update through `PATCH /v1/workflows/deployments/{name}` with the new
+   archive ID.
+
+**Decision for the issue #13 evaluation: retain `mistral apps deploy`.** The
+direct flow is not implemented by this installer and has not been validated against an
+authorized disposable workspace. Documentation of an endpoint is not evidence
+that its schema, permissions, rollout behavior or migration behavior works for
+this release.
+
+Before adopting direct REST, all of the following need explicit validation:
+
+- **Authorization and target:** use an authorized disposable workspace; verify
+  the key's current workspace, roles and feature access before creating
+  anything, and prove wrong-workspace requests fail safely.
+- **Archive parity:** compare the exact file set and bytes with
+  `mistral apps deploy --from-disk`, including root `mistral.json`, git-ignored
+  files, `.env` and credential exclusion, symlinks, size limits and checksum
+  behavior.
+- **Upload safety:** validate signed-URL expiry/redirect behavior, required
+  headers, archive-ID binding and proof that the Bearer token is never sent to
+  the signed-URL host.
+- **Create/update contract:** validate request/response schemas, deterministic
+  unique naming, `archive_id` and any Dockerfile path, idempotency, duplicate
+  names, and PATCH behavior for an existing deployment.
+- **Rollout and security:** poll actual build, rollout and worker status rather
+  than assuming success from HTTP acceptance; test timeouts, retries and
+  ambiguous outcomes. Validate `hardened` handling where supported/required,
+  service-account/runtime permissions and preservation of unrelated bindings.
+- **Identity and recovery:** verify stable workspace/deployment IDs, ownership,
+  created-versus-pre-existing origin, wrong-workspace refusal, interrupted
+  deploy reuse and no duplicate GitHub App or deployment on resume.
+- **Migration:** provide and test a path for existing CLI-made installations,
+  state files, deployment blocks, updates, doctor and uninstall. Do not strand
+  v0.1.0 users or silently adopt their resources.
+- **End-to-end evidence:** perform an authorized real mention/review test and
+  observe billing/cost and cleanup. No such live validation is claimed here.
+
+The stable-identity and reconciliation mechanisms described above are useful
+for either deployment mechanism, but they do not remove these validation
+requirements.
 
 ## Sources and verification status
 
-Verified against the published documentation and the local Mistral CLI
-v0.26.1 `--help` (no real credentials used):
+Official references used for the intended contract:
 
-- `GET /v1/workflows/deployments` — Bearer-only; response carries required
-  top-level `workspace_id`; query params `workspace_id`, `search`, `limit`,
-  `cursor`, … —
-  https://docs.mistral.ai/api/endpoint/workflows/deployments
-- "A key belongs to one workspace… When you're signed in, the CLI uses your
-  session even if MISTRAL_API_KEY is set" —
-  https://docs.mistral.ai/studio/apps/deploy
-- `mistral apps deploy --organization <id|name> --workspace <id|name>
-  --json --from-disk`; `mistral context show --json`; `mistral context set
-  --organization <id|name> --workspace <id|name>` — local `mistral --help`
-  (v0.26.1)
-- Deploy-from-archive flow and `PUT /v1/secrets/workspaces/{workspace_id}/{name}` —
-  https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths
+- Deployments API, including `GET /v1/workflows/deployments` and
+  `workspace_id`:
+  <https://docs.mistral.ai/api/endpoint/workflows/deployments>
+- Mistral CLI deployment and the distinction between a login session and an
+  API key: <https://docs.mistral.ai/studio/apps/deploy>
+- Deploy-from-archive/direct REST flow and workspace-secret writes:
+  <https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths>
+- Workflow troubleshooting:
+  <https://docs.mistral.ai/resources/troubleshoot/studio-workflows>
 
-Deliberately **not** used: the beta identity endpoints `GET /v1/users/me`,
-`GET /v1/whoami`, `GET /v1/users/me/workspaces` require a
-`DashboardUserContextAuth` session header that this installer does not hold;
-they are not callable with a bare `MISTRAL_API_KEY` and are therefore not
-implemented (no fictional API). The exact JSON schema of
-`mistral context show --json` could not be exercised without real
-credentials; it is parsed defensively (multiple shapes, IDs only when
-explicitly present) and treated as unverified when unparseable.
+The beta identity endpoints `GET /v1/users/me`, `GET /v1/whoami` and
+`GET /v1/users/me/workspaces` are deliberately not used: the consulted
+contract requires a dashboard-user session context that this installer does
+not hold, so a bare `MISTRAL_API_KEY` must not be assumed to authorize them.
+
+All product behavior described here is implemented against local fakes and
+defensive parsers unless explicitly stated otherwise. No real credentials,
+live workspace, direct REST deployment or end-to-end review was used for this
+documentation. See [limits.md](limits.md) for the complete verification
+boundary.

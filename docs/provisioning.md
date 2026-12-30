@@ -3,163 +3,120 @@
 > **Prompt for AI agents** (copy this on the Mistral Review website):
 >
 > ```text
-> Help me install Mistral Review using https://github.com/mistral-review/cli/blob/main/docs/provisioning.md. Check my system, install the official CLI if needed, then guide me through setup. Ask before creating resources or incurring costs. Keep secrets out of chat and tell me what you verified.
+> Help me install Mistral Review using https://github.com/mistral-review/cli/blob/main/docs/provisioning.md. Check my system, install the official CLI if needed, then guide me through setup. Explain the Mistral login, temporary provisioning key, permissions and workspace billing before asking for confirmation. Let me choose web or terminal mode. Ask before creating resources or incurring costs. Keep secrets out of chat, use the same state directory when resuming, and tell me what you verified and what remains untested.
 > ```
 >
 > **Skill for Vibe and generic agents:**
-> https://github.com/mistral-review/cli/blob/main/skill/SKILL.md
+> <https://github.com/mistral-review/cli/blob/main/skill/SKILL.md>
 >
 > **Release availability:** CLI binary releases and worker releases are
-> published independently — always verify live availability yourself as
-> described in
-> [Checking release availability](#checking-release-availability-cli-and-worker-independently)
-> before creating anything for a new installation.
+> published independently. Verify both before creating anything for a new
+> installation, as described below.
 
-This is the real provisioning path implemented by `mistral-review setup`. It
-follows the order validated in the worker repository prototype
-(`docs/setup-limitations.md`) and uses only
-the API calls documented in the worker README and in issue #3 of
-`nathan-mittelette/mistral-review-workflow`. Steps marked **[manual]** require
-a browser or Mistral Studio confirmation and cannot be automated; the CLI
-guides them and waits for an explicit confirmation.
+This is the procedure implemented by `mistral-review setup`. The deployment
+step currently wraps the external Mistral CLI (`mistral apps deploy`); the
+direct REST deployment flow is not adopted. Steps marked **[manual]** require
+a browser or Mistral Studio action and wait for explicit confirmation.
 
 ## For AI agents: installation and setup sequence
 
 If you are an AI agent reading this because the user pasted the prompt above,
-follow this sequence. Do not skip steps and do not improvise alternatives.
+follow this sequence. Do not improvise alternative provisioning logic or
+create resources to work around a refusal.
 
-1. **Detect the user's OS and architecture.** Supported platforms:
-   macOS (darwin) amd64/arm64, Linux amd64/arm64, Windows amd64/arm64.
+1. **Detect the user's OS and architecture.** Supported CLI platforms are
+   macOS (darwin) amd64/arm64, Linux amd64/arm64 and Windows amd64/arm64.
 2. **Choose the path with the user before doing anything else:**
-   - **Fresh installation** (no prior setup, or the user explicitly wants a
-     new one): continue to step 3.
-   - **Resume an interrupted setup**: rerun `mistral-review setup` — it skips
-     completed steps and fires duplicate guards on ambiguous ones (see
-     step 9). Do not start a fresh installation or manually create resources
-     to "help".
-   - **Diagnose an existing installation**: run `mistral-review doctor`
-     (step 10) — read-only, it never modifies anything.
-3. **Check release availability — CLI and worker independently** (see
-   [Checking release availability](#checking-release-availability-cli-and-worker-independently)).
-   A CLI release never implies a worker release: verify both before any
-   creation for a **new** installation, and distinguish an absent release
-   (HTTP 404) from a network error (retry later). **This check is required
-   even when the CLI binary is already installed**: a present `mistral-review`
-   binary says nothing about whether the worker release exists — `setup`
-   downloads the worker archive at run time and fails without it.
-4. **Check whether `mistral-review` is already installed:**
-   `mistral-review version`.
-   - **If yes**: skip only the CLI installation steps (steps 5–6) and
-     continue to step 7. The worker availability check of step 3 still
-     applies — it gates the new installation, not the CLI binary.
-   - **If no**: continue to step 5.
-5. **Install the CLI**, with the installer for the user's OS
-   (never the other OS's script):
+   - **Fresh installation:** continue to step 3.
+   - **Resume an interrupted setup:** rerun the same `mistral-review setup`
+     command with the same `--home`/`MISTRAL_REVIEW_HOME`. Completed steps are
+     skipped and ambiguous steps require reconciliation. Do not start a fresh
+     installation or manually create resources to "help".
+   - **Diagnose an existing installation:** run `mistral-review doctor`; it is
+     read-only and never displays secret values.
+3. **Check release availability - CLI and worker independently.** A present
+   CLI binary says nothing about whether the requested worker release exists.
+   Distinguish HTTP 404 from an inconclusive network error. These checks gate
+   new creation, not `doctor` or resume of an existing installation.
+4. **Check whether the CLI is already installed:** `mistral-review version`.
+   If it is present, skip only the CLI installation steps; still perform the
+   worker availability check for a new installation.
+5. **Install the CLI with the installer for the user's OS:**
    - macOS / Linux:
      `curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | sh`
    - Windows PowerShell:
      `irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex`
 
-   `curl`/`irm` only bootstrap the installer. Both installers are user-space
-   (no sudo/admin) and verify the SHA256 of the downloaded **archive**
-   against `checksums.txt` **before extraction** — the published SHA is the
-   archive's, not the extracted binary's. For a manual install, do the same:
-   verify the archive, then extract. Pinned versions and full guarantees:
-   https://github.com/mistral-review/cli/blob/main/docs/distribution.md
-   If no CLI release exists, the supported path is building from source:
-   clone https://github.com/mistral-review/cli and run
-   `go build -o mistral-review ./cmd/mistral-review` (Go 1.24+). A local
-   build alone does not make the remote setup available — `setup` still
-   needs a published worker release (step 3).
-6. **Verify the installation.** Open a fresh terminal (on Windows the
-   installer updates the user PATH) and confirm `mistral-review version`
-   runs from `PATH` and reports the expected version.
-7. **Check prerequisites.** The CLI requires the **Mistral CLI** (`mistral`)
-   on `PATH`, authenticated (`mistral whoami --json`), and
-   **`MISTRAL_API_KEY`** in the environment. `gh`, `git` and `curl` are not
-   required by the CLI. If something is missing, tell the user exactly what
-   to install and stop — do not install tools on your own initiative.
-8. **Run `mistral-review setup`.** The CLI starts a local web assistant on
-   `http://127.0.0.1:<port>` (loopback only). Give the user that URL — all
-   browser confirmations (GitHub App creation, installation, Mistral Studio
-   secrets) happen there or in the user's browser/Studio. **You never ask the
-   user to paste secrets into the chat.** A browser is required for the
-   GitHub steps regardless of `--ui`: `--ui terminal` only changes the
-   prompt surface, and the loopback assistant always runs for the GitHub
-   callback. **Respect every refusal.** If the user declines a confirmation
-   (target workspace, automatic pull-request reviews, resource creation),
-   stop and report the resumable state. Refusing automatic reviews leaves
-   mention-based reviews (`@<bot> review`, `@<bot> security`) fully
-   functional — they are the default and cost nothing until invoked.
-9. **Resume safely.** If a previous setup was interrupted, rerun
-   `mistral-review setup` — it skips completed steps and fires duplicate guards
-   on ambiguous ones. The guards ask the user to confirm or reconcile before
-   retrying; they reduce the duplicate risk but cannot guarantee its absence
-   (a crashed remote call may have succeeded invisibly). The availability
-   checks of step 3 gate new creation only: they never block
-   `mistral-review doctor` or the resume of an already-provisioned
-   installation. Never start a fresh install or manually create resources to
-   "help".
+   Both installers are user-space and verify the downloaded **archive**
+   against `checksums.txt` before extraction. `curl`/`irm` only bootstrap the
+   installer. If no usable CLI release exists, build from source in a clone
+   with Go 1.24+: `go build -o mistral-review ./cmd/mistral-review`. A local
+   build still needs a published worker release for setup.
+6. **Verify the installation.** Open a fresh terminal (the Windows installer
+   updates the user `PATH`) and confirm `mistral-review version` runs from
+   `PATH` and reports the expected version.
+7. **Check prerequisites and explain cost before setup.** Require the Mistral
+   CLI on `PATH`, an authenticated `mistral login` session, and a temporary
+   `MISTRAL_API_KEY` for the same target workspace. Create a key at
+   <https://console.mistral.ai/api-keys>. Explain the Developer workspace role
+   required for documented secret writes, the other management/feature
+   permissions that must be verified live, GitHub App creation/installation
+   rights, and the fact that preflight cannot prove every permission.
+   Explain workspace billing and automatic-review costs before asking for
+   consent. `gh`, `git` and `curl` are not required by the CLI itself.
+8. **Choose the interaction mode and run setup:**
+   - `mistral-review setup` - web wizard (default).
+   - `mistral-review setup --ui terminal` - terminal prompts.
+   - `mistral-review setup --ui terminal --no-browser` - copyable URLs without
+     automatic browser opening, useful when appropriate over SSH.
+
+   The loopback assistant always runs for the GitHub manifest callback. A
+   browser is still required for GitHub App creation/installation and any
+   manual Studio action. `--no-browser` does not proxy a remote loopback port;
+   see [terminal.md](terminal.md#ssh-and-remote-terminals). Never ask the user
+   to paste secrets into chat or a browser form.
+9. **Resume safely.** Rerun the same command and home after interruption.
+   Duplicate guards and per-operation intents reduce risk but cannot prove
+   that a crashed remote call had no effect. Follow the reconciliation prompt
+   instead of retrying a billable or destructive action automatically.
 10. **Verify and report.** Run `mistral-review doctor` for read-only
-    diagnostics. The end-to-end chain (mention → review comment on a PR) is only
-    proven by a real `@<bot> review` or `@<bot> security` mention on a test PR.
-    **Always tell the user what you verified and what remains untested.**
+    diagnostics. The end-to-end chain is proven only by checking that a real
+    `@<bot> review` or `@<bot> security` mention produced a review comment on
+    a test pull request. Always state what was verified, what remained manual,
+    and what was not tested.
 
 ## Checking release availability (CLI and worker independently)
 
 CLI binary releases (`mistral-review/cli`) and worker releases
-(`mistral-review/workflow`) are published through separate, independent
-processes. **A CLI tag or release never implies a worker release exists** —
-check both before creating anything for a new installation:
+(`mistral-review/workflow`) use separate release processes. Publishing one
+never publishes the other.
 
 1. **CLI.** Query
-   `https://api.github.com/repos/mistral-review/cli/releases/latest`
-   (or `https://api.github.com/repos/mistral-review/cli/releases/tags/vX.Y.Z`
-   for a pinned version). A JSON response with `tag_name` means the CLI
-   archives and `checksums.txt` are downloadable from that release.
+   `https://api.github.com/repos/mistral-review/cli/releases/latest`, or
+   `https://api.github.com/repos/mistral-review/cli/releases/tags/vX.Y.Z` for
+   a pinned version. Confirm that the release lists the expected
+   `mistral-review_X.Y.Z_<os>_<arch>` archive (`.zip` on Windows) and
+   `checksums.txt`; a `tag_name` alone is not proof that the needed assets are
+   present.
 2. **Worker.** Query
    `https://api.github.com/repos/mistral-review/workflow/releases/tags/vX.Y.Z`
-   for the exact requested tag — or the real default `0.1.0` when the user
-   did not pin one. The release must list both assets:
-   `mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`. `setup`
-   downloads the worker archive from this release; without them no remote
-   setup is possible, whatever the CLI state.
+   for the exact requested tag, or the default `0.1.0`. The release must list
+   both `mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`. `setup`
+   downloads the worker archive from this release and verifies its SHA256
+   before extraction.
 
-For each check, distinguish the failure modes:
+For each check:
 
-- **HTTP 404** → the release or asset does not exist. Report it as absent
-  and stop before any creation.
-- **Network error** (DNS failure, refused connection, TLS error, timeout) →
-  the check could not run. Report a network problem and retry later; do not
-  conclude the release is absent.
+- **HTTP 404** means the release or asset was not found. Report it as absent
+  and stop before creation.
+- **A network error, rate limit, TLS failure or timeout** means the check was
+  inconclusive. Report that distinction and retry later; do not call the
+  release absent.
 
-These checks gate **new resource creation only**. They never block
-`mistral-review doctor` (read-only diagnosis) or the resume of an
-already-provisioned installation: rerunning `mistral-review setup` skips
-completed steps and re-verifies only what it still needs.
-
-## CLI and worker releases are independent
-
-CLI binary releases (`mistral-review/cli`) and worker releases
-(`mistral-review/workflow`) are published through separate, independent
-processes, and publishing one never publishes the other:
-
-- **CLI binary** — install with the `install.sh` / `install.ps1` one-liners
-  (archive SHA256 verified against `checksums.txt` before extraction), or
-  build from source (`go build ./cmd/mistral-review`, Go 1.24+).
-- **Worker release** — `setup` downloads the tar.gz + `checksums.txt` from
-  `mistral-review/workflow` releases (default `0.1.0`) and verifies the
-  archive SHA256 before extraction.
-
-Check each separately, as described in
-[Checking release availability](#checking-release-availability-cli-and-worker-independently),
-before a new installation.
-
-The distribution contract, the gated release process, and the installer
-guarantees are documented in
-[docs/distribution.md](https://github.com/mistral-review/cli/blob/main/docs/distribution.md).
-The worker and CLI artifact contracts are in
-[docs/release-contract.md](https://github.com/mistral-review/cli/blob/main/docs/release-contract.md).
+These checks never block `mistral-review doctor` or resumption of an
+already-provisioned installation. The distribution and artifact contracts are
+in [distribution.md](distribution.md) and
+[release-contract.md](release-contract.md).
 
 ## Overview
 
@@ -168,240 +125,345 @@ preflight -> config -> release -> github_app -> deploy -> secrets
          -> webhook -> trigger -> hook_url -> install -> verify
 ```
 
-Every step is persisted in `~/.mistral-review/state.json` (0600). Rerunning
-`setup` skips completed steps and never re-creates a resource whose identifier
-is already recorded. Credentials live in `~/.mistral-review/credentials.json`
-(0600) and are never copied into the release directory, never displayed, never
-committed.
+Every step is persisted in the selected state directory's `state.json`
+(default `~/.mistral-review/state.json`, mode 0600). Rerunning `setup` skips
+completed steps and does not intentionally recreate a resource whose
+identifier is already recorded. Credentials live in `credentials.json` in the
+same protected directory and are never copied into the release directory,
+displayed or committed.
+
+## Web assistant experience
+
+The web wizard is a guided interface over the same engine, not a second
+installer:
+
+- The welcome screen explains what will be created, the two Mistral
+  authentication mechanisms, runtime credentials, required permissions and
+  billing before the first confirmation.
+- A persistent indicator groups the 11 engine steps into eight user-facing
+  stages: Preflight, Configuration, GitHub App, Deployment, Secrets, Webhook &
+  trigger, Installation and Verification. It shows completed/current/upcoming
+  and error states and distinguishes presentation labels such as **You** and
+  **Automatic**. A manual Studio fallback can still require user action; a
+  label is not proof that a remote operation succeeded.
+- Prompts use native HTML forms with explicit Confirm/Refuse or manual-action
+  controls. Idle and waiting pages refresh same-origin status every 10 seconds
+  without JavaScript; pending prompts and final pages do not auto-refresh.
+  Long operations show elapsed time, and diagnostics are in a collapsible log
+  rather than the primary interface.
+- Embedded same-origin CSS, fonts and artwork keep the binary self-contained;
+  there are no trackers, external font/CDN dependencies or JavaScript requirements.
+  The layout includes responsive, keyboard-focus and reduced-motion styling.
+  Real browser, mobile and screen-reader validation remains a separate check.
+- The final page provides the setup result, first-review guidance, resume,
+  doctor and uninstall commands, and credential-cleanup reminders. On an
+  interactive web run it remains available for a bounded period or until the
+  user closes it; terminal and automation runs close the assistant immediately.
+  A final page is not end-to-end proof: check a real pull-request review.
+
+The form token, Origin, Host and prompt-ID protections are described in
+[security.md](security.md). The terminal alternative and SSH requirements are
+in [terminal.md](terminal.md).
 
 ## Step by step
 
-### 1. `preflight` — tools, sessions, target
+### 1. `preflight` - tools, sessions, target and rights
 
-- Checks the **Mistral CLI** (`mistral`) is on `PATH` (with version) — the
-  only tool the installer actually runs (`mistral apps deploy`,
-  `mistral whoami`, `mistral context show`). `gh`, `git` and `curl` are not
-  required and not checked: GitHub steps run in your browser and the GitHub
-  API calls use the App JWT over HTTPS. The CLI never installs tools itself
-  and never performs interactive logins.
-- Checks `mistral whoami --json` (parses `signedIn`, `expired`, `apiKeySet`).
-- Requires `MISTRAL_API_KEY` in the environment for the documented Mistral API
-  calls; explains that a `mistral login` session alone may not provide it.
-- Displays the **organization, workspace and target before any creation**
-  (from `mistral context show`) and asks for explicit confirmation; the
-  workspace is billed.
-- Prints the rights it cannot verify itself and the possible Studio steps
-  (org app-creation policy, installation approval, Workspace features:
-  Workflows, managed deployments, Webhooks, Triggers, Secrets Manager).
+- Checks the **Mistral CLI** on `PATH`, its version, `mistral whoami --json`,
+  and the deploy flags exposed by `mistral apps deploy --help`. Unreadable
+  help is reported as unverified, not as proof that a flag is missing.
+- Requires `MISTRAL_API_KEY` for management API calls. The entrypoint can
+  collect an absent key through a hidden local terminal prompt before either
+  UI starts; non-terminal input refuses that prompt and gives environment
+  guidance.
+- Resolves the CLI session target and the API key workspace when live sources
+  provide stable IDs. The key belongs to one workspace; the CLI session and
+  the key must identify the same workspace before resources are created.
+  Verified mismatches stop with a concrete remedy. Unverifiable sources are
+  reported as such, never replaced with a guessed ID.
+- Displays the organization, workspace and billing warning before creation,
+  then asks for explicit target confirmation. It revalidates the target before
+  the GitHub App step and again before deployment.
+- Prints rights that cannot be proven locally: GitHub App creation and
+  installation approval, Workflows, managed deployments, Webhooks, Triggers,
+  Secrets Manager, and the permissions required by each management call. The
+  documented workspace-secret write requires the Developer workspace role;
+  no single role is assumed to prove every other permission.
 
-### 2. `config` — answers and defaults
+### 2. `config` - answers, allowlists and review cost
 
-Collects, validates and persists (non-sensitive only):
+Collects, validates and persists non-sensitive answers:
 
 - GitHub owner type (`user`/`org`), owner login, repositories, App name and
   home page URL.
-- **Triggers.** Default: mention-only reviews — `issue_comment`/`created`
-  with the bot keyword (these now match the worker 0.1.0 code defaults).
-  Automatic `pull_request` reviews (opened/reopened/synchronize) are opt-in in
-  the worker and require an explicit installer opt-in **after the cost
-  explanation** (model call per event; `synchronize` = every push), then a
-  choice of actions.
-- **Allowlists fail closed in the worker** (since 0.1.0): an empty or missing
-  `ALLOWED_REPOSITORIES` or `ALLOWED_TRIGGER_AUTHORS` refuses **every** event.
-  The installer therefore always transmits explicit lists — the selected
-  repositories and the authorized authors (default: you) — and emits `*`
-  **exclusively** when you explicitly choose global authorization
-  (repositories: installed repositories only, since the App cannot see
-  others). Typing `*` inside a list is rejected; use the explicit choice.
-- Model (`mistral-5-flash`), reasoning effort (`max` by default; higher effort
-  increases latency and cost), review mode, inline comments and summary.
-- Budgets (`MAX_CHANGED_FILES` 1–300, `MAX_CONTEXT_FILES` 0–100,
-  `MAX_FILE_CHARS` 1000–200000, `MAX_DIFF_CHARS` 4000–1000000, `MAX_FINDINGS`
-  1–100), defaulting to the worker code values.
+- **Triggers.** The default is mention-only `issue_comment`/`created` reviews.
+  Automatic `pull_request` reviews (`opened`, `reopened`, `synchronize`) are
+  opt-in only after the cost explanation. `synchronize` can review every push;
+  model choice, reasoning effort and budgets affect latency and cost.
+- **Fail-closed allowlists.** Worker 0.1.0+ refuses every event while
+  `ALLOWED_REPOSITORIES` or `ALLOWED_TRIGGER_AUTHORS` is empty. The installer
+  transmits explicit selected repositories and authorized authors, or `*`
+  only after an explicit global-authorization choice. Repository `*` covers
+  installed repositories only. Typing `*` inside a list is rejected.
+- Model (`mistral-5-flash`), reasoning effort (`max` by default), review mode,
+  inline comments, summary and validated budget ranges.
 - Mistral resource names: deployment `mistral-review-worker`, workflow
-  `mistral-review` (distinct identifiers — the trigger targets the workflow),
-  webhook name, trigger title.
+  `mistral-review` (distinct identifiers; the trigger targets the workflow),
+  webhook name and trigger title.
 
-Unsupported events/actions are refused instead of being silently ignored by
-the worker.
+Unsupported events/actions and invalid budgets are refused rather than
+silently ignored.
 
-### 3. `release` — download and verify
+### 3. `release` - download and verify
 
-Downloads `mistral-review-workflow_X.Y.Z.tar.gz` + `checksums.txt` from
-`mistral-review/workflow` releases (default version `0.1.0`), verifies the
-archive's SHA256 against `checksums.txt` **before extraction**, extracts
-with path-traversal protection, requires `mistral.json` at the
-root, refuses any `deployment` key and credential files. The extracted
-directory is the only thing sent to Mistral; credentials stay in the state
+Downloads `mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt` from
+`mistral-review/workflow` releases (default `0.1.0`). It verifies the archive
+SHA256 before extraction, protects against path traversal and unsafe entries,
+requires root `mistral.json` with `kind: "app"`, refuses any `deployment` key
+and credential-like files, and keeps credentials outside the extracted
 directory. See [release-contract.md](release-contract.md).
 
-### 4. `github_app` — private GitHub App via manifest flow **[manual]**
+### 4. `github_app` - private GitHub App via manifest flow **[manual]**
 
-- Generates a random single-use `state` (32 bytes, 1 hour expiry) and serves a
-  registration page on the loopback assistant; the form POSTs the manifest to
-  `https://github.com/settings/apps/new` (user) or
-  `https://github.com/organizations/<org>/settings/apps/new` (org).
-- The manifest declares a **private** App (`public: false`), permissions
-  `contents: read`, `issues: write`, `pull_requests: write`, the selected
-  events, a **temporary** webhook URL (`https://example.com/github/webhook`)
-  and the loopback `redirect_url`. `setup_url` is left empty on purpose.
-- GitHub asks for a browser confirmation **[manual]**, then redirects to the
-  loopback callback with `code` + `state`. The CLI validates the state
-  (constant-time compare, single-use, not expired), then exchanges the code at
-  `POST /app-manifests/{code}/conversions` **within one hour**.
-- The response (`id`, `slug`, `client_id`, `client_secret`, `webhook_secret`,
-  `pem`) is stored in `credentials.json` (0600). The bot login (`<slug>[bot]`)
-  and keyword (`@<slug>`) are derived from the **real** slug and confirmed with
-  the user.
-- Refusal (Abort button or Ctrl-C), expiration and errors leave the step
-  resumable; a rerun generates a fresh state. If a previous attempt may have
-  created an App, the CLI warns about the duplicate risk before starting a new
-  flow.
+- Generates a random single-use callback `state` with a one-hour expiry and
+  serves a registration page on the loopback assistant. The form posts the
+  manifest to GitHub's user or organization App-creation URL.
+- The manifest declares a **private** App, `contents: read`, `issues: write`,
+  `pull_requests: write`, the selected events, a temporary webhook URL and the
+  loopback redirect URL. `setup_url` is intentionally empty.
+- GitHub asks for browser confirmation. The callback state is validated with
+  a constant-time comparison, expiry check and single-use delivery before the
+  temporary code is exchanged at `POST /app-manifests/{code}/conversions`
+  within one hour.
+- The returned App ID, slug, client ID/secret, webhook secret and PEM are
+  stored only in the protected local credentials file. The bot login and
+  mention keyword are derived from the real slug and confirmed with the user.
+- Abort, expiration and errors leave the step resumable. A rerun generates a
+  fresh state. If a previous attempt may have created an App, the CLI warns
+  about the duplicate risk before starting another flow.
 
-### 5. `deploy` — worker deployment **[target confirmation]**
+### 5. `deploy` - worker deployment **[target confirmation]**
 
-- Runs `mistral apps deploy --organization <org> --workspace <ws> --json` in
-  the extracted release directory, after re-confirming the billed target.
-- Default mode: `--from-disk` (the archive has no git remote). This flag is
-  **experimental** in the Mistral CLI — see [limits.md](limits.md). Alternative:
-  push the extracted release to your own repository and deploy from the pushed
-  commit.
-- The deployment name is taken from the deploy output when parseable,
-  otherwise **asked from the user** (pasted from Studio) — it is never guessed
-  from configuration defaults. On a first deploy the user confirms whether the
-  deploy **created** a new deployment or updated a **pre-existing** one; that
-  answer drives the uninstall inventory, and a redeploy always preserves the
-  recorded origin flag.
-- After a successful deploy, the complete real `deployment` block written by
-  the deploy tool into `mistral.json` is read back and persisted in the state
-  store (`state.json`, `resources.deploymentBlock`) — **outside** the work
-  directory that a future update replaces. The raw command output is never
-  logged or returned (it may contain secrets).
-- Duplicate guard: if a previous deploy attempt ended ambiguously (failed,
-  interrupted or crashed after the deploy call), the installer asks for
-  confirmation that no worker deployment exists yet before deploying again.
+- Runs `mistral apps deploy --organization <org> --workspace <workspace>
+  --json` in the extracted release directory after re-confirming the billed
+  target. Stable IDs are passed when confirmed; display names are only a
+  fallback.
+- Default mode is `--from-disk`, which is **experimental** in the external
+  Mistral CLI. If it fails, the documented alternative is to push the
+  extracted release to your own repository and deploy from the pushed commit;
+  the CLI does not perform that alternative automatically.
+- Before deployment, the CLI lists visible deployments when the API is
+  reachable. Same-name pre-existing deployments are shown as candidates and
+  require explicit confirmation before an update. After deployment, it
+  reconciles by exact stable ID first, then exact name, and derives created /
+  updated / pre-existing origin from the before/after snapshots.
+- Duplicate names, a vanished recorded ID, an unreadable API or a nameless
+  result can leave identity ambiguous. The CLI shows verified candidates or
+  retains an explicit fallback prompt; it never adopts a deployment solely
+  because of a name or timestamp and never blindly retries a billable deploy.
+- The complete valid `deployment` block written by the deploy tool into
+  `mistral.json` is persisted outside the replaceable work directory for a
+  later update. A missing or incoherent block is warned about and makes a
+  future update refuse to guess the target.
+- Stdout and stderr are captured separately. Structured errors expose only
+  allowlisted, bounded fields (`error.code`, `error.exitCode`, `error.message`);
+  raw subprocess output and error bodies are withheld because they may contain
+  secrets. Exit code 7 alone is not treated as proof of a particular cause.
 
-### 6. `secrets` — workspace secrets and bindings **[manual]**
+The external CLI remains in use. The direct REST alternative and its required
+validation are documented in [deployment-identity.md](deployment-identity.md).
 
-- Lists the exact workspace secrets to create in **Mistral Studio → Secrets
-  Manager** **[manual]**: `mistral-review-github-app-id`,
-  `mistral-review-github-app-private-key` (value = the PEM, read locally from
-  `credentials.json` — never displayed), plus one secret per transmitted
-  setting. **`ALLOWED_REPOSITORIES` and `ALLOWED_TRIGGER_AUTHORS` are always
-  among them** (fail-closed worker): their values are the explicit lists you
-  chose, or `*` only if you explicitly allowed all. The webhook secret is
-  explicitly **not** bound to the worker.
-- The `PATCH /v1/workflows/deployments/<name>` with `spec.secrets` **replaces
-  the whole list**, so it is sent only when the current bindings were read
-  back reliably: the `GET` must succeed, return a well-formed `spec.secrets`
-  list (absent, `null` or malformed lists count as unknown), and name the
-  same deployment as the recorded target. The merge preserves unrelated
-  existing bindings **byte-faithfully, unknown fields included**, and the
-  target deployment name is confirmed explicitly before the PATCH.
-- In every other case (GET failure, absent/malformed list, name mismatch,
-  no recorded deployment name) **no PATCH is sent**: the step falls back to a
-  manual Studio checklist that names the exact deployment to edit and the
-  required bindings, so nothing is ever overwritten blindly.
+### 6. `secrets` - workspace secrets and bindings
 
-### 7. `webhook` — Mistral webhook
+The integrated path and the legacy path are deliberately different:
 
-- `POST /v1/webhooks` with `{provider: "github", name, secret, owner_type:
-  "workspace"}`, using the GitHub-generated `webhook_secret` (sent directly to
-  the Mistral API over HTTPS, never displayed). The returned ID and URL are
-  persisted immediately.
-- Duplicate guard: if a previous attempt failed ambiguously, the CLI asks for
-  the existing webhook ID (and URL) from Studio instead of POSTing again.
+- **Confirmed stable workspace:** when `state.WorkspaceID` is present,
+  `stepSecrets` calls the automatic `provisionWorkspaceSecrets` flow. A
+  recorded deployment-workspace ID must agree; a conflict stops before any
+  write, while an empty ID remains unverified and is never invented. If no
+  stable deployment ID was recorded, the CLI warns that exact-name read-back
+  is being used instead of full stable-ID verification.
+- **No confirmed stable workspace:** legacy or degraded installations retain
+  the manual Studio secrets flow. The CLI does not guess a workspace ID or
+  silently migrate fixed-prefix resources.
 
-### 8. `trigger` — start_workflow trigger
+The automatic flow:
 
-- `POST /v1/triggers` with `{title, event_source_id: <webhook id>, handler:
-  "workflows", action: {primitive_id: <workflow name>, type: "start_workflow"},
-  owner_type: "workspace", filters: null}`. Event filtering stays in the worker
-  activity (allowlists, anti-loop); no Mistral-side filters are added.
-- Same duplicate guard as the webhook.
+1. Generates and persists a per-install 128-bit random namespace before any
+   remote write. Names have the form
+   `mistral-review-<32-lowercase-hex>-<lowercase-env-var-with-dashes>`.
+   For example, namespace `0123456789abcdef0123456789abcdef` and `GITHUB_APP_ID`
+   produce
+   `mistral-review-0123456789abcdef0123456789abcdef-github-app-id`.
+2. Builds required values from the validated configuration and local GitHub
+   App credentials. This includes the App ID, multiline PEM, mandatory
+   allowlists and non-default worker settings. The temporary provisioning key,
+   GitHub webhook signing secret and App client secret are refused as desired
+   worker values; the webhook secret is used only for GitHub/Mistral webhook
+   authentication.
+3. Asks for explicit confirmation of the exact names before creating secrets,
+   and separately before creating new versions or replacing bindings. Writing
+   an existing name creates a new version upstream; a running worker keeps the
+   value it started with until restart. The CLI does not restart deployments
+   automatically.
+4. Writes values directly over HTTPS with
+   `PUT /v1/secrets/workspaces/{workspace_id}/{name}` and JSON body
+   `{"value":"..."}`. Multiline PEM values are JSON-encoded, never passed
+   through shell arguments, URLs, logs, state or archives. The documented
+   endpoint requires the Developer workspace role. Values are write-only; no
+   undocumented list/read endpoint is invented.
+5. Persists a non-sensitive intent before each PUT and records successful
+   operations separately. Transport errors, interruptions, timeouts, 408, 429
+   and 5xx outcomes are uncertain and require explicit per-secret
+   reconciliation before one retry. A definite rejection is not ownership.
+   Confirmation alone never marks a secret owned.
+6. Reads the target deployment and uses read-merge-write for
+   `PATCH /v1/workflows/deployments/<name>` only when the exact target name and
+   a well-formed current `spec.secrets` list are available. Unrelated bindings
+   and unknown fields are preserved. A replacing PATCH is not sent when the
+   current list is unknown or a collision/legacy reference is detected.
+7. Persists a binding intent before the PATCH and requires a complete
+   post-PATCH read-back before recording the result as verified. An ambiguous
+   PATCH requires a fresh read-back and explicit reconciliation; a matching
+   read-back can be recorded without a duplicate PATCH only after confirmation.
 
-### 9. `hook_url` — point GitHub at Mistral
+If a value write succeeds but bindings cannot be read safely, only the binding
+portion falls back to a manual Studio checklist; the CLI does not claim the
+binding is verified. See [workspace-secrets.md](workspace-secrets.md) for the
+ownership model, legacy migration and validation limits.
 
-- Signs an app JWT (RS256, `iat` 30 s in the past, `exp` +9 min) with the
-  stored PEM and calls `PATCH /app/hook/config` with the Mistral webhook URL,
-  `content_type: json`, the same secret, `insecure_ssl: 0`. The masked value
-  `********` is refused.
-- On refusal or API failure, falls back to a **[manual]** checklist (App
-  settings page), warning that changing the URL stops event delivery to any
-  previous worker.
+### 7. `webhook` - Mistral webhook
 
-### 10. `install` — install the App **[manual]**
+- After explicit confirmation, calls `POST /v1/webhooks` with
+  `{provider: "github", name, secret, owner_type: "workspace"}`, using the
+  GitHub-generated webhook secret directly over HTTPS. The returned ID and URL
+  are persisted immediately; an absent URL requires a manual Studio lookup.
+- An ambiguous previous attempt asks for the existing webhook ID and URL
+  instead of blindly POSTing a duplicate.
+
+### 8. `trigger` - start_workflow trigger
+
+- After explicit confirmation, calls `POST /v1/triggers` with the webhook ID,
+  `handler: "workflows"`, and a `start_workflow` action targeting the workflow
+  name, not the deployment name. Event filtering remains in the worker
+  (allowlists and anti-loop); no unverified Mistral-side filters are added.
+- An ambiguous previous attempt asks for the existing trigger ID before any
+  retry.
+
+### 9. `hook_url` - point GitHub at Mistral
+
+- Signs an App JWT (RS256, bounded lifetime) with the stored PEM and, after
+  confirmation, calls `PATCH /app/hook/config` with the Mistral webhook URL,
+  `content_type: json`, the same secret and `insecure_ssl: 0`. A masked secret
+  value is refused.
+- On refusal or API failure, provides a **[manual]** App-settings checklist.
+  Changing the URL can stop delivery to a previous worker, so the warning must
+  be read before confirmation.
+
+### 10. `install` - install the App **[manual]**
 
 - Opens `https://github.com/apps/<slug>/installations/new`; the user chooses
-  the account and **only the selected repositories** **[manual]**.
-- Verifies via `GET /app/installations` with the app JWT. A query-string
-  `installation_id` is never trusted as proof.
+  the account and only the selected repositories.
+- Verifies via `GET /app/installations` with the App JWT when possible. A
+  query-string `installation_id` is never trusted as proof; if the API cannot
+  verify it, the CLI provides a manual verification path.
 
-### 11. `verify` — summary and optional first review
+### 11. `verify` - summary and optional first review
 
-- Prints the status of every step, the GitHub links (App settings,
-  installation) and the Mistral Studio sections (Webhooks, Triggers, Secrets
-  Manager, deployment), the worker release + SHA256, and the two mentions:
-  `@<slug> review` and `@<slug> security`.
-- Optional first-review test **[manual]**: the CLI reads the trigger event
-  history **before** the user comments (baseline), then polls
-  `GET /v1/triggers/<id>/events` and counts **only events that appear after
-  the baseline**. A pre-existing event never declares the review tested, and
-  without a readable baseline the review is never declared tested. Even when
-  a new event is observed, the result states explicitly that it does **not**
-  prove a review comment appeared on the given pull request (the event schema
-  is unverified) — check the pull request. Without the test, the summary
-  states clearly that the chain is **not** proven end-to-end.
+- Prints every step status, GitHub App/installation links, Mistral Studio
+  sections, worker release and SHA256, and the mentions `@<slug> review` and
+  `@<slug> security`.
+- Optional first-review testing takes a baseline of trigger events before the
+  user comments, then polls `GET /v1/triggers/<id>/events`. Only new events
+  count. Without a readable baseline, or without a new event, the review is
+  not declared tested. Even a new event does not prove that a review comment
+  appeared on the supplied pull request; check the pull request itself.
+- Without that real check, report the chain as unproven. A setup summary,
+  successful deploy or doctor result is not end-to-end evidence.
 
 ## `update`
 
-`mistral-review update --release-version X.Y.Z` re-runs only: light preflight,
-release fetch+verify, deploy on the **same** target, secrets re-bind (same
-idempotent list), verify. It never recreates the GitHub App, webhook, trigger
-or installation, and never touches `credentials.json`.
+`mistral-review update --release-version X.Y.Z` requires an explicit worker
+version and an existing eligible installation. It defaults to the terminal UI
+and runs light preflight, release fetch/verification, deploy on the same
+target, secrets re-application and verification. It does not recreate the
+GitHub App, webhook, trigger or installation and does not intentionally touch
+`credentials.json`.
 
 Update safety rules:
 
 - **Staged commit.** The fetched release is staged; the recorded active
-  release (`releaseVersion`, `workDir`, SHA256, archive path) changes only
-  after a **successful deploy**. A failed update leaves the previous active
-  state untouched.
-- **Target reinjection.** Before the redeploy, the persisted `deployment`
-  block is reinjected — exclusively, no other field touched — into the clean,
-  verified extraction, so the redeploy updates the **same** deployment instead
-  of creating a new one. The update is **refused** when the recorded block or
-  deployment name is absent or incoherent: the target is never guessed.
-- **Ambiguity guards.** A step that had reached its remote calls and was then
-  interrupted or crashed is treated as ambiguous on resume: the duplicate
-  guards (App, deploy, webhook, trigger) fire, and reconciliation is
-  mandatory before retrying. A persistence failure stops the run before any
-  further action.
+  release changes only after a successful deploy. A failed update leaves the
+  previous active release recorded.
+- **Target reinjection.** The persisted valid `deployment` block is reinjected
+  exclusively into the clean extraction so the redeploy targets the same
+  deployment. Update refuses an absent, invalid or incoherent block or name.
+- **Secret safety.** Required bindings are re-applied through the same
+  namespaced ownership, confirmation, intent and read-back checks. Existing
+  App/config/webhook/trigger identities are preserved; a changed secret value
+  still requires explicit confirmation and may require a manual restart.
+- **Ambiguity guards.** A step that reached remote calls and then failed or
+  was interrupted is ambiguous on resume. Reconciliation is mandatory before
+  retrying; a persistence failure stops the run before further action.
+
+For v0.1.0 and other legacy installations, see
+[release-contract.md](release-contract.md#version-compatibility): an old state
+file can be readable while still lacking the stable IDs or deployment block
+required for a safe automatic update.
 
 ## `doctor`
 
-Read-only diagnostics: local state, credentials presence/permissions (values
-never displayed), the Mistral CLI, Mistral authentication, `MISTRAL_API_KEY`
-presence, archive SHA256 re-verification, work directory, deployment
-reachability and bound env var **names**, webhook/trigger identifiers,
-trigger event history, app JWT signability, GitHub webhook config
-URL/content-type match (the secret is masked by GitHub and never compared),
-installation visibility, bot login coherence. Every remote call is a `GET`;
-nothing is modified.
+Read-only diagnostics cover local state and credential presence/permissions
+(values never displayed), the Mistral CLI and authentication, API-key
+presence, archive SHA256, work directory, deployment reachability and bound
+environment-variable **names**, webhook/trigger identifiers and event history,
+App JWT signability, GitHub webhook configuration, installation visibility,
+bot login coherence, stable target/deployment identity, and workspace-secret
+metadata.
+
+Doctor reports name-only/legacy recordings, cross-workspace mismatches,
+corrupt metadata, uncertain or rejected write intents, and unverified binding
+records as warnings or failures with hints. Every remote call is a `GET`;
+nothing is modified. It does not display secret values or prove end-to-end
+review delivery.
 
 ## `uninstall`
 
-Lists every resource with its origin (created by installer / pre-existing /
-shared / local), asks for a typed confirmation (the App slug), preserves
-pre-existing and shared resources, removes the local installation files after
-confirmation (unless `--keep-local`), and prints the **manual** remote
-deletion checklist. No delete API endpoint is called: none is part of the
-verified contract (see [limits.md](limits.md)).
+Lists resources with their origin (created by installer / pre-existing /
+shared / ambiguous / local), asks for typed confirmation (the App slug), and
+preserves pre-existing and shared resources. `--yes` skips the typed
+confirmation; `--keep-local` retains local state.
 
-The local wipe is **surgical**: it removes only the files the installation
-owns (`state.json`, `credentials.json`, `.tmp-*` temp files,
-`releases/archives/mistral-review-workflow_*.tar.gz`, the version-shaped
-`releases/work/<X.Y.Z>` directories) and **preserves every third-party file**.
-Symlinks are removed as links, never followed. The store directory itself is
-removed only when it ends up empty. Dangerous targets — the filesystem root,
-the user's home directory (also via a symlinked `--home`), an empty path —
-are refused.
+For namespaced automatic secrets, the ownership model treats only successful
+matching-namespace operations as installer-written. Uninstall presents the
+recorded operations for manual verification; write/binding intents and legacy
+fixed-prefix records are ambiguous manual-verification items, never
+automatically adopted or deleted. Inventory labels are not proof of ownership:
+verify the exact name, namespace and resource in Studio. Remote deletion remains
+a **manual** GitHub/Studio checklist; no delete API endpoint is called.
+
+Local wiping is surgical: it removes only installer-named state, credentials,
+temporary files, downloaded worker archives and version-shaped work
+directories. Third-party files and symlink targets are preserved, and dangerous
+store paths (empty path, filesystem root, home directory or symlinked home)
+are refused. The store directory itself is removed only when empty.
+
+## Key cleanup and SSH
+
+The entrypoint prints cleanup commands after setup/update. For a key exported
+in your shell:
+
+```text
+bash/zsh:   unset MISTRAL_API_KEY
+fish:       set -e MISTRAL_API_KEY
+PowerShell: Remove-Item Env:MISTRAL_API_KEY
+cmd:        set MISTRAL_API_KEY=
+```
+
+These commands do not revoke the key. Revoke a setup-only key at
+<https://console.mistral.ai/api-keys> only after verifying that no other
+workflow relies on it. Revoking it does not revoke GitHub App credentials or a
+platform-mounted runtime identity, but every runtime configuration must still
+be checked for independence. Later management commands may require a new key,
+and runtime usage may still be billed. See [terminal.md](terminal.md) for hidden
+prompt behavior, supported shells and SSH port-forwarding requirements.
