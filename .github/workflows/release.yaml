@@ -20,8 +20,10 @@
 #      vet and the race-enabled tests, then runs GoReleaser ONCE with
 #      --skip=publish (the release pipe is also disabled in .goreleaser.yaml)
 #      to produce the six archives + checksums.txt, verifies the asset names,
-#      the LICENSE/README.md/skill/SKILL.md entries and the checksums, and
-#      hands the seven files to the publish job as a workflow artifact;
+#      the LICENSE/README.md/skill/SKILL.md entries and the checksums, runs
+#      the complete process/browser/terminal suite against the installed
+#      native release artifact, and only then hands the seven files to the
+#      publish job as a workflow artifact;
 #   4. the publish job (environment `release`, contents: write + packages:
 #      write) performs NO checkout and executes NO repository code: it
 #      re-validates tag -> SHA through the GitHub API (annotated tags
@@ -217,6 +219,19 @@ jobs:
           # Record the hash of checksums.txt itself so the publish job can
           # detect any tampering with the artifact transfer.
           echo "checksums_sha256=$(sha256sum checksums.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/e2e/package.json
+      - name: Install the pinned pnpm release for the e2e gate
+        run: npm install --global pnpm@11.25.0
+      - name: Install e2e dependencies from the frozen lockfile
+        run: pnpm --dir tests/e2e install --frozen-lockfile
+      - name: Install Chromium and WebKit for the release gate
+        run: pnpm --dir tests/e2e exec playwright install --with-deps chromium webkit
+      - name: Run all journeys against the installed native release artifact
+        env:
+          E2E_RELEASE_DIR: dist
+        run: pnpm --dir tests/e2e test
       - name: Hand the exact release assets to the publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
