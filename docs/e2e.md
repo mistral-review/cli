@@ -113,7 +113,8 @@ other production backdoors** in this harness.
 | Authentication and billing (#8) | Setup briefing, missing key, synthetic 403 invalid/insufficient key, rejected target, opt-out of automatic reviews, no provisioning-key persistence or worker binding. |
 | Terminal mode (#9) | Actual executable in plain non-TTY mode: clean setup, invalid input, refusal, manifest callback, interruption, verified resume, update, final status and read-only doctor. Unknown confirmations fail closed rather than receiving a guessed answer. |
 | Stable target and identity (#11, #13) | Display-name rename with the same workspace ID, changed workspace ID stopped before App/deploy/mutations, stable-ID deploy arguments, automatic created identity, same deployment ID on update, and interrupted-deploy reuse without a second App or deploy. |
-| Workspace secrets (#12) | Binding read-merge-write preserves an unrelated binding and unknown fields. When the engine uses automatic `PUT /v1/secrets/workspaces/...`, tests also require the confirmed workspace/namespace, exact multiline PEM, and no provisioning or webhook-signing secret. |
+| Mutation freshness and active worker (#11–#13) | Request-log ordering proof that the secret PUT queue and the replacing binding PATCH are each preceded by a fresh deployment read (stable ID + confirmed workspace + active worker) that postdates the App creation; an inactive worker (`is_active=false` served coherently by list and detail) refuses all secret writes before any PUT/PATCH. |
+| Workspace secrets (#12) | Success journeys REQUIRE real fake `PUT /v1/secrets/workspaces/{confirmed-workspace-id}/{name}` writes (zero PUTs is a failure, not a skip): the exact per-install name set derived independently from the persisted namespace (`mistral-review-<32-hex>-<env-slug>`), byte-exact multiline PEM, exact derived values, and no duplicated write. The replacing deployment PATCH must preserve the unrelated binding and its unknown fields byte-faithfully and bind every required `secret:workspace:<name>` reference. Resume and update must send zero new secret PUTs/PATCHes. Failures and recovery: 403 rejection (no ownership recorded, recovery on rerun), 500 uncertain PUT (explicit reconciliation gate; refusal sends no retry), refused confirmation (no PUT/PATCH), 500 uncertain binding PATCH (reconciliation plus read-back re-verification), legacy fixed-prefix binding collision (fails closed before any write). Credential containment: the client secret is never sent, the webhook secret travels only in webhook creation and the GitHub hook-config PATCH, the PEM only in its own PUT, and the provisioning key only as a Mistral Bearer token. |
 | Resume and doctor (#10–#13) | Completed setup rerun performs no new requests; interrupted deploy resumes through the verified existing-deployment path; update preserves resource identities; doctor makes only GET requests and leaves state/credentials byte-identical. |
 | Release gate (#10) | Local release-equivalent archive installation, or native GoReleaser asset installation with `E2E_RELEASE_DIR=dist`; all six release assets are required in dist mode. |
 
@@ -158,8 +159,15 @@ change without updating the tests:
 - The registration URL is discoverable in stdout or assistant HTML, and the
   manifest redirect returns to the loopback `/github/manifest/callback`.
 - Deployment-list fakes provide top-level `workspace_id` and `next_cursor`, and
-  summaries carry exact `id`/`name`. Automatic secret writes use the documented
-  workspace-secret path and JSON `{ "value": "..." }` shape.
+  summaries carry exact `id`/`name`. The list and the deployment detail endpoint
+  serve the SAME coherent stable identity — `id`, `workspace_id`,
+  `organization_id`, `created_at`/`updated_at` and worker activity
+  (`is_active`/`active`/`status`) — and the detail endpoint answers by exact
+  name OR by stable ID, so a fresh read before any PUT/PATCH verifies exactly
+  the identity the deploy recorded. Worker activity is mutable
+  (`stack.deploymentActive`) for the inactive-worker refusal journey. Automatic
+  secret writes use the documented workspace-secret path and JSON
+  `{ "value": "..." }` shape.
 - The actionable summary is rendered before the first-review confirmation.
   This matters because the current CLI closes its listener immediately after
   setup exits; a post-exit reload cannot be relied upon.
@@ -169,6 +177,10 @@ Limits are explicit rather than silently skipped:
 - Native execution covers the current runner OS/architecture. Non-native
   release binaries are checksum/asset-checked but not executed; arm64 execution
   requires an arm64 runner. WebKit is not available on Windows.
+- The interrupted-deploy journey delivers SIGINT to the CLI process; Windows
+  has no POSIX signal delivery to spawned processes, so that single journey is
+  skipped on Windows runners (the resume/reuse contract it proves still runs
+  there through the other journeys).
 - Terminal coverage uses real processes with plain non-TTY stdin/stdout. The
   interactive Huh TTY presentation and real SSH/terminal behavior need separate
   coverage; unit/widget tests owned by the terminal workstream do not prove an
@@ -176,10 +188,12 @@ Limits are explicit rather than silently skipped:
 - No real GitHub/Mistral account, disposable cloud workspace, paid deployment,
   live release dispatch or publication is used. Live API schema and billing
   validation remain separate authorized release checks.
-- If the shared engine still uses the manual Studio secret fallback, no
-  automatic secret `PUT` occurs and that specific path remains unexercised.
-  The assertions activate when automatic provisioning is integrated; the final
-  integration report must not claim that path was tested while the fallback is
-  still in use.
+- Success journeys fail loudly while the shared engine still uses the manual
+  Studio secret fallback: `assertAutomaticSecretProvisioning` requires
+  successful fake `PUT /v1/secrets/workspaces/...` writes and the exact
+  expected per-install name set, so a missing engine integration is a test
+  failure rather than a skipped check. The integration report accompanying
+  each review records the true status; it must not claim the automatic path
+  was tested while the fallback is still in use.
 - Representative screenshots are owned by the web agent's `tests/webui` work,
   not by this process suite.

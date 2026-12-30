@@ -47,27 +47,268 @@ export function assertProvisioningKeyContained(stack) {
   }
 }
 
-export function assertWorkspaceSecretWrites(stack) {
-  const writes = stack.requests.filter((request) => request.service === 'mistral' && request.method === 'PUT' && /^\/v1\/secrets\/workspaces\//.test(request.path));
-  for (const request of writes) {
-    if (!request.path.startsWith(`/v1/secrets/workspaces/${FAKE.workspaceId}/mistral-review-`)) throw new Error(`unexpected workspace secret target: ${request.path}`);
-    if (request.body.includes(FAKE.mistralKey) || request.body.includes(FAKE.webhookSecret)) throw new Error(`forbidden value in workspace secret write: ${request.path}`);
-    if (/webhook|provisioning|mistral-api-key/i.test(request.path)) throw new Error(`forbidden workspace secret name: ${request.path}`);
-    if (request.path.endsWith('/mistral-review-github-app-private-key')) {
-      const payload = JSON.parse(request.body);
-      if (payload.value !== stack.pem) throw new Error('multiline GitHub App private key was not preserved exactly');
-    }
+// Mirrors internal/config Answers.WorkerEnv + RequiredBindings and
+// internal/mistralapi WorkspaceSecretName, computed independently from the
+// persisted state.json (answers, confirmed stable IDs, app slug) so the
+// expected per-install secret names and values do not come from the engine's
+// own records. Go zero values are mirrored for absent JSON fields.
+const WORKER_DEFAULTS = Object.freeze({
+  triggerEvents: 'issue_comment',
+  triggerActions: 'created',
+  triggerKeyword: '@mistral-review',
+  model: 'mistral-5-flash',
+  reasoningEffort: 'max',
+  reviewMode: 'general',
+  botLogin: 'mistral-review[bot]',
+  maxChangedFiles: '300',
+  maxContextFiles: '100',
+  maxFileChars: '200000',
+  maxDiffChars: '1000000',
+  maxFindings: '100'
+});
+
+export function deriveExpectedSecrets(stack, home) {
+  const state = readState(home);
+  const config = state.config ?? {};
+  const resources = state.resources ?? {};
+  const namespace = config.workspaceSecretNamespace;
+  if (typeof namespace !== 'string' || !/^[0-9a-f]{32}$/.test(namespace)) {
+    throw new Error(`state.json config.workspaceSecretNamespace is missing or malformed (expected 32 lowercase hex): ${JSON.stringify(namespace)}`);
   }
-  return writes.length;
+  const credentials = readCredentials(home);
+  const slug = credentials.githubAppSlug || resources.githubAppSlug;
+  // Exact mirror of desiredWorkspaceSecretsInNamespace: when no bot login is
+  // recorded, BOTH bot login and keyword are derived from the app slug.
+  let botLogin = resources.botLogin || '';
+  let keyword = resources.triggerKeyword || '';
+  if (!botLogin) {
+    botLogin = slug ? `${slug}[bot]` : '';
+    keyword = slug ? `@${slug}` : '';
+  }
+  const answers = config.answers ?? {};
+  const str = (value) => (value === undefined || value === null ? '' : String(value));
+  const num = (value) => (value === undefined || value === null ? 0 : Number(value));
+  const bool = (value) => (value ? 'true' : 'false');
+  const list = (value) => (Array.isArray(value) ? value : []);
+  const env = new Map();
+  const add = (name, value, def) => {
+    if (value !== def) env.set(name, value);
+  };
+  add('TRIGGER_EVENTS', list(answers.triggerEvents).join(','), WORKER_DEFAULTS.triggerEvents);
+  add('TRIGGER_ACTIONS', list(answers.triggerActions).join(','), WORKER_DEFAULTS.triggerActions);
+  env.set('ALLOWED_REPOSITORIES', answers.allowAllRepositories ? '*' : list(answers.allowedRepositories).join(','));
+  env.set('ALLOWED_TRIGGER_AUTHORS', answers.allowAllAuthors ? '*' : list(answers.allowedTriggerAuthors).join(','));
+  add('TRIGGER_KEYWORD', keyword, WORKER_DEFAULTS.triggerKeyword);
+  add('MISTRAL_MODEL', str(answers.model), WORKER_DEFAULTS.model);
+  add('MISTRAL_REASONING_EFFORT', str(answers.reasoningEffort), WORKER_DEFAULTS.reasoningEffort);
+  add('REVIEW_MODE', str(answers.reviewMode), WORKER_DEFAULTS.reviewMode);
+  add('POST_INLINE_COMMENTS', bool(answers.postInlineComments), 'true');
+  add('POST_SUMMARY', bool(answers.postSummary), 'true');
+  add('MAX_CHANGED_FILES', String(num(answers.maxChangedFiles)), WORKER_DEFAULTS.maxChangedFiles);
+  add('MAX_CONTEXT_FILES', String(num(answers.maxContextFiles)), WORKER_DEFAULTS.maxContextFiles);
+  add('MAX_FILE_CHARS', String(num(answers.maxFileChars)), WORKER_DEFAULTS.maxFileChars);
+  add('MAX_DIFF_CHARS', String(num(answers.maxDiffChars)), WORKER_DEFAULTS.maxDiffChars);
+  add('MAX_FINDINGS', String(num(answers.maxFindings)), WORKER_DEFAULTS.maxFindings);
+  add('GITHUB_APP_BOT_LOGIN', botLogin, WORKER_DEFAULTS.botLogin);
+  const envVars = ['GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY', ...[...env.keys()].sort()];
+  const nameFor = (envVar) => `mistral-review-${namespace}-${envVar.toLowerCase().replaceAll('_', '-')}`;
+  const appId = credentials.githubAppId || resources.githubAppId;
+  const valueFor = (envVar) => {
+    if (envVar === 'GITHUB_APP_ID') return String(appId);
+    if (envVar === 'GITHUB_APP_PRIVATE_KEY') return stack.pem;
+    if (!env.has(envVar)) throw new Error(`no derived value for required env var ${envVar}`);
+    return env.get(envVar);
+  };
+  return { state, namespace, workspaceID: state.workspaceId, envVars, nameFor, valueFor, names: envVars.map(nameFor) };
 }
 
-export function assertBindingsPreserved(stack) {
-  const patches = stack.requestBodies('mistral', 'PATCH', /^\/v1\/workflows\/deployments\//);
-  if (!patches.length) throw new Error('no deployment binding PATCH was observed');
-  for (const body of patches) {
-    assertNoSensitiveText(body, stack, 'deployment binding request');
-    if (!body.includes('UNRELATED_E2E') || !body.includes('unknown_field')) throw new Error('unrelated deployment binding was not preserved byte-faithfully');
-    if (body.includes(FAKE.webhookSecret) || body.includes(FAKE.mistralKey)) throw new Error('forbidden secret was bound to the worker');
+// A success journey MUST produce real automatic workspace-secret writes.
+// This fails loudly when the engine still uses the manual Studio fallback
+// (zero PUTs), when names deviate from the persisted per-install namespace,
+// when the multiline PEM is not preserved byte-exactly, when the replacing
+// PATCH drops or alters the unrelated binding, or when any credential leaks.
+export function assertAutomaticSecretProvisioning(stack, home, options = {}) {
+  const expected = deriveExpectedSecrets(stack, home);
+  const { state, namespace, workspaceID, envVars, nameFor, valueFor, names } = expected;
+  if (!workspaceID) throw new Error('state.json has no confirmed stable workspaceId; automatic provisioning must refuse to run without it');
+  if (!state.resources?.deploymentId) throw new Error('state.json records no stable deploymentId; the secrets step must target a verified deployment identity');
+
+  const puts = stack.successfulSecretPuts();
+  if (puts.length === 0) {
+    throw new Error('SUCCESS JOURNEY REQUIRED actual fake PUT /v1/secrets/workspaces/... writes but none succeeded — the engine still uses the manual Studio secret fallback (integration missing)');
+  }
+  const byName = new Map();
+  for (const put of puts) {
+    if (put.workspaceId !== workspaceID) throw new Error(`secret PUT for ${put.name} targeted workspace ${put.workspaceId}, expected the confirmed stable workspace ${workspaceID}`);
+    if (!put.name.startsWith(`mistral-review-${namespace}-`)) throw new Error(`secret name ${put.name} does not carry this install's persisted namespace mistral-review-${namespace}-`);
+    if (/webhook|provisioning|mistral-api-key/i.test(put.name)) throw new Error(`forbidden workspace secret name: ${put.name}`);
+    if (byName.has(put.name)) throw new Error(`duplicate successful PUT for workspace secret ${put.name}`);
+    byName.set(put.name, put);
+    let payload;
+    try {
+      payload = JSON.parse(put.body);
+    } catch {
+      throw new Error(`PUT body for ${put.name} is not JSON`);
+    }
+    if (Object.keys(payload).join(',') !== 'value') throw new Error(`PUT body for ${put.name} must be exactly {"value": ...}, got keys ${Object.keys(payload)}`);
+    if (typeof payload.value !== 'string' || payload.value === '') throw new Error(`PUT body for ${put.name} has an empty or non-string value`);
+    for (const forbidden of [FAKE.mistralKey, FAKE.clientSecret, FAKE.webhookSecret]) {
+      if (put.body.includes(forbidden)) throw new Error(`forbidden credential value in workspace secret write ${put.name}`);
+    }
+  }
+  const actualNames = [...byName.keys()].sort();
+  const expectedNames = [...names].sort();
+  if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
+    throw new Error(`workspace-secret PUT names ${JSON.stringify(actualNames)} do not equal the exact expected per-install names ${JSON.stringify(expectedNames)}`);
+  }
+  for (const envVar of envVars) {
+    const name = nameFor(envVar);
+    const payload = JSON.parse(byName.get(name).body);
+    const want = valueFor(envVar);
+    if (payload.value !== want) {
+      const label = envVar === 'GITHUB_APP_PRIVATE_KEY' ? 'the full multiline PEM' : `the derived value for env ${envVar}`;
+      throw new Error(`workspace secret ${name} was not written with ${label} preserved exactly`);
+    }
+  }
+  const pemPayload = JSON.parse(byName.get(nameFor('GITHUB_APP_PRIVATE_KEY')).body);
+  if (pemPayload.value !== stack.pem || !pemPayload.value.includes('\n')) {
+    throw new Error('the multiline GitHub App private key was not preserved byte-exactly in its workspace secret PUT');
+  }
+
+  const patches = stack.successfulBindingPatches();
+  const expectedPatches = options.expectedSuccessfulPatches ?? 1;
+  if (patches.length !== expectedPatches) throw new Error(`successful deployment binding PATCH count=${patches.length}, expected ${expectedPatches}`);
+  for (const patch of patches) {
+    let body;
+    try {
+      body = JSON.parse(patch.body);
+    } catch {
+      throw new Error('deployment binding PATCH body is not JSON');
+    }
+    const secrets = body?.spec?.secrets;
+    if (!Array.isArray(secrets)) throw new Error('deployment binding PATCH body has no spec.secrets list');
+    const unrelated = secrets.find((binding) => binding?.env_var_name === stack.unrelatedBinding.env_var_name);
+    if (!unrelated) throw new Error('the unrelated pre-existing binding was dropped by the replacing PATCH');
+    if (JSON.stringify(unrelated) !== JSON.stringify(stack.unrelatedBinding)) {
+      throw new Error('the unrelated pre-existing binding changed across the PATCH (unknown fields must be preserved byte-faithfully)');
+    }
+    for (const envVar of envVars) {
+      const binding = secrets.find((candidate) => candidate?.env_var_name === envVar);
+      if (!binding) throw new Error(`required binding ${envVar} is missing from the replacing PATCH`);
+      const wantReference = `secret:workspace:${nameFor(envVar)}`;
+      if (binding.reference !== wantReference) throw new Error(`binding ${envVar} references ${binding.reference}, expected ${wantReference}`);
+    }
+    const allowed = new Set([stack.unrelatedBinding.env_var_name, ...envVars]);
+    for (const binding of secrets) {
+      if (!allowed.has(binding?.env_var_name)) throw new Error(`unexpected binding ${binding?.env_var_name} in the replacing PATCH`);
+    }
+    for (const forbidden of [FAKE.mistralKey, FAKE.clientSecret, FAKE.webhookSecret, stack.pem]) {
+      if (patch.body.includes(forbidden)) throw new Error('forbidden credential value in the deployment binding PATCH');
+    }
+  }
+
+  // The fake's own record of what was written must match exactly, with no
+  // name written twice.
+  const recorded = [...stack.workspaceSecrets.keys()].sort();
+  if (JSON.stringify(recorded) !== JSON.stringify(expectedNames)) {
+    throw new Error(`fake-recorded workspace secrets ${JSON.stringify(recorded)} do not equal the expected names ${JSON.stringify(expectedNames)}`);
+  }
+  for (const [name, entry] of stack.workspaceSecrets) {
+    if (entry.count !== 1) throw new Error(`workspace secret ${name} was written ${entry.count} times (duplicated write)`);
+  }
+
+  // Persisted metadata must be consistent with the observed writes and hold
+  // no leftover intents after a fully successful journey.
+  const ops = state.config?.workspaceSecretOperations ?? {};
+  if (JSON.stringify(Object.keys(ops).sort()) !== JSON.stringify(expectedNames)) {
+    throw new Error(`persisted workspaceSecretOperations keys ${JSON.stringify(Object.keys(ops).sort())} do not match the observed PUT names ${JSON.stringify(expectedNames)}`);
+  }
+  for (const [name, op] of Object.entries(ops)) {
+    if (op.namespace !== namespace || op.workspaceId !== workspaceID || op.secretName !== name || op.kind !== 'created' || !/^[0-9a-f]{64}$/.test(op.valueSha256 ?? '')) {
+      throw new Error(`persisted operation metadata for ${name} is inconsistent with the observed write`);
+    }
+  }
+  const writeIntents = state.config?.workspaceSecretWriteIntents ?? {};
+  if (Object.keys(writeIntents).length !== 0) throw new Error('workspace-secret write intents remain after a fully successful journey');
+  if (state.config?.workspaceSecretBindingIntent) throw new Error('a binding intent remains after a fully successful journey');
+  const binding = state.config?.workspaceSecretBinding;
+  if (!binding?.verified) throw new Error('no verified workspaceSecretBinding record was persisted');
+  if (binding.namespace !== namespace || binding.workspaceId !== workspaceID) throw new Error('the verified binding record targets a different namespace or workspace');
+  if (JSON.stringify([...(binding.envVars ?? [])].sort()) !== JSON.stringify([...envVars].sort())) {
+    throw new Error(`the verified binding record envVars ${JSON.stringify(binding.envVars)} do not match the required ${JSON.stringify(envVars)}`);
+  }
+  return expected;
+}
+
+// Marks the request log so a later resume/update can prove it sent no new
+// secret PUT and no new replacing deployment PATCH (no duplicated writes).
+export function secretMutationMark(stack) {
+  return stack.requests.length;
+}
+
+export function assertNoSecretMutationsSince(stack, mark) {
+  const fresh = stack.requests.slice(mark);
+  const puts = fresh.filter((request) => request.service === 'mistral' && request.method === 'PUT' && request.path.startsWith('/v1/secrets/workspaces/'));
+  const patches = fresh.filter((request) => request.service === 'mistral' && request.method === 'PATCH' && /^\/v1\/workflows\/deployments\//.test(request.path));
+  if (puts.length !== 0 || patches.length !== 0) {
+    throw new Error(`resume/update duplicated secret mutations: ${puts.length} PUT(s) and ${patches.length} deployment PATCH(es) after the mark`);
+  }
+}
+
+// Ordering proof from the request log: every secret mutation must be
+// preceded by a FRESH deployment read (GET /v1/workflows/deployments list or
+// detail) that postdates the GitHub App creation, so the engine re-verifies
+// the stable deployment ID, the confirmed workspace and the active worker
+// immediately before the PUT queue and again before the replacing PATCH —
+// never from a stale earlier read.
+export function assertFreshDeploymentReadsBeforeMutations(stack) {
+  const requests = stack.requests;
+  const isDeploymentRead = (request) => request.service === 'mistral' && request.method === 'GET' && /^\/v1\/workflows\/deployments(\/|$)/.test(request.path);
+  const putIndexes = requests
+    .map((request, index) => ({ request, index }))
+    .filter(({ request }) => request.service === 'mistral' && request.method === 'PUT' && request.path.startsWith('/v1/secrets/workspaces/'))
+    .map(({ index }) => index);
+  if (putIndexes.length === 0) throw new Error('no workspace-secret PUT observed; freshness ordering cannot be verified');
+  const firstPut = putIndexes[0];
+  const lastPut = putIndexes[putIndexes.length - 1];
+  const patchIndex = requests.findIndex((request) => request.service === 'mistral' && request.method === 'PATCH' && /^\/v1\/workflows\/deployments\//.test(request.path));
+  if (patchIndex === -1) throw new Error('no deployment binding PATCH observed; freshness ordering cannot be verified');
+  const appConversion = requests.findIndex((request) => request.service === 'github' && request.method === 'POST' && /^\/app-manifests\//.test(request.path));
+  if (appConversion === -1) throw new Error('no GitHub App conversion observed; freshness ordering cannot be verified');
+  const freshBeforePut = requests.some((request, index) => index > appConversion && index < firstPut && isDeploymentRead(request));
+  if (!freshBeforePut) {
+    throw new Error('no fresh deployment read (GET /v1/workflows/deployments...) after the App creation and before the first secret PUT');
+  }
+  const freshBeforePatch = requests.some((request, index) => index > lastPut && index < patchIndex && isDeploymentRead(request));
+  if (!freshBeforePatch) {
+    throw new Error('no fresh deployment read between the last secret PUT and the replacing binding PATCH — the engine must re-verify the stable deployment ID, workspace and active worker immediately before the PATCH');
+  }
+}
+
+// Credential containment across the whole request log: the GitHub App client
+// secret is never sent anywhere; the webhook signing secret travels only in
+// the two requests that legitimately share it (Mistral webhook creation and
+// the GitHub App hook-config PATCH that points the App webhook at Mistral
+// with the same signing secret); the PEM travels only in its own
+// workspace-secret PUT; the provisioning key is only a Mistral Bearer token
+// (assertProvisioningKeyContained covers headers and bodies).
+export function assertSecretLeakFree(stack) {
+  for (const request of stack.requests) {
+    if (request.body.includes(FAKE.clientSecret) || request.authorization.includes(FAKE.clientSecret)) {
+      throw new Error(`${request.service} ${request.method} ${request.path} received the GitHub App client secret`);
+    }
+    if (request.body.includes(FAKE.webhookSecret)) {
+      const isWebhookCreation = request.service === 'mistral' && request.method === 'POST' && request.path === '/v1/webhooks';
+      const isHookConfig = request.service === 'github' && request.method === 'PATCH' && request.path === '/app/hook/config';
+      if (!isWebhookCreation && !isHookConfig) {
+        throw new Error(`${request.service} ${request.method} ${request.path} body contains the webhook signing secret outside webhook creation and hook configuration`);
+      }
+    }
+    if (request.body.includes(stack.pem)) {
+      const isOwnPut = request.service === 'mistral' && request.method === 'PUT' &&
+        /^\/v1\/secrets\/workspaces\/[^/]+\/mistral-review-[0-9a-f]{32}-github-app-private-key$/.test(request.path);
+      if (!isOwnPut) throw new Error(`${request.service} ${request.method} ${request.path} body contains the GitHub App private key outside its own workspace-secret PUT`);
+    }
   }
 }
 
@@ -106,8 +347,12 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
     assertNoSensitiveText(fs.readFileSync(filename), stack, `persisted file ${path.relative(home, filename)}`);
   }
   assertProvisioningKeyContained(stack);
-  assertWorkspaceSecretWrites(stack);
-  assertBindingsPreserved(stack);
+  assertSecretLeakFree(stack);
+  // Success journeys REQUIRE the automatic workspace-secret writes: exact
+  // per-install names, byte-exact multiline PEM, preserved unrelated
+  // bindings and consistent persisted metadata. This throws when the engine
+  // still falls back to the manual Studio flow.
+  assertAutomaticSecretProvisioning(stack, home);
 }
 
 export function assertCleanState(stack, home, expectedVersion = '0.1.0') {

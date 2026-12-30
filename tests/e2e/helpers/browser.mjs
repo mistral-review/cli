@@ -150,6 +150,20 @@ export function chooseAnswer(prompt, stack, scenario = {}) {
     confirm = !scenario.refuseDeploy;
   } else if (lower.includes('previous answers found') || lower.includes('derived') || lower.includes('bot login') || lower.includes('did this deploy create') || lower.includes('bind these') || lower.includes('secret binding') || lower.includes('create the mistral webhook') || lower.includes('create the trigger') || lower.includes('point the github app') || lower.includes('installation is visible')) {
     confirm = true;
+  } else if (lower.includes('automatic provisioning will write')) {
+    // Issue #12 automatic workspace-secret writes: accepted in clean
+    // journeys; a scenario may refuse to prove that no PUT is sent.
+    confirm = scenario.allowSecretWrites !== false;
+  } else if (lower.includes('now require a new version')) {
+    // Rotation of a previously written secret: fail closed unless the
+    // scenario explicitly authorizes the new version.
+    confirm = scenario.allowSecretRotation === true;
+  } else if (lower.includes('reconciliation required for workspace secret')) {
+    // Uncertain PUT outcome: fail closed unless the scenario explicitly
+    // authorizes the single reconciled retry.
+    confirm = scenario.allowSecretReconciliation === true;
+  } else if (lower.includes('reconciliation required for deployment binding')) {
+    confirm = scenario.allowBindingReconciliation === true;
   } else if (lower.includes('ambiguous') || lower.includes('previous') || lower.includes('second') || lower.includes('duplicate')) {
     // Ambiguous remote operations fail closed unless a scenario explicitly
     // supplies an informed answer through onPrompt.
