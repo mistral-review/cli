@@ -244,8 +244,11 @@ export async function completeManifest(page, stack, registerURL, assistantURL) {
   await capture(page, stack, state);
 }
 
-async function registrationFromPage(page) {
-  const html = await page.content();
+async function registrationFromPage(page, stack, state) {
+  // Use the shared bounded capture so WebKit navigation races are retried
+  // without hiding non-transient errors or bypassing sensitive-text checks.
+  await capture(page, stack, state);
+  const html = state.html[state.html.length - 1];
   const absolute = html.match(/http:\/\/127\.0\.0\.1:\d+\/github\/manifest\/register\?id=[A-Za-z0-9_-]+/)?.[0];
   if (absolute) return absolute.replaceAll('&amp;', '&');
   const relative = html.match(/href=["'](\/github\/manifest\/register\?id=[^"']+)["']/)?.[1];
@@ -298,7 +301,7 @@ export async function driveWebSetup(page, stack, session, scenario = {}) {
   const deadline = Date.now() + (scenario.timeout ?? 150_000);
   while (Date.now() < deadline) {
     if (session.exitCode !== null) break;
-    const registration = session.registrationURL() ?? await registrationFromPage(page);
+    const registration = session.registrationURL() ?? await registrationFromPage(page, stack, state);
     if (registration && registration !== handledRegistration) {
       await completeManifest(page, stack, registration, assistantURL);
       handledRegistration = registration;
