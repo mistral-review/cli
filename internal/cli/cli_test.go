@@ -314,13 +314,9 @@ func TestSetupEndToEnd(t *testing.T) {
 		t.Errorf("deploy calls = %v", deployCalls)
 	}
 
-	// Credentials on disk with 0600; no secret in state.json or outputs.
-	info, err := os.Stat(filepath.Join(home, state.CredentialsFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("credentials perms = %o", info.Mode().Perm())
+	// Credentials on disk with user-only permissions; no secret in state.json or outputs.
+	if err := state.CheckFilePermissions(filepath.Join(home, state.CredentialsFile)); err != nil {
+		t.Errorf("credentials permissions: %v", err)
 	}
 	stateData, _ := os.ReadFile(filepath.Join(home, state.StateFile))
 	allOutput := stdout.String() + stderr.String() + string(stateData)

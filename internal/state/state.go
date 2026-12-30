@@ -6,6 +6,8 @@
 //     never written into the release directory, never committed.
 //
 // Both are written atomically with 0600 permissions inside a 0700 directory.
+// On Windows, the equivalent guarantee is a user-only ACL on each file and
+// on the store directory.
 package state
 
 import (
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -120,8 +123,12 @@ func (c *Credentials) SecretValues() []string {
 	return []string{c.ClientSecret, c.WebhookSecret, c.PEM}
 }
 
-// Store reads and writes the local state directory.
+// Store reads and writes the local state directory. The mutex keeps readers
+// and writers using the same Store from contending for Windows file handles
+// during atomic replacement; the temp-file rename still protects other readers
+// from observing partial contents.
 type Store struct {
+	mu  sync.RWMutex
 	dir string
 	now func() time.Time
 }
@@ -151,12 +158,16 @@ func (s *Store) SetNow(now func() time.Time) { s.now = now }
 
 // Exists reports whether a state file is present.
 func (s *Store) Exists() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	_, err := os.Stat(filepath.Join(s.dir, StateFile))
 	return err == nil
 }
 
 // HasCredentials reports whether a credentials file is present.
 func (s *Store) HasCredentials() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	_, err := os.Stat(filepath.Join(s.dir, CredentialsFile))
 	return err == nil
 }
@@ -175,7 +186,9 @@ func NewState(now time.Time) *State {
 // Load reads state.json. It returns os.ErrNotExist (wrapped) when absent.
 func (s *Store) Load() (*State, error) {
 	path := filepath.Join(s.dir, StateFile)
+	s.mu.RLock()
 	data, err := os.ReadFile(path)
+	s.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("state: read %s: %w", path, err)
 	}
@@ -207,7 +220,7 @@ func (s *Store) LoadOrNew() (*State, error) {
 	return nil, err
 }
 
-// Save writes state.json atomically with 0600 permissions.
+// Save writes state.json atomically with user-only permissions.
 func (s *Store) Save(st *State) error {
 	st.UpdatedAt = s.now()
 	return s.writeJSON(StateFile, st)
@@ -217,7 +230,9 @@ func (s *Store) Save(st *State) error {
 // when absent.
 func (s *Store) LoadCredentials() (*Credentials, error) {
 	path := filepath.Join(s.dir, CredentialsFile)
+	s.mu.RLock()
 	data, err := os.ReadFile(path)
+	s.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("state: read %s: %w", path, err)
 	}
@@ -228,7 +243,7 @@ func (s *Store) LoadCredentials() (*Credentials, error) {
 	return &c, nil
 }
 
-// SaveCredentials writes credentials.json atomically with 0600 permissions.
+// SaveCredentials writes credentials.json atomically with user-only permissions.
 func (s *Store) SaveCredentials(c *Credentials) error {
 	return s.writeJSON(CredentialsFile, c)
 }
@@ -279,6 +294,8 @@ var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 // are removed only when they end up empty (os.Remove, never RemoveAll on the
 // store root), so a store directory holding third-party files survives.
 func (s *Store) Wipe() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := refuseDangerousDir(s.dir); err != nil {
 		return err
 	}
@@ -370,8 +387,13 @@ func refuseDangerousDir(dir string) error {
 }
 
 func (s *Store) writeJSON(name string, v any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("state: create dir %s: %w", s.dir, err)
+	}
+	if err := secureDir(s.dir); err != nil {
+		return fmt.Errorf("state: secure dir %s: %w", s.dir, err)
 	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -384,16 +406,15 @@ func (s *Store) writeJSON(name string, v any) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("state: chmod temp file: %w", err)
-	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("state: write temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("state: close temp file: %w", err)
+	}
+	if err := secureFile(tmpName); err != nil {
+		return fmt.Errorf("state: secure temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, filepath.Join(s.dir, name)); err != nil {
 		return fmt.Errorf("state: rename into %s: %w", name, err)

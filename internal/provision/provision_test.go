@@ -609,14 +609,10 @@ func TestSetupHappyPath(t *testing.T) {
 		t.Errorf("bad bot identity: %+v", st.Resources)
 	}
 
-	// Credentials stored with 0600, state file without any secret value.
+	// Credentials stored with user-only permissions, state file without any secret value.
 	credPath := filepath.Join(h.store.Dir(), state.CredentialsFile)
-	info, err := os.Stat(credPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("credentials perms = %o", info.Mode().Perm())
+	if err := state.CheckFilePermissions(credPath); err != nil {
+		t.Errorf("credentials permissions: %v", err)
 	}
 	assertNoSecretsAnywhere(t, h, "wh-secret", "cs-secret", string(h.fs.pemPEM), "test-mistral-key")
 
@@ -871,14 +867,11 @@ func TestCrashBeforeRemoteCallIsNotAmbiguous(t *testing.T) {
 func TestRunStepSaveErrorStopsBeforeAction(t *testing.T) {
 	h := newHarness(t)
 	engine := h.newEngine(t)
-	if err := os.MkdirAll(h.store.Dir(), 0o700); err != nil {
+	// A regular file at the store path makes every persist fail on all OSes;
+	// Unix mode bits do not enforce Windows directory ACLs.
+	if err := os.WriteFile(h.store.Dir(), []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Make the store directory read-only so every persist fails.
-	if err := os.Chmod(h.store.Dir(), 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(h.store.Dir(), 0o700) })
 	called := false
 	err := engine.runStep(context.Background(), StepPreflight, func(ctx context.Context) error {
 		called = true

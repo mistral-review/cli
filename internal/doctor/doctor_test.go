@@ -183,6 +183,15 @@ func TestDoctorReadOnlyAndHealthy(t *testing.T) {
 	if !report.OK() {
 		t.Errorf("expected healthy report, got:\n%s", out)
 	}
+	credentialsOK := false
+	for _, check := range report.Checks {
+		if check.Name == "credentials" && check.Status == StatusOK {
+			credentialsOK = true
+		}
+	}
+	if !credentialsOK {
+		t.Errorf("expected user-only credentials permissions to pass, got:\n%s", out)
+	}
 	// Every remote call must be a GET: doctor modifies nothing.
 	for _, rec := range []struct {
 		name string

@@ -755,7 +755,7 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	if err := e.save(); err != nil {
 		return err
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with 0600 permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with user-only permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
 	return nil
 }
 

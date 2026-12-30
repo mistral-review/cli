@@ -85,14 +85,14 @@ func Run(ctx context.Context, deps Deps) *Report {
 	if err != nil {
 		add("credentials", StatusFail, "credentials file unreadable", "rerun setup to recreate the GitHub App credentials")
 	} else {
-		info, statErr := os.Stat(filepath.Join(deps.Store.Dir(), state.CredentialsFile))
-		permOK := statErr == nil && info.Mode().Perm() == 0o600
+		credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
+		permErr := state.CheckFilePermissions(credPath)
 		if creds.GitHubAppID == 0 || creds.PEM == "" || creds.WebhookSecret == "" {
 			add("credentials", StatusFail, "credentials file is missing required fields", "rerun the github_app step")
-		} else if !permOK {
-			add("credentials", StatusWarn, "credentials file permissions are not 0600", "run: chmod 600 "+filepath.Join(deps.Store.Dir(), state.CredentialsFile))
+		} else if permErr != nil {
+			add("credentials", StatusWarn, "credentials file permissions are not user-only: "+firstLine(permErr.Error()), "restore user-only permissions on "+credPath)
 		} else {
-			add("credentials", StatusOK, "credentials present, permissions 0600 (values not displayed)", "")
+			add("credentials", StatusOK, "credentials present, user-only permissions (values not displayed)", "")
 		}
 	}
 

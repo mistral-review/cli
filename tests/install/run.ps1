@@ -279,19 +279,32 @@ try {
         Test-Case "user PATH is updated without admin rights" {
             $T = Join-Path $Tmp "t-path"
             $dir = Join-Path $T "bin"
-            $r = Invoke-Installer $T @{
-                MISTRAL_REVIEW_INSTALL_DIR = $dir
-                MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
-                MISTRAL_REVIEW_API_URL     = $Api
-                MISTRAL_REVIEW_VERSION     = "1.2.3"
-                MISTRAL_REVIEW_OS          = "windows"
+            $normalizedDir = $dir.TrimEnd('\')
+            $originalPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            try {
+                # Guarantee at least one pre-existing entry, then require the
+                # complete value to be that exact input plus one install dir.
+                $sentinel = Join-Path $T "existing-tools"
+                $beforePath = if ($originalPath) { "$originalPath;$sentinel" } else { $sentinel }
+                [Environment]::SetEnvironmentVariable("Path", $beforePath, "User")
+                $r = Invoke-Installer $T @{
+                    MISTRAL_REVIEW_INSTALL_DIR = $dir
+                    MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+                    MISTRAL_REVIEW_API_URL     = $Api
+                    MISTRAL_REVIEW_VERSION     = "1.2.3"
+                    MISTRAL_REVIEW_OS          = "windows"
+                }
+                Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
+                $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+                $expectedPath = "$beforePath;$normalizedDir"
+                Assert ($userPath -ceq $expectedPath) "user PATH did not preserve every original entry and append exactly the install directory"
+                $matching = @($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $normalizedDir })
+                Assert ($matching.Count -eq 1) "expected exactly one install directory entry, got $($matching.Count)"
+                Assert ($matching[0] -ceq $normalizedDir) "PATH entry '$($matching[0])' does not exactly match '$normalizedDir'"
+            } finally {
+                [Environment]::SetEnvironmentVariable("Path", $originalPath, "User")
             }
-            Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
-            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-            Assert (($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) "install dir was not added to the user PATH"
-            # cleanup: remove the entry again so the runner stays tidy
-            $kept = @($userPath -split ';' | Where-Object { -not ($_.TrimEnd('\') -ieq $dir.TrimEnd('\')) })
-            [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
+            Assert (([Environment]::GetEnvironmentVariable("Path", "User")) -ceq $originalPath) "user PATH cleanup did not restore the original value"
         }
     } else {
         Write-Host "--- user PATH update test skipped (not running on Windows)"

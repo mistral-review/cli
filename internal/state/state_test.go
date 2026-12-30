@@ -1,9 +1,11 @@
 package state
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -44,20 +46,68 @@ func TestFilePermissions(t *testing.T) {
 		t.Fatalf("save credentials: %v", err)
 	}
 	for _, name := range []string{StateFile, CredentialsFile} {
-		info, err := os.Stat(filepath.Join(store.Dir(), name))
-		if err != nil {
-			t.Fatalf("stat %s: %v", name, err)
-		}
-		if info.Mode().Perm() != 0o600 {
-			t.Errorf("%s permissions = %o, want 600", name, info.Mode().Perm())
+		if err := CheckFilePermissions(filepath.Join(store.Dir(), name)); err != nil {
+			t.Errorf("%s: %v", name, err)
 		}
 	}
-	info, err := os.Stat(store.Dir())
-	if err != nil {
-		t.Fatalf("stat dir: %v", err)
+	if err := CheckDirPermissions(store.Dir()); err != nil {
+		t.Errorf("dir: %v", err)
 	}
-	if info.Mode().Perm() != 0o700 {
-		t.Errorf("dir permissions = %o, want 700", info.Mode().Perm())
+}
+
+// TestConcurrentSaveLoad proves that readers sharing a Store never contend
+// with atomic replacement for Windows file handles and never see partial JSON.
+func TestConcurrentSaveLoad(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "home"))
+	if err := store.Save(NewState(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	stop := make(chan struct{})
+	errCh := make(chan error, 5)
+
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		<-start
+		for i := 0; i < 50; i++ {
+			st := NewState(time.Now())
+			st.Config["iteration"] = i
+			if err := store.Save(st); err != nil {
+				errCh <- fmt.Errorf("save: %w", err)
+				return
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			<-start
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := store.Load(); err != nil {
+					errCh <- fmt.Errorf("load: %w", err)
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+	writer.Wait()
+	close(stop)
+	readers.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }
 
