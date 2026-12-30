@@ -13,6 +13,13 @@ const projects = [
   {
     name: 'release',
     testMatch: '**/release.spec.mjs'
+  },
+  {
+    // Wire-format contract tests for the fake Mistral API: direct loopback
+    // HTTP calls with no browser and no prepared e2e runtime, so this
+    // project runs once on every OS (including Windows) in the default run.
+    name: 'mock-contract',
+    testMatch: '**/mock-contract.spec.mjs'
   }
 ];
 

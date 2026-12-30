@@ -4,12 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { FakeStack, FAKE } from '../helpers/stack.mjs';
 
-// Isolated wire-format contract tests for the fake Mistral API. These tests
-// make direct HTTP calls to the mock and validate that responses match the
-// public OpenAPI schema at https://docs.mistral.ai/openapi.yaml — not the Go
-// implementation. They construct FakeStack directly without the full e2e
-// runtime (no Go build, no installer, no stub binary), so the parent can
-// integrate them independently of the compiled CLI.
+// Wire-format contract tests for the fake Mistral API. These tests make
+// direct HTTP calls to the loopback mock and validate that responses match
+// the public OpenAPI schema at https://docs.mistral.ai/openapi.yaml — not
+// the Go implementation. They construct FakeStack directly, without the
+// prepared e2e runtime (no Go build, no installer, no stub binary), and each
+// test runs in its own temporary directory that is removed afterwards.
 //
 // Covered contracts:
 //   - DeploymentListResponse: workspace_id ONLY on the envelope, never on items
@@ -27,15 +27,25 @@ import { FakeStack, FAKE } from '../helpers/stack.mjs';
 
 // Build a FakeStack with only the Mistral HTTP server listening — no stub
 // binary, no release server, no control file. The constructor only needs
-// `runtime` for start()'s stub copy, which we skip entirely.
+// `runtime` for start()'s stub copy, which these tests never call. Each
+// stack lives in its own mkdtemp directory under the OS temp dir, removed by
+// stack.close() in the test's finally block (and here if listen fails).
 async function createIsolatedStack() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-contract-'));
-  const stack = new FakeStack({ goos: process.platform, stubBinary: '' }, root);
-  stack.mistralOrigin = await new Promise((resolve, reject) => {
-    const server = stack.makeServer('mistral', (req, res, body, url) => stack.handleMistral(req, res, body, url));
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
-  });
+  // Use the GOOS-style names the rest of the harness uses ('windows', not
+  // 'win32') so runtime.goos stays correct on Windows.
+  const goos = process.platform === 'win32' ? 'windows' : process.platform;
+  const stack = new FakeStack({ goos, stubBinary: '' }, root);
+  try {
+    stack.mistralOrigin = await new Promise((resolve, reject) => {
+      const server = stack.makeServer('mistral', (req, res, body, url) => stack.handleMistral(req, res, body, url));
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+    });
+  } catch (error) {
+    await stack.close();
+    throw error;
+  }
   return stack;
 }
 

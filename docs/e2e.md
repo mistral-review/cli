@@ -7,7 +7,10 @@ with #10 as the release-gate umbrella. Browser-level checks of the embedded
 web assistant itself (prompt presentation, representative screenshots) live
 in `tests/webui/browser-check.mjs` with their own separate npm dependencies;
 this suite covers the process/browser journeys of the installed CLI and does
-not duplicate those files.
+not duplicate those files. The dedicated `mock-contract` project is the one
+exception to the compiled-CLI rule: its specs call the loopback fake Mistral
+API directly over HTTP and assert the wire format against the public OpenAPI
+schema, without building or installing the CLI (see below).
 
 ## Run locally
 
@@ -28,6 +31,7 @@ pnpm --dir tests/e2e exec playwright test --project=chromium
 pnpm --dir tests/e2e exec playwright test --project=webkit
 pnpm --dir tests/e2e exec playwright test --project=terminal
 pnpm --dir tests/e2e exec playwright test --project=release
+pnpm --dir tests/e2e exec playwright test --project=mock-contract
 ```
 
 On Linux CI, use `playwright install --with-deps chromium webkit` to install
@@ -77,6 +81,21 @@ The generated `tests/e2e/dist` directory is ignored. This is a local
 release-equivalent rehearsal, not a claim that GoReleaser or a live release
 dispatch ran.
 
+### Mock contract project
+
+The `mock-contract` project runs `specs/mock-contract.spec.mjs`: 14 specs
+that validate the fake Mistral API's wire format against the public OpenAPI
+schema at https://docs.mistral.ai/openapi.yaml, not against the Go
+implementation. Each spec builds a `FakeStack` with only the Mistral HTTP
+server listening on `127.0.0.1` — no browser, no compiled CLI, no installer
+and no prepared runtime. Every spec gets its own `mkdtemp` directory under
+the OS temp dir and removes it in a `finally` block, so the project shares
+no state with the installed-CLI journeys and cannot collide with them. It
+runs exactly once on every OS — including Windows, where the browser
+projects are limited — as part of the default `pnpm --dir tests/e2e test`
+run locally and in CI. All requests are loopback HTTP with explicit fake
+credentials; no real product endpoint or credential is involved.
+
 ### Fake boundary and credentials
 
 - GitHub, Mistral and worker-release HTTP services bind random ports on
@@ -119,11 +138,13 @@ other production backdoors** in this harness.
 | Workspace secrets (#12) | Success journeys REQUIRE real fake `PUT /v1/secrets/workspaces/{confirmed-workspace-id}/{name}` writes (zero PUTs is a failure, not a skip): the exact per-install name set derived independently from the persisted namespace (`mistral-review-<32-hex>-<env-slug>`), byte-exact multiline PEM, exact derived values, and no duplicated write. The replacing deployment PATCH must preserve the unrelated binding and its unknown fields byte-faithfully and bind every required `secret:workspace:<name>` reference. Resume and update must send zero new secret PUTs/PATCHes. Failures and recovery: 403 rejection (no ownership recorded, recovery on rerun), 500 uncertain PUT (explicit reconciliation gate; refusal sends no retry), refused confirmation (no PUT/PATCH), 500 uncertain binding PATCH (reconciliation plus read-back re-verification), legacy fixed-prefix binding collision (fails closed before any write). Credential containment: the client secret is never sent, the webhook secret travels only in webhook creation and the GitHub hook-config PATCH, the PEM only in its own PUT, and the provisioning key only as a Mistral Bearer token. |
 | Resume and doctor (#10–#13) | Completed setup rerun performs no new requests; interrupted deploy resumes through the verified existing-deployment path; update preserves resource identities; doctor makes only GET requests and leaves state/credentials byte-identical. |
 | Release gate (#10) | Local release-equivalent archive installation, or native GoReleaser asset installation with `E2E_RELEASE_DIR=dist`; all six release assets are required in dist mode. In the release workflow, each of the six artifacts is additionally installed and executed on its own OS/architecture by the verify matrix (see below). |
+| Fake Mistral API wire format | The `mock-contract` project's 14 specs assert the public OpenAPI shapes over loopback HTTP: `workspace_id` only on the DeploymentListResponse envelope, DeploymentResponse/Detail activity fields (`is_active`, `worker_count`, `active_worker_count`, `managed.*`) with no undocumented aliases, ManagedDeploymentResponse on POST/PATCH 202, TriggerEventList `{ data: [...] }`, Webhook/Trigger create required fields, UserIdentity/WhoamiResponse/ListWorkspacesResponse, the exact secret PUT `{ "value": "..." }` body, lost-identity 404s and recreated-deployment stable-ID coherence. |
 
 ## CI and release enforcement
 
 `.github/workflows/ci.yaml` runs the suite on Ubuntu, macOS and Windows.
-Chromium runs on all three; WebKit runs on Ubuntu and macOS. The same
+Chromium runs on all three; WebKit runs on Ubuntu and macOS; the
+browser-less `mock-contract` project runs on all three. The same
 workflow runs `tests/webui/browser-check.mjs` — the browser checks of the
 embedded web assistant, with its own separate npm dependencies
 (`tests/webui/package.json` + `package-lock.json`) — in a dedicated Ubuntu
