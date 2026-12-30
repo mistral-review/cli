@@ -18,9 +18,39 @@ assistant — that drives the installation from the browser.
   server start, embedded in the served pages and never written to disk or
   logs. Comparison is constant-time.
 - When an `Origin` header is present it must match the server origin
-  (`http://127.0.0.1:<port>`).
+  (`http://127.0.0.1:<port>`). Native form submissions from the assistant
+  page carry this header because the pages are served with
+  `Referrer-Policy: same-origin` (see *Response headers*): under
+  `no-referrer`, native Chromium and WebKit both send `Origin: null` on
+  form POSTs, which this check rejects — locking out legitimate Confirm
+  and Refuse clicks (reproduced on v0.1.0 in both browsers, with
+  JavaScript on and off).
 - A malicious website open in the same browser cannot read the token
   (same-origin policy) and cannot forge the requests.
+
+## Prompt replay protection
+
+- Every rendered prompt carries a unique random identifier (16 random
+  bytes, hex-encoded), embedded as a hidden `prompt_id` field in the
+  respond and abort forms.
+- A submission is accepted only when it presents the identifier of the
+  currently pending prompt (constant-time comparison). Stale, repeated,
+  missing or out-of-order identifiers — double clicks, multiple tabs,
+  reload/back — are refused with a recovery page (HTTP 409) **without
+  consuming the pending prompt**, so the legitimate form still works.
+- The abort endpoint validates the identifier the same way whenever a
+  prompt is pending.
+- Recovery pages never echo the session token, submitted values or
+  sensitive headers: only a fixed reason code and a link back to the
+  current step.
+- Before this protection (v0.1.0), forms carried no identifier: any
+  request with a valid token consumed whatever prompt was pending,
+  regardless of which page it came from, so a stale tab or a replayed
+  form could answer a newer prompt. Verified with an identical request
+  bearing a wrong `prompt_id`: accepted on v0.1.0 (HTTP 303, the engine
+  received the answer) and refused with HTTP 409 on the fixed version,
+  which left the prompt pending and then accepted the legitimate
+  submission; a replay after consumption is refused with HTTP 409.
 
 ## GitHub callback state
 
@@ -65,13 +95,20 @@ Every response carries:
 Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline';
   form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'
 X-Content-Type-Options: nosniff
-Referrer-Policy: no-referrer
+Referrer-Policy: same-origin
 X-Frame-Options: DENY
 ```
 
 No JavaScript is served at all (`default-src 'none'`), no external resource is
 loaded, and the only allowed form targets are the assistant itself and
 `https://github.com` (the App creation form).
+
+`Referrer-Policy` is `same-origin`, not `no-referrer`: a native form POST
+from the assistant page to itself must carry a matching `Origin` header
+for the CSRF check above. Under `no-referrer`, native Chromium and WebKit
+send `Origin: null` on form submissions, which the check rightly rejects —
+locking out legitimate users. `same-origin` still sends no referrer to any
+third-party site.
 
 ## Keyboard accessibility
 
