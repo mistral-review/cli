@@ -328,9 +328,12 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          # The repository may not exist yet (first release): a "not found"
-          # error from the registry is fine. Any other error — auth, network,
-          # rate limit — aborts (fail closed). An existing tag with our
+          # The repository may not exist yet (first release): only a
+          # registry-reported absence of the repository itself — the
+          # NAME_UNKNOWN error, which GHCR renders as "name unknown:
+          # repository name not known to registry" — is acceptable. Any
+          # other error — auth, network, rate limit, an unrelated 404, a
+          # missing oras — aborts (fail closed). An existing tag with our
           # version is never acceptable.
           if tags=$(oras repo tags ghcr.io/mistral-review/mistral-review 2>&1); then
             # Repository exists: refuse if our version tag is already there.
@@ -339,9 +342,16 @@ jobs:
               exit 1
             fi
           else
-            # Repository lookup failed: only "not found" (first release) is
-            # acceptable. Anything else aborts before anything is published.
-            if ! grep -qiE 'not.?found|404|NAME_UNKNOWN|MANIFEST_UNKNOWN' <<<"$tags"; then
+            # Repository lookup failed: accept only registry-reported
+            # absence of the repository itself (NAME_UNKNOWN, in any
+            # rendering — JSON code, "name unknown", "repository name not
+            # known"), anchored so substring lookalikes do not match.
+            # Manifest-level absence (MANIFEST_UNKNOWN) is deliberately not
+            # accepted: for `oras repo tags` it does not prove the
+            # repository is absent. Anything else — auth, network, rate
+            # limit, bare 404, "command not found" — aborts before anything
+            # is published.
+            if ! grep -qiE '(^|[^a-z])(name[_ ]unknown|repository name not known)' <<<"$tags"; then
               echo "::error::Could not verify OCI tags on ghcr.io/mistral-review/mistral-review: $tags"
               exit 1
             fi

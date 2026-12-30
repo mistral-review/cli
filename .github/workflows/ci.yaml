@@ -85,3 +85,16 @@ jobs:
       - name: Installer tests against local fixtures (no network, no real releases)
         shell: pwsh
         run: pwsh -NoProfile -File ./tests/install/run.ps1
+
+  release-guard:
+    # Regression tests for the inline guard scripts of release.yaml. The
+    # publish job executes no repository code, so the guards are exercised
+    # here against stubbed tools (no network, no real registry). This check
+    # is not one of the 6 required check names; adding it to the required
+    # list is a separate maintainer ruleset change.
+    name: release-guard (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: OCI tag guard regression tests (guard extracted from release.yaml, stubbed oras)
+        run: sh tests/release/test_oci_tag_guard.sh
