@@ -286,17 +286,32 @@ func (e *Engine) recordReconciledIdentity(ctx context.Context, ident deploymentI
 
 // recordReusedDeployment records an existing deployment the user chose to
 // reuse instead of redeploying, always as pre-existing (adoption is never
-// recorded as a creation).
-func (e *Engine) recordReusedDeployment(ctx context.Context, d mistralapi.DeploymentSummary) error {
+// recorded as a creation). verifiedWorkspaceID is the top-level workspace_id
+// from the same documented list response that supplied the candidate; it is
+// not inferred from the deployment name.
+func (e *Engine) recordReusedDeployment(ctx context.Context, d mistralapi.DeploymentSummary, verifiedWorkspaceID string) error {
+	if verifiedWorkspaceID == "" {
+		return fmt.Errorf("deploy: the verified deployment list has no workspace_id; refusing to record an incompletely identified reuse")
+	}
+	if d.WorkspaceID != "" && d.WorkspaceID != verifiedWorkspaceID {
+		return fmt.Errorf("deploy: deployment %q (id %s) reports workspace id %s but its list is scoped to %s; refusing ambiguous reuse", d.Name, d.ID, d.WorkspaceID, verifiedWorkspaceID)
+	}
+	if e.st.WorkspaceID != "" && e.st.WorkspaceID != verifiedWorkspaceID {
+		return fmt.Errorf("deploy: reused deployment workspace id %s does not match the confirmed local workspace id %s; refusing to change targets", verifiedWorkspaceID, e.st.WorkspaceID)
+	}
+	if e.st.Resources.DeploymentWorkspaceID != "" && e.st.Resources.DeploymentWorkspaceID != verifiedWorkspaceID {
+		return fmt.Errorf("deploy: recorded deployment workspace id %s does not match the verified reuse workspace id %s; refusing to change targets", e.st.Resources.DeploymentWorkspaceID, verifiedWorkspaceID)
+	}
 	e.st.Resources.DeploymentName = d.Name
 	if d.ID != "" {
 		e.st.Resources.DeploymentID = d.ID
 	}
+	e.st.Resources.DeploymentWorkspaceID = verifiedWorkspaceID
 	e.st.Resources.DeploymentPreexisting = true
 	if err := e.save(); err != nil {
 		return err
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Reusing the existing deployment %q (id %s), recorded as pre-existing; no redeploy was performed.", d.Name, d.ID))
+	e.deps.UI.Show(ctx, fmt.Sprintf("Reusing the existing deployment %q (id %s, workspace id %s), recorded as pre-existing; no redeploy was performed.", d.Name, d.ID, verifiedWorkspaceID))
 	return nil
 }
 

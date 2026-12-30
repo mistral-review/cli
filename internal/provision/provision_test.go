@@ -214,19 +214,30 @@ type fakeServices struct {
 	webhookSecretLeak bool // echo the secret in error bodies (redaction test)
 	deployCalls       []deployCall
 
-	deploymentGetFails bool     // GET deployment returns 500
-	deploymentGetBody  string   // override GET deployment response body
+	deploymentGetFails bool   // GET deployment returns 500
+	deploymentGetBody  string // override GET deployment response body
 	// deploymentSecrets tracks the current spec.secrets list of the fake
 	// deployment, updated by PATCH and returned by GET, so the automatic
 	// secrets provisioning (issue #12) can run its read-merge-write and
 	// post-PATCH verification against a stateful fake.
-	deploymentSecrets  []json.RawMessage
-	deploymentPatched  bool
-	secretPuts         []string // recorded PUT /v1/secrets/workspaces/... names
-	eventsResponses    []string // GET trigger events bodies, served in order (last repeats)
-	eventsCalls        int
-	eventsFail         bool // GET trigger events returns 500
-	releaseAbsent      bool // release server returns 404 for every asset (worker release not published)
+	deploymentSecrets           []json.RawMessage
+	deploymentPatched           bool
+	deploymentExists            bool
+	deploymentID                string
+	deploymentWorkspaceID       string
+	deploymentActive            bool
+	deploymentWorkerCount       int
+	deploymentActiveWorkerCount int
+	deploymentStatusObject      bool
+	deploymentStopped           bool
+	deploymentPhase             string
+	deploymentListBody          string
+	deploymentListStatus        int
+	secretPuts                  []string // recorded PUT /v1/secrets/workspaces/... names
+	eventsResponses             []string // GET trigger events bodies, served in order (last repeats)
+	eventsCalls                 int
+	eventsFail                  bool // GET trigger events returns 500
+	releaseAbsent               bool // release server returns 404 for every asset (worker release not published)
 }
 
 type deployCall struct {
@@ -261,8 +272,11 @@ func buildArchive(t *testing.T, files map[string]string) []byte {
 func newFakeServices(t *testing.T) *fakeServices {
 	t.Helper()
 	fs := &fakeServices{
-		counts: map[string]int{},
-		bodies: map[string][]map[string]any{},
+		counts:       map[string]int{},
+		bodies:       map[string][]map[string]any{},
+		deploymentID: "dep-1", deploymentWorkspaceID: "ws-1",
+		deploymentActive: true, deploymentWorkerCount: 1, deploymentActiveWorkerCount: 1,
+		deploymentStatusObject: true, deploymentPhase: "active", deploymentListStatus: http.StatusOK,
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -326,6 +340,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 		record("mistral.triggers", r)
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	iMux.HandleFunc("/v1/workflows/deployments", fs.serveDeploymentList)
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		// Read the body upfront so the PATCH handler can inspect it after
 		// record() consumes the original reader.
@@ -355,10 +370,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 			if secrets == nil {
 				secrets = []json.RawMessage{json.RawMessage(`{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret"}`)}
 			}
-			body, _ := json.Marshal(map[string]any{
-				"name": "mistral-review-worker",
-				"spec": map[string]any{"secrets": secrets},
-			})
+			body, _ := json.Marshal(fs.deploymentDetailView(secrets))
 			fmt.Fprint(w, string(body))
 			return
 		}
@@ -451,6 +463,73 @@ func newFakeServices(t *testing.T) *fakeServices {
 	fs.releaseSrv = httptest.NewServer(rMux)
 	t.Cleanup(fs.releaseSrv.Close)
 	return fs
+}
+
+func (fs *fakeServices) serveDeploymentList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	status := fs.deploymentListStatus
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"error":"boom"}`)
+		return
+	}
+	if fs.deploymentListBody != "" {
+		fmt.Fprint(w, fs.deploymentListBody)
+		return
+	}
+	deployments := []any{}
+	if fs.deploymentExists {
+		deployments = append(deployments, fs.deploymentViewLocked())
+	}
+	out, _ := json.Marshal(map[string]any{
+		"deployments":  deployments,
+		"next_cursor":  nil,
+		"workspace_id": fs.deploymentWorkspaceID,
+	})
+	fmt.Fprint(w, string(out))
+}
+
+func (fs *fakeServices) deploymentViewLocked() map[string]any {
+	phase := fs.deploymentPhase
+	if phase == "" {
+		if fs.deploymentActive {
+			phase = "active"
+		} else {
+			phase = "inactive"
+		}
+	}
+	var status any = phase
+	if fs.deploymentStatusObject {
+		status = map[string]any{"phase": phase, "stopped": fs.deploymentStopped}
+	}
+	return map[string]any{
+		"id":                  fs.deploymentID,
+		"name":                "mistral-review-worker",
+		"workspace_id":        fs.deploymentWorkspaceID,
+		"created_at":          "2026-01-01T00:00:00Z",
+		"updated_at":          "2026-01-01T00:00:00Z",
+		"is_active":           fs.deploymentActive,
+		"active":              fs.deploymentActive,
+		"worker_count":        fs.deploymentWorkerCount,
+		"active_worker_count": fs.deploymentActiveWorkerCount,
+		"status":              status,
+	}
+}
+
+func (fs *fakeServices) deploymentDetailView(secrets []json.RawMessage) map[string]any {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	view := fs.deploymentViewLocked()
+	view["spec"] = map[string]any{"secrets": secrets}
+	return view
 }
 
 func (fs *fakeServices) count(key string) int {
@@ -549,6 +628,9 @@ func newHarness(t *testing.T) *harness {
 			fs.deployCalls = append(fs.deployCalls, deployCall{workDir: workDir, org: org, workspace: workspace, fromDisk: fromDisk})
 			fs.mu.Unlock()
 			writeFakeDeploymentBlock(t, workDir)
+			fs.mu.Lock()
+			fs.deploymentExists = true
+			fs.mu.Unlock()
 			return "mistral-review-worker", nil
 		},
 		UI:      ui,
@@ -671,20 +753,35 @@ func TestSetupHappyPath(t *testing.T) {
 	}
 	assertNoSecretsAnywhere(t, h, "wh-secret", "cs-secret", string(h.fs.pemPEM), "test-mistral-key")
 
-	// The manual steps were surfaced (Studio secrets + app installation).
+	// The app-installation manual step remains, while secrets use the
+	// verified automatic path with namespaced PUTs and a stable-ID record.
 	joined := strings.Join(h.ui.manuals, " | ")
-	if !strings.Contains(joined, "workspace secrets") || !strings.Contains(joined, "Install the GitHub App") {
-		t.Errorf("manual steps not surfaced: %v", h.ui.manuals)
+	if !strings.Contains(joined, "Install the GitHub App") {
+		t.Errorf("app installation manual step not surfaced: %v", h.ui.manuals)
 	}
-	// The values transmitted to the worker (via the Studio secrets the user
-	// creates) must be the explicit fail-closed allowlists, never empty.
-	for _, want := range []string{
-		`- mistral-review-allowed-repositories = "octocat/hello"`,
-		`- mistral-review-allowed-trigger-authors = "octocat"`,
-		"ALLOWED_REPOSITORIES and ALLOWED_TRIGGER_AUTHORS are mandatory",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("secrets instructions missing %q", want)
+	if len(h.fs.secretPuts) == 0 {
+		t.Fatal("automatic setup sent no workspace-secret PUTs")
+	}
+	metadata, err := ReadWorkspaceSecretMetadata(st.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadata.Binding == nil || !metadata.Binding.Verified || metadata.Binding.DeploymentID != "dep-1" {
+		t.Errorf("automatic binding was not verified against the stable deployment ID: %+v", metadata.Binding)
+	}
+	for _, envVar := range []string{"ALLOWED_REPOSITORIES", "ALLOWED_TRIGGER_AUTHORS"} {
+		name, nameErr := mistralapi.WorkspaceSecretName(metadata.Namespace, envVar)
+		if nameErr != nil {
+			t.Fatal(nameErr)
+		}
+		found := false
+		for _, path := range h.fs.secretPuts {
+			if strings.HasSuffix(path, "/"+name) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("automatic PUT for %s (%s) was not observed", envVar, name)
 		}
 	}
 	// Mentions displayed in the summary.
@@ -1074,11 +1171,11 @@ func TestUpdatePreservesInstallation(t *testing.T) {
 			t.Errorf("update re-created %s: count = %d", key, got)
 		}
 	}
-	// The worker was redeployed on the same target.
+	// The worker was redeployed on the same confirmed stable target IDs.
 	if len(h.fs.deployCalls) != 2 {
 		t.Fatalf("deploy calls = %d, want 2", len(h.fs.deployCalls))
 	}
-	if h.fs.deployCalls[1].org != "My Org" || h.fs.deployCalls[1].workspace != "Default Workspace" {
+	if h.fs.deployCalls[1].org != "org-1" || h.fs.deployCalls[1].workspace != "ws-1" {
 		t.Errorf("update changed target: %+v", h.fs.deployCalls[1])
 	}
 	// The new release was fetched and recorded.
@@ -1167,15 +1264,26 @@ func TestAllowAllTransmitsWildcardOnlyOnExplicitChoice(t *testing.T) {
 		t.Fatalf("setup: %v", err)
 	}
 
-	// The values handed to the user for the Studio secrets are the wildcard.
-	joined := strings.Join(h.ui.manuals, " | ")
-	for _, want := range []string{
-		`- mistral-review-allowed-repositories = "*"`,
-		`- mistral-review-allowed-trigger-authors = "*"`,
-	} {
-		if !strings.Contains(joined, want) {
-			t.Errorf("secrets instructions missing %q", want)
+	// The automatic PUT values, not merely the displayed instructions, must
+	// carry the explicit wildcard for both allowlists.
+	h.fs.mu.Lock()
+	putBodies := append([]map[string]any(nil), h.fs.bodies["mistral.secretPut"]...)
+	putPaths := append([]string(nil), h.fs.secretPuts...)
+	h.fs.mu.Unlock()
+	wildcard := map[string]bool{}
+	for i, path := range putPaths {
+		if i >= len(putBodies) || putBodies[i]["value"] != "*" {
+			continue
 		}
+		if strings.HasSuffix(path, "-allowed-repositories") {
+			wildcard["repositories"] = true
+		}
+		if strings.HasSuffix(path, "-allowed-trigger-authors") {
+			wildcard["authors"] = true
+		}
+	}
+	if !wildcard["repositories"] || !wildcard["authors"] {
+		t.Errorf("automatic allowlist PUTs did not preserve both explicit wildcards: paths=%v wildcard=%v", putPaths, wildcard)
 	}
 	// The explanations of the global authorization were shown.
 	out := h.ui.allOutput()
@@ -1381,8 +1489,9 @@ func TestUpdateSameVersionRedeploysIdempotently(t *testing.T) {
 
 func TestRedeployPreservesPreexistingFlag(t *testing.T) {
 	h := newHarness(t)
-	// First deploy: the user says the deployment PRE-EXISTED.
-	h.ui.confirmAnswers["Did this deploy CREATE"] = false
+	// The verified list shows the same stable deployment before the first
+	// deploy, so its origin is pre-existing without a name-only prompt.
+	h.fs.deploymentExists = true
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1472,7 +1581,9 @@ func TestSecretsRefusesIncoherentTargetName(t *testing.T) {
 
 func TestSecretsPatchPreservesUnknownFields(t *testing.T) {
 	h := newHarness(t)
-	h.fs.deploymentGetBody = `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret", "extra": "keep-me"}]}}`
+	h.fs.deploymentSecrets = []json.RawMessage{
+		json.RawMessage(`{"env_var_name":"EXISTING_VAR","reference":"secret:workspace:existing-secret","extra":"keep-me"}`),
+	}
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)

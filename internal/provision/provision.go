@@ -933,7 +933,7 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 					return err
 				}
 				if reuse {
-					return e.recordReusedDeployment(ctx, candidates[0])
+					return e.recordReusedDeployment(ctx, candidates[0], pre.workspaceID)
 				}
 			default:
 				e.deps.UI.Show(ctx, "A previous deploy attempt ended ambiguously, and several deployments match this installation in the confirmed workspace:"+describeCandidates(candidates))
@@ -944,7 +944,7 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 				if !chosen {
 					return fmt.Errorf("deploy: stopped to avoid a duplicate deployment; reconcile the candidates in Mistral Studio > Deployments, then rerun")
 				}
-				return e.recordReusedDeployment(ctx, d)
+				return e.recordReusedDeployment(ctx, d, pre.workspaceID)
 			}
 		} else {
 			// Degraded path (deployments API unreachable): keep the explicit
@@ -1118,15 +1118,16 @@ func (e *Engine) stepSecrets(ctx context.Context) error {
 	// is unverified and must never be guessed — fall back to the legacy
 	// manual Studio flow below.
 	if e.st.WorkspaceID != "" {
-		// Exact stable identity verification before any mutation: the
-		// recorded deployment workspace must match the confirmed common
-		// workspace, and the stable deployment ID must be present so the
-		// mutation targets a verified resource, never a name guess.
+		// Automatic mutation requires both confirmed local stable IDs. An
+		// empty ID is never a warning that permits name-only adoption.
 		if e.st.Resources.DeploymentWorkspaceID != "" && e.st.Resources.DeploymentWorkspaceID != e.st.WorkspaceID {
 			return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", e.st.Resources.DeploymentWorkspaceID, e.st.WorkspaceID)
 		}
+		if e.st.Resources.DeploymentWorkspaceID == "" {
+			return fmt.Errorf("secrets: stable deployment workspace ID is missing; refusing automatic secret writes or PATCH on an unverified target")
+		}
 		if e.st.Resources.DeploymentID == "" {
-			e.deps.UI.Show(ctx, "secrets: no stable deployment ID recorded (legacy or degraded deploy); the automatic flow verifies the deployment by exact name read-back instead. For full stable-ID verification, rerun setup with a reachable deployments API.")
+			return fmt.Errorf("secrets: stable deployment ID is missing; refusing automatic secret writes or PATCH rather than adopting a deployment by name")
 		}
 		return e.provisionWorkspaceSecrets(ctx, e.st.WorkspaceID)
 	}
@@ -1172,47 +1173,15 @@ func (e *Engine) stepSecrets(ctx context.Context) error {
 		return err
 	}
 
-	// The PATCH replaces the WHOLE spec.secrets list. It is sent only when
-	// the current list was read back reliably and the target is confirmed;
-	// in every other case the step falls back to a manual Studio path and
-	// never overwrites anything.
+	// Legacy/name-only state has no confirmed stable workspace and
+	// deployment identity. Keep the manual Studio flow, but never turn it
+	// into an automatic name-based PATCH after the user confirms secret
+	// creation; that confirmation is not proof of target identity.
 	depName := e.st.Resources.DeploymentName
 	if depName == "" {
 		return fmt.Errorf("secrets: no deployment name recorded; refusing to guess the PATCH target")
 	}
-	dep, err := e.deps.Mistral.GetDeployment(ctx, depName)
-	if err != nil {
-		e.deps.UI.Show(ctx, "Could not read the current deployment bindings automatically (this GET endpoint is not part of the verified contract).")
-		return e.manualSecrets(ctx, depName, bindings, "the existing bindings could not be read")
-	}
-	if dep.Name != "" && dep.Name != depName {
-		return fmt.Errorf("secrets: the GET response names deployment %q but the recorded target is %q; refusing to PATCH an incoherent target — verify the deployment in Studio", dep.Name, depName)
-	}
-	if !dep.SecretsPresent {
-		e.deps.UI.Show(ctx, "The deployment response did not include a well-formed spec.secrets list; the existing bindings are unknown.")
-		return e.manualSecrets(ctx, depName, bindings, "the existing bindings list is absent or unreadable")
-	}
-
-	merged := mergeBindings(dep.Secrets, bindings)
-	names := make([]string, 0, len(merged))
-	for _, b := range merged {
-		names = append(names, mistralapi.BindingEnvVar(b))
-	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Bind these environment variables on deployment %q: %s. The list replaces all existing bindings; unrelated bindings are preserved unchanged (unknown fields included). Confirm the target deployment %q?", depName, strings.Join(names, ", "), depName))
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("secret binding refused by user")
-	}
-	if err := e.markRemoteCall(StepSecrets); err != nil {
-		return err
-	}
-	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
-		return err
-	}
-	e.deps.UI.Show(ctx, "Secret bindings applied. If a secret value is rotated later, restart the deployment so the worker reads the new version.")
-	return nil
+	return e.manualSecrets(ctx, depName, bindings, "no confirmed stable workspace/deployment identity; the legacy manual flow never sends an automatic PATCH")
 }
 
 // manualSecrets falls back to a manual Studio step. No PATCH is sent when

@@ -60,11 +60,13 @@ type WorkspaceSecretWriteIntent struct {
 }
 
 // WorkspaceSecretBindingIntent is persisted before a replacing deployment
-// PATCH. MergedSHA256 fingerprints the complete expected post-PATCH list,
+// PATCH. DeploymentID binds the intent to the verified stable target.
+// MergedSHA256 fingerprints the complete expected post-PATCH list,
 // including unrelated bindings and unknown fields, so a later read-back can be
 // compared without storing any secret value.
 type WorkspaceSecretBindingIntent struct {
 	Deployment     string                      `json:"deployment"`
+	DeploymentID   string                      `json:"deploymentId,omitempty"`
 	WorkspaceID    string                      `json:"workspaceId"`
 	Namespace      string                      `json:"namespace"`
 	BindingsSHA256 string                      `json:"bindingsSha256"`

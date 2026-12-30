@@ -81,13 +81,15 @@ func BindingEnvVar(raw json.RawMessage) string {
 }
 
 // Deployment is the subset of a workflow deployment the installer reads.
-// Secrets carries the raw binding objects so that fields this CLI does not
-// know are preserved when the list is merged and sent back. SecretsPresent
-// reports whether the response actually carried a well-formed spec.secrets
-// list: without it the current bindings are UNKNOWN and a replacing PATCH
-// must not be sent.
+// DeploymentSummary carries the documented stable identity and worker
+// activity fields so callers can cross-check the detail response against a
+// fresh deployments-list response. Secrets carries the raw binding objects
+// so that fields this CLI does not know are preserved when the list is
+// merged and sent back. SecretsPresent reports whether the response actually
+// carried a well-formed spec.secrets list: without it the current bindings
+// are UNKNOWN and a replacing PATCH must not be sent.
 type Deployment struct {
-	Name           string
+	DeploymentSummary
 	Secrets        []json.RawMessage
 	SecretsPresent bool
 }
@@ -158,10 +160,15 @@ func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, e
 	if err := c.do(ctx, http.MethodGet, "/v1/workflows/deployments/"+name, nil, &raw); err != nil {
 		return nil, err
 	}
-	dep := &Deployment{}
-	if nameRaw, ok := raw["name"]; ok {
-		_ = json.Unmarshal(nameRaw, &dep.Name)
+	identityData, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("mistral: encode deployment identity for parsing: %w", err)
 	}
+	var identity map[string]any
+	if err := json.Unmarshal(identityData, &identity); err != nil {
+		return nil, fmt.Errorf("mistral: parse deployment identity: %w", err)
+	}
+	dep := &Deployment{DeploymentSummary: parseDeploymentSummary(identity)}
 	specRaw, ok := raw["spec"]
 	if !ok {
 		return dep, nil // no spec: bindings unknown

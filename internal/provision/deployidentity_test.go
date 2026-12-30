@@ -187,7 +187,7 @@ func TestStepDeployAutomaticIdentityRemovesRoutinePrompts(t *testing.T) {
 	deployed := false
 	pls := newProxyListServer(t, h, func() string {
 		if deployed {
-			return `{"deployments": [{"id": "dep-1", "name": "mistral-review-worker", "created_at": "2026-01-01T00:00:00Z"}], "next_cursor": null, "workspace_id": "ws-1"}`
+			return `{"deployments": [{"id": "dep-1", "name": "mistral-review-worker", "created_at": "2026-01-01T00:00:00Z", "is_active": true, "worker_count": 1, "active_worker_count": 1, "status": {"stopped": false}}], "next_cursor": null, "workspace_id": "ws-1"}`
 		}
 		return `{"deployments": [], "next_cursor": null, "workspace_id": "ws-1"}`
 	})
@@ -238,7 +238,7 @@ func TestStepDeploySameNamePreexistingRequiresConfirmation(t *testing.T) {
 	// blindly (issue #13).
 	h := newHarness(t)
 	pls := newProxyListServer(t, h, func() string {
-		return `{"deployments": [{"id": "dep-9", "name": "mistral-review-worker", "created_at": "2025-06-01T00:00:00Z"}], "next_cursor": null, "workspace_id": "ws-1"}`
+		return `{"deployments": [{"id": "dep-9", "name": "mistral-review-worker", "created_at": "2025-06-01T00:00:00Z", "is_active": true, "worker_count": 1, "active_worker_count": 1, "status": {"stopped": false}}], "next_cursor": null, "workspace_id": "ws-1"}`
 	})
 	h.useListServer(pls.listServer)
 	h.ui.confirmAnswers["Deploy onto the existing deployment"] = false
@@ -264,8 +264,9 @@ func TestStepDeploySameNamePreexistingRequiresConfirmation(t *testing.T) {
 
 func TestStepDeploySameNamePreexistingConfirmedRecordsOrigin(t *testing.T) {
 	h := newHarness(t)
+	h.fs.deploymentID = "dep-9"
 	pls := newProxyListServer(t, h, func() string {
-		return `{"deployments": [{"id": "dep-9", "name": "mistral-review-worker", "created_at": "2025-06-01T00:00:00Z"}], "next_cursor": null, "workspace_id": "ws-1"}`
+		return `{"deployments": [{"id": "dep-9", "name": "mistral-review-worker", "created_at": "2025-06-01T00:00:00Z", "is_active": true, "worker_count": 1, "active_worker_count": 1, "status": {"stopped": false}}], "next_cursor": null, "workspace_id": "ws-1"}`
 	})
 	h.useListServer(pls.listServer)
 	// defaultConfirm=true answers yes to the same-name candidate gate.
@@ -297,7 +298,7 @@ func TestStepDeployAmbiguousResumeReconcilesInsteadOfRedeploying(t *testing.T) {
 	deployed := false
 	pls := newProxyListServer(t, h, func() string {
 		if deployed {
-			return `{"deployments": [{"id": "dep-1", "name": "mistral-review-worker"}], "next_cursor": null, "workspace_id": "ws-1"}`
+			return `{"deployments": [{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "worker_count": 1, "active_worker_count": 1, "status": {"stopped": false}}], "next_cursor": null, "workspace_id": "ws-1"}`
 		}
 		return `{"deployments": [], "next_cursor": null, "workspace_id": "ws-1"}`
 	})
@@ -330,6 +331,9 @@ func TestStepDeployAmbiguousResumeReconcilesInsteadOfRedeploying(t *testing.T) {
 	st, _ := h.store.Load()
 	if st.Resources.DeploymentName != "mistral-review-worker" || st.Resources.DeploymentID != "dep-1" {
 		t.Errorf("reused deployment not recorded: %+v", st.Resources)
+	}
+	if st.Resources.DeploymentWorkspaceID != "ws-1" {
+		t.Errorf("reused deployment workspace = %q, want verified list workspace ws-1", st.Resources.DeploymentWorkspaceID)
 	}
 	if !st.Resources.DeploymentPreexisting {
 		t.Errorf("a reused deployment must be recorded as pre-existing")

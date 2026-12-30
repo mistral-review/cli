@@ -159,6 +159,23 @@ func TestGetDeployment(t *testing.T) {
 	}
 }
 
+func TestGetDeploymentParsesDocumentedIdentityAndActivity(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"id":"dep-1","name":"mistral-review-worker","workspace_id":"ws-1","is_active":false,"worker_count":0,"active_worker_count":0,"status":{"phase":"provisioning","stopped":false},"spec":{"secrets":[]}}`)
+	}))
+	defer srv.Close()
+	c := NewClient("k")
+	c.BaseURL = srv.URL
+	c.HTTP = srv.Client()
+	dep, err := c.GetDeployment(context.Background(), "mistral-review-worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dep.ID != "dep-1" || dep.WorkspaceID != "ws-1" || !dep.IsActivePresent || dep.IsActive || !dep.WorkerCountPresent || dep.WorkerCount != 0 || !dep.ActiveWorkerCountPresent || dep.ActiveWorkerCount != 0 || !dep.StatusObject || dep.StatusStopped {
+		t.Fatalf("detail identity/activity was not parsed: %+v", dep.DeploymentSummary)
+	}
+}
+
 // TestGetDeploymentUnknownShapes proves the callers can detect an unusable
 // response: absent list, null list, malformed entries — all must report
 // SecretsPresent=false so no replacing PATCH is ever sent on them.

@@ -62,10 +62,12 @@ type WorkspaceSecretOperation struct {
 }
 
 // WorkspaceSecretBindingRecord records a verified spec.secrets application.
-// MergedSHA256 fingerprints the complete verified list, including unrelated
+// DeploymentID binds that verification to the stable target, not just its
+// mutable name. MergedSHA256 fingerprints the complete verified list, including unrelated
 // bindings. Unverified or unreadable outcomes are never saved as records.
 type WorkspaceSecretBindingRecord struct {
 	Deployment     string    `json:"deployment"`
+	DeploymentID   string    `json:"deploymentId,omitempty"`
 	WorkspaceID    string    `json:"workspaceId"`
 	Namespace      string    `json:"namespace,omitempty"`
 	BindingsSHA256 string    `json:"bindingsSha256"`
@@ -270,7 +272,7 @@ func (e *Engine) desiredWorkspaceSecretsInNamespace(workspaceID, namespace strin
 		return nil, fmt.Errorf("secrets: MISTRAL_API_KEY is not set; refusing to provision")
 	}
 	if e.st.Resources.DeploymentName == "" {
-		return nil, fmt.Errorf("secrets: no deployment name recorded; refusing to provision workspace secrets before the deploy step recorded its target")
+		return nil, fmt.Errorf("secrets: no deployment name recorded; refusing to guess the target or provision workspace secrets before the deploy step recorded its target")
 	}
 	if e.creds == nil {
 		return nil, fmt.Errorf("secrets: no GitHub App credentials available (run the github_app step first)")
@@ -426,8 +428,8 @@ func validateMetadataNamespace(metadata WorkspaceSecretMetadata, namespace strin
 		if record.Namespace != namespace {
 			return fmt.Errorf("secrets: binding metadata belongs to a different installation namespace; refusing to use it")
 		}
-		if record.Deployment == "" || record.WorkspaceID == "" || record.BindingsSHA256 == "" {
-			return fmt.Errorf("secrets: binding metadata is corrupted; refusing to provision")
+		if record.Deployment == "" || record.DeploymentID == "" || record.WorkspaceID == "" || record.BindingsSHA256 == "" {
+			return fmt.Errorf("secrets: binding metadata is corrupted or lacks a stable deployment ID; refusing to provision")
 		}
 	}
 	if metadata.BindingIntent != nil {
@@ -438,7 +440,7 @@ func validateMetadataNamespace(metadata WorkspaceSecretMetadata, namespace strin
 		if intent.Namespace != namespace {
 			return fmt.Errorf("secrets: binding intent belongs to a different installation namespace; refusing to use it")
 		}
-		if intent.Deployment == "" || intent.WorkspaceID == "" || intent.BindingsSHA256 == "" || intent.MergedSHA256 == "" ||
+		if intent.Deployment == "" || intent.DeploymentID == "" || intent.WorkspaceID == "" || intent.BindingsSHA256 == "" || intent.MergedSHA256 == "" ||
 			(intent.Status != SecretIntentInProgress && intent.Status != SecretIntentRejected && intent.Status != SecretIntentUncertain) {
 			return fmt.Errorf("secrets: binding intent is corrupted; refusing to provision")
 		}
@@ -532,6 +534,14 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if err != nil {
 		return err
 	}
+	// Verify a fresh stable target before persisting a new namespace or
+	// sending any remote mutation. The helper checks the confirmed local
+	// workspace/deployment IDs, a complete deployments-list response, exact
+	// ID+name uniqueness, and the documented worker activity fields.
+	target, err := e.verifyAutomaticSecretTarget(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
 	if generatedNamespace {
 		// This save must succeed before any remote mutation. The namespace is
 		// non-sensitive and may remain persisted after a later refusal so the
@@ -542,29 +552,21 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	}
 
 	depName := e.st.Resources.DeploymentName
-	// Exact stable identity verification before any mutation (issues
-	// #11/#13): when the deploy recorded a stable deployment workspace ID,
-	// it must exactly match the confirmed common workspace this flow writes
-	// into. A mismatch means the worker runs in a different workspace than
-	// the one the API key acts in — refuse before any PUT or PATCH.
-	if depWorkspaceID := e.st.Resources.DeploymentWorkspaceID; depWorkspaceID != "" && depWorkspaceID != workspaceID {
-		return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets or bindings in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", depWorkspaceID, workspaceID)
-	}
 	attempt := e.deps.Store.Step(e.st, StepSecrets).Attempts
 	if e.ambiguous(StepSecrets) {
 		e.deps.UI.Show(ctx, "A previous secrets attempt ended ambiguously. Recorded successful writes are skipped; every uncertain intent requires explicit reconciliation before any retry, and no intent marks a resource owned or verified.")
 	}
 	if metadata.Binding != nil {
-		if metadata.Binding.Deployment != depName || metadata.Binding.WorkspaceID != workspaceID {
-			return fmt.Errorf("secrets: recorded binding target %q/%q does not match the requested deployment %q/workspace %q; refusing to reuse it", metadata.Binding.Deployment, metadata.Binding.WorkspaceID, depName, workspaceID)
+		if metadata.Binding.Deployment != depName || metadata.Binding.DeploymentID != e.st.Resources.DeploymentID || metadata.Binding.WorkspaceID != workspaceID {
+			return fmt.Errorf("secrets: recorded binding target %q/%q/%q does not match the requested deployment %q/%q/workspace %q; refusing to reuse it", metadata.Binding.Deployment, metadata.Binding.DeploymentID, metadata.Binding.WorkspaceID, depName, e.st.Resources.DeploymentID, workspaceID)
 		}
 		if !metadata.Binding.Verified {
 			return fmt.Errorf("secrets: recorded binding for %q is not verified; refusing to claim it is current — reconcile the deployment in Studio", depName)
 		}
 	}
 	if metadata.BindingIntent != nil {
-		if metadata.BindingIntent.Deployment != depName || metadata.BindingIntent.WorkspaceID != workspaceID {
-			return fmt.Errorf("secrets: binding intent target does not match the requested deployment/workspace; explicit reconciliation is required")
+		if metadata.BindingIntent.Deployment != depName || metadata.BindingIntent.DeploymentID != e.st.Resources.DeploymentID || metadata.BindingIntent.WorkspaceID != workspaceID {
+			return fmt.Errorf("secrets: binding intent target does not match the requested deployment ID/name/workspace; explicit reconciliation is required")
 		}
 		if metadata.Binding != nil {
 			return fmt.Errorf("secrets: both a binding record and a binding intent exist; metadata is inconsistent and requires reconciliation")
@@ -577,7 +579,7 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	}
 	bindingFP := bindingsFingerprint(required)
 	bindingCurrent := metadata.Binding != nil && metadata.Binding.Verified &&
-		metadata.Binding.Deployment == depName && metadata.Binding.WorkspaceID == workspaceID &&
+		metadata.Binding.Deployment == depName && metadata.Binding.DeploymentID == e.st.Resources.DeploymentID && metadata.Binding.WorkspaceID == workspaceID &&
 		metadata.Binding.Namespace == namespace && metadata.Binding.BindingsSHA256 == bindingFP
 	bindingIntent := metadata.BindingIntent
 	activeBindingIntent := bindingIntent != nil && bindingIntent.Status != SecretIntentRejected
@@ -593,8 +595,12 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	dep, getErr := e.deps.Mistral.GetDeployment(ctx, depName)
 	bindingsKnown := false
 	if getErr == nil {
-		if dep.Name != depName {
-			return fmt.Errorf("secrets: the deployment read-back names %q but the recorded target is %q (an empty name is unverified); refusing to write anything on an incoherent target — verify the deployment in Studio", dep.Name, depName)
+		// The list already proved stable identity for workspace-scoped PUTs.
+		// This best-effort detail read may lack newer identity fields, but any
+		// concrete ID/workspace/activity contradiction stops the flow. A full
+		// detail identity is mandatory again before PATCH or verification.
+		if err := validateAutomaticSecretDeploymentDetail(dep, target, workspaceID, false); err != nil {
+			return err
 		}
 		bindingsKnown = dep.SecretsPresent
 		if bindingsKnown {
@@ -662,8 +668,28 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 			return fmt.Errorf("secrets: binding reconciliation refused for %q; no retry was sent and the binding was not marked verified", depName)
 		}
 		if matches {
+			// Consent can be long-lived. Re-read both identity and the complete
+			// binding list before turning an ambiguous intent into a verified
+			// record; a stale matching fingerprint is not sufficient.
+			freshDep, _, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+			if freshErr != nil {
+				return fmt.Errorf("secrets: binding reconciliation target changed or could not be reverified for %q: %w", depName, freshErr)
+			}
+			if !freshDep.SecretsPresent {
+				return fmt.Errorf("secrets: binding reconciliation read-back for %q returned no well-formed bindings list; no verified record was saved", depName)
+			}
+			freshFP, fingerprintErr := bindingsSnapshotFingerprint(freshDep.Secrets)
+			if fingerprintErr != nil {
+				return fmt.Errorf("secrets: binding reconciliation read-back for %q is malformed: %w", depName, fingerprintErr)
+			}
+			if freshFP != bindingIntent.MergedSHA256 || bindingFP != bindingIntent.BindingsSHA256 {
+				return fmt.Errorf("secrets: bindings on %q changed during reconciliation consent; no verified record was saved and no PATCH was sent", depName)
+			}
+			dep = freshDep
+			currentFP = freshFP
 			record := WorkspaceSecretBindingRecord{
 				Deployment:     depName,
+				DeploymentID:   e.st.Resources.DeploymentID,
 				WorkspaceID:    workspaceID,
 				Namespace:      namespace,
 				BindingsSHA256: bindingFP,
@@ -683,11 +709,6 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		}
 	}
 
-	if len(firstWrites) == 0 && len(updates) == 0 && bindingCurrent && !activeBindingIntent && getErr == nil && bindingsKnown {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Required workspace secrets and bindings for deployment %q are already provisioned and present in the target read-back — nothing to do.", depName))
-		return nil
-	}
-
 	if len(firstWrites) > 0 {
 		names := describePendingWrites(firstWrites)
 		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Automatic provisioning will write %d workspace secret(s) in workspace %s using this install's unpredictable namespace:\n%s\n\nWriting a name that already exists sets a NEW VERSION. The namespace prevents cross-install collisions by construction, but the documented API still cannot list or read names. Confirm these exact names (Studio > Secrets Manager shows current names).", len(firstWrites), workspaceID, names))
@@ -700,7 +721,7 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	}
 	if len(updates) > 0 {
 		names := describePendingWrites(updates)
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Workspace secret(s) previously written by this installer now require a new version:\n%s\n\nSetting a new version replaces the value the worker resolves at its next start; the running worker keeps the old value until restart. Confirm these exact names.", names))
+		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Workspace secret(s) previously written by this installer now require a new version:\n%s\n\nSetting a new version replaces the value the worker resolves at its next start. %s Confirm these exact names.", names, automaticSecretRestartNotice(depName, target)))
 		if err != nil {
 			return err
 		}
@@ -714,10 +735,19 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	queue = append(queue, firstWrites...)
 	queue = append(queue, updates...)
 	if len(queue) > 0 {
+		// The first-write/update confirmations may be long-lived. Reverify
+		// immediately before the queue, then before every individual PUT so a
+		// deleted/recreated same-name worker cannot inherit this install's key.
+		if _, err := e.verifyAutomaticSecretTarget(ctx, workspaceID); err != nil {
+			return fmt.Errorf("secrets: deployment identity changed before the PUT queue: %w", err)
+		}
 		if err := e.markRemoteCall(StepSecrets); err != nil {
 			return err
 		}
 		for _, pending := range queue {
+			if _, err := e.verifyAutomaticSecretTarget(ctx, workspaceID); err != nil {
+				return fmt.Errorf("secrets: deployment identity changed before workspace secret PUT: %w", err)
+			}
 			name := pending.desired.binding.SecretName
 			intent := WorkspaceSecretWriteIntent{
 				EnvVar:      pending.desired.binding.EnvVar,
@@ -772,10 +802,39 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		return e.manualSecrets(ctx, depName, required, reason)
 	}
 	if bindingCurrent {
-		if wrote {
-			e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) changed; every required binding reference is present and unchanged in the target read-back. A running worker keeps the value it started with: restart the deployment in Studio (Deployments > %s) so it resolves the new versions. The installer does not restart deployments automatically.", depName))
+		// A persisted verified record is not proof of current remote state.
+		// Re-read identity, activity and the complete list before reporting a
+		// no-op; if anything drifted, continue through a fresh confirmed merge.
+		freshDep, _, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+		if freshErr != nil {
+			return fmt.Errorf("secrets: could not reverify the recorded binding target %q: %w", depName, freshErr)
 		}
-		return nil
+		if !freshDep.SecretsPresent {
+			return fmt.Errorf("secrets: current binding read-back for %q returned no well-formed bindings list; no current state was claimed as verified", depName)
+		}
+		if err := validateTargetBindings(freshDep.Secrets, required, true); err != nil {
+			return fmt.Errorf("secrets: current target deployment %q failed the binding safety check: %w", depName, err)
+		}
+		present, err := requiredBindingsPresent(freshDep.Secrets, required)
+		if err != nil {
+			return fmt.Errorf("secrets: current target deployment %q failed the binding safety check: %w", depName, err)
+		}
+		freshFP, err := bindingsSnapshotFingerprint(freshDep.Secrets)
+		if err != nil {
+			return fmt.Errorf("secrets: current binding list for %q is malformed: %w", depName, err)
+		}
+		if present && freshFP == metadata.Binding.MergedSHA256 {
+			if wrote {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) changed; every required binding reference is present and unchanged in the fresh target read-back. %s", automaticSecretRestartNotice(depName, freshDep.DeploymentSummary)))
+			} else {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Required workspace secrets and bindings for deployment %q are already provisioned and present in the fresh target read-back — nothing to do.", depName))
+			}
+			return nil
+		}
+		dep = freshDep
+		getErr = nil
+		bindingsKnown = true
+		bindingCurrent = false
 	}
 
 	merged := mergeBindings(dep.Secrets, required)
@@ -794,11 +853,37 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if !ok {
 		return fmt.Errorf("secrets: binding refused by user; no PATCH was sent. Remedy: bind the missing secrets manually in Studio > Deployments > %s", depName)
 	}
+
+	// The confirmation may have taken minutes, and the last secret PUT may
+	// have changed the remote state. Re-read both the documented list and the
+	// detail endpoint now, then merge the latest bindings so unrelated entries
+	// added or changed during consent are preserved rather than erased.
+	freshDep, freshTarget, freshErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
+	if freshErr != nil {
+		return fmt.Errorf("secrets: deployment identity or activity changed before the replacing PATCH for %q: %w", depName, freshErr)
+	}
+	if !freshDep.SecretsPresent {
+		return fmt.Errorf("secrets: fresh pre-PATCH read-back for %q returned no well-formed bindings list; no PATCH was sent", depName)
+	}
+	allowExisting := metadata.Binding != nil || activeBindingIntent
+	if err := validateTargetBindings(freshDep.Secrets, required, allowExisting); err != nil {
+		return fmt.Errorf("secrets: fresh target deployment %q failed the binding safety check before PATCH: %w", depName, err)
+	}
+	dep = freshDep
+	target = freshTarget
+	merged = mergeBindings(dep.Secrets, required)
+	mergedFP, err = bindingsSnapshotFingerprint(merged)
+	if err != nil {
+		return fmt.Errorf("secrets: cannot fingerprint the fresh merged bindings for %q: %w", depName, err)
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Fresh deployment identity verified after consent for %q (stable ID %s); the latest complete binding list will be preserved.", depName, target.ID))
+
 	if err := e.markRemoteCall(StepSecrets); err != nil {
 		return err
 	}
 	bindingIntent = &WorkspaceSecretBindingIntent{
 		Deployment:     depName,
+		DeploymentID:   e.st.Resources.DeploymentID,
 		WorkspaceID:    workspaceID,
 		Namespace:      namespace,
 		BindingsSHA256: bindingFP,
@@ -815,16 +900,18 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if err := e.saveSecretBindingIntent(*bindingIntent); err != nil {
 		return fmt.Errorf("secrets: cannot persist the binding intent for %q before the request: %w — no PATCH was sent", depName, err)
 	}
+	// Narrow the final race after the intent save as well. If identity or
+	// activity changed, record an uncertain intent rather than sending PATCH.
+	if _, err := e.verifyAutomaticSecretTarget(ctx, workspaceID); err != nil {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("final pre-PATCH identity revalidation failed: %w", err))
+	}
 	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
 		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("applying the replacing PATCH: %w", err))
 	}
 
-	post, verifyErr := e.deps.Mistral.GetDeployment(ctx, depName)
+	post, _, verifyErr := e.readAutomaticSecretDeployment(ctx, workspaceID)
 	if verifyErr != nil {
-		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back failed: %w", verifyErr))
-	}
-	if post.Name != depName {
-		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back named %q instead of %q", post.Name, depName))
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back failed identity or activity verification: %w", verifyErr))
 	}
 	if !post.SecretsPresent {
 		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back returned no well-formed bindings list"))
@@ -839,8 +926,14 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if postFP != mergedFP {
 		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back differs from the complete merged list, including unrelated bindings"))
 	}
+	verificationNote := "replacing PATCH and complete semantic read-back verified"
+	activity, _ := assessAutomaticSecretActivity(post.DeploymentSummary)
+	if activity.awaitingInitial {
+		verificationNote += "; initial zero-worker registration is still pending, no active worker is claimed"
+	}
 	record := WorkspaceSecretBindingRecord{
 		Deployment:     depName,
+		DeploymentID:   e.st.Resources.DeploymentID,
 		WorkspaceID:    workspaceID,
 		Namespace:      namespace,
 		BindingsSHA256: bindingFP,
@@ -848,15 +941,19 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 		EnvVars:        envVarNames(required),
 		At:             e.deps.Now(),
 		Verified:       true,
-		Note:           "replacing PATCH and complete semantic read-back verified",
+		Note:           verificationNote,
 	}
 	if err := e.saveSecretBindingRecord(record); err != nil {
 		return fmt.Errorf("secrets: bindings on %q were read back successfully but the verified record could not be persisted: %w — the intent remains and explicit reconciliation is required before retry", depName, err)
 	}
 	if wrote {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) were written. A running worker keeps the value it started with: restart the deployment in Studio (Deployments > %s) so it resolves the new versions. The installer does not restart deployments automatically.", depName))
+		e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) were written. %s", automaticSecretRestartNotice(depName, post.DeploymentSummary)))
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Workspace secrets provisioned and the complete binding list was verified on deployment %q.", depName))
+	successMessage := fmt.Sprintf("Workspace secrets provisioned and the complete binding list was verified on deployment %q.", depName)
+	if activity.awaitingInitial {
+		successMessage += " Initial worker registration is still pending; no active worker is claimed."
+	}
+	e.deps.UI.Show(ctx, successMessage)
 	return nil
 }
 

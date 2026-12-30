@@ -130,6 +130,9 @@ func TestListAllDeploymentsFollowsCursor(t *testing.T) {
 	calls := 0
 	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
+		if got := r.URL.Query().Get("active_only"); got != "false" {
+			t.Errorf("active_only = %q, want false so inactive targets remain visible", got)
+		}
 		switch r.URL.Query().Get("cursor") {
 		case "":
 			fmt.Fprint(w, `{"deployments": [{"id": "d1", "name": "a"}], "next_cursor": "c2", "workspace_id": "ws-1"}`)
@@ -154,15 +157,39 @@ func TestListAllDeploymentsFollowsCursor(t *testing.T) {
 	}
 }
 
-func TestListAllDeploymentsBoundsRunawayCursor(t *testing.T) {
+func TestListAllDeploymentsRejectsRunawayCursor(t *testing.T) {
 	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, `{"deployments": [], "next_cursor": "forever", "workspace_id": "ws-1"}`)
 	})
 	list, err := c.ListAllDeployments(context.Background(), 3)
+	if err == nil || !strings.Contains(err.Error(), "incomplete deployment list") {
+		t.Fatalf("expected an incomplete-list refusal, got list=%+v err=%v", list, err)
+	}
+}
+
+func TestListAllDeploymentsRejectsWorkspaceChangeAcrossPages(t *testing.T) {
+	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "" {
+			fmt.Fprint(w, `{"deployments": [], "next_cursor": "c2", "workspace_id": "ws-1"}`)
+			return
+		}
+		fmt.Fprint(w, `{"deployments": [], "next_cursor": null, "workspace_id": "ws-2"}`)
+	})
+	if _, err := c.ListAllDeployments(context.Background(), 3); err == nil || !strings.Contains(err.Error(), "workspace_id changed") {
+		t.Fatalf("expected a cross-page workspace refusal, got %v", err)
+	}
+}
+
+func TestListDeploymentsParsesDocumentedWorkerActivity(t *testing.T) {
+	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"deployments":[{"id":"dep-1","name":"worker","workspace_id":"ws-1","is_active":false,"worker_count":0,"active_worker_count":0,"last_heartbeat":"2026-01-01T00:00:00Z","status":{"phase":"provisioning","stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`)
+	})
+	list, err := c.ListDeployments(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Deployments) != 0 {
-		t.Errorf("unexpected deployments: %+v", list.Deployments)
+	d := list.Deployments[0]
+	if d.ID != "dep-1" || d.WorkspaceID != "ws-1" || !d.IsActivePresent || d.IsActive || !d.WorkerCountPresent || d.WorkerCount != 0 || !d.ActiveWorkerCountPresent || d.ActiveWorkerCount != 0 || !d.StatusObject || !d.StatusStoppedPresent || d.StatusStopped || d.StatusPhase != "provisioning" {
+		t.Fatalf("documented activity fields were not preserved: %+v", d)
 	}
 }

@@ -19,8 +19,7 @@
 // a DashboardUserContextAuth session header the installer does not hold and
 // are therefore deliberately NOT implemented here.
 //
-// This file adds new methods only; mistralapi.go is untouched. The helper
-// below mirrors the security properties of the package's do(): the response
+// The helpers below mirror the security properties of the package's do(): the response
 // body of an error is never included in the returned error (it may echo
 // secret values), reads are bounded, and the API key is never logged.
 package mistralapi
@@ -30,6 +29,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -52,14 +52,40 @@ func (e *StatusError) Error() string {
 }
 
 // DeploymentSummary is one entry of the deployments list. Field parsing is
-// defensive: only the documented keys are read and unknown fields are
-// ignored. ID and Name are the identity pair used for reconciliation.
+// defensive: only documented keys are read and unknown fields are ignored.
+// ID and Name are the identity pair used for reconciliation. The worker
+// fields come from the documented DeploymentResponse schema: is_active is a
+// liveness/heartbeat signal, not an enabled/disabled flag; worker_count and
+// active_worker_count distinguish a new zero-worker deployment from a
+// registered worker that is no longer live, and status.stopped records an
+// explicit stopped state when the API provides it.
 type DeploymentSummary struct {
-	ID        string
-	Name      string
-	CreatedAt string
-	UpdatedAt string
-	IsActive  bool
+	ID            string
+	Name          string
+	WorkspaceID   string
+	CreatedAt     string
+	UpdatedAt     string
+	LastHeartbeat string
+
+	IsActive        bool
+	IsActivePresent bool
+
+	ActiveWorkerCount        int
+	ActiveWorkerCountPresent bool
+	WorkerCount              int
+	WorkerCountPresent       bool
+
+	// StatusPresent records whether the response carried status. StatusObject
+	// distinguishes the documented object shape from legacy/string fakes;
+	// string status is never sufficient to prove a safe initial-provisioning
+	// state. StatusStoppedPresent distinguishes an explicit false from an
+	// omitted field (the documented default is false).
+	StatusPresent        bool
+	StatusObject         bool
+	StatusMalformed      bool
+	StatusStopped        bool
+	StatusStoppedPresent bool
+	StatusPhase          string
 }
 
 // DeploymentList is one page of the deployments list response.
@@ -133,19 +159,90 @@ func (c *Client) ListDeployments(ctx context.Context, query url.Values) (*Deploy
 		return nil, err
 	}
 	list := &DeploymentList{WorkspaceID: raw.WorkspaceID}
-	if s, ok := raw.NextCursor.(string); ok {
+	if raw.NextCursor != nil {
+		s, ok := raw.NextCursor.(string)
+		if !ok {
+			return nil, fmt.Errorf("mistral: GET /v1/workflows/deployments: invalid next_cursor type")
+		}
 		list.NextCursor = s
 	}
 	for _, item := range raw.Deployments {
-		list.Deployments = append(list.Deployments, DeploymentSummary{
-			ID:        firstString(item, "id", "deployment_id"),
-			Name:      firstString(item, "name", "deployment_name"),
-			CreatedAt: firstString(item, "created_at", "createdAt"),
-			UpdatedAt: firstString(item, "updated_at", "updatedAt"),
-			IsActive:  firstBool(item, "is_active", "isActive", "active"),
-		})
+		list.Deployments = append(list.Deployments, parseDeploymentSummary(item))
 	}
 	return list, nil
+}
+
+// parseDeploymentSummary parses the documented identity and worker-activity
+// fields without treating malformed values as proof of identity or liveness.
+// Identity fields must be strings; numeric IDs are never coerced into stable
+// identifiers. The aliases retained here are for older synthetic fakes only;
+// the documented names take precedence.
+func parseDeploymentSummary(item map[string]any) DeploymentSummary {
+	d := DeploymentSummary{
+		ID:            firstStringOnly(item, "id", "deployment_id"),
+		Name:          firstStringOnly(item, "name", "deployment_name"),
+		WorkspaceID:   firstStringOnly(item, "workspace_id", "workspaceId"),
+		CreatedAt:     firstString(item, "created_at", "createdAt"),
+		UpdatedAt:     firstString(item, "updated_at", "updatedAt"),
+		LastHeartbeat: firstStringOnly(item, "last_heartbeat", "lastHeartbeat"),
+	}
+	d.IsActive, d.IsActivePresent = firstBoolPresent(item, "is_active", "isActive", "active")
+	d.ActiveWorkerCount, d.ActiveWorkerCountPresent = firstNonNegativeInt(item, "active_worker_count", "activeWorkerCount")
+	d.WorkerCount, d.WorkerCountPresent = firstNonNegativeInt(item, "worker_count", "workerCount")
+	if raw, ok := item["status"]; ok {
+		d.StatusPresent = true
+		if raw == nil {
+			d.StatusMalformed = true
+		} else {
+			switch status := raw.(type) {
+			case map[string]any:
+				d.StatusObject = true
+				if phase, exists := status["phase"]; exists && phase != nil {
+					text, isString := phase.(string)
+					if !isString {
+						d.StatusMalformed = true
+					} else {
+						d.StatusPhase = text
+					}
+				}
+				if stopped, exists := status["stopped"]; exists {
+					value, isBool := stopped.(bool)
+					if !isBool {
+						d.StatusMalformed = true
+					} else {
+						d.StatusStopped = value
+						d.StatusStoppedPresent = true
+					}
+				}
+			case string:
+				// Kept only so older fakes fail closed on an inactive string;
+				// this is not treated as the documented object schema.
+				if strings.TrimSpace(status) == "" {
+					d.StatusMalformed = true
+				} else {
+					d.StatusPhase = status
+				}
+			default:
+				d.StatusMalformed = true
+			}
+		}
+	}
+	return d
+}
+
+func firstStringOnly(obj map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := obj[key]; ok {
+			text, isString := value.(string)
+			if !isString || text == "" {
+				// A recognized identity field with an empty or wrong-typed
+				// value must not fall through to an alias and become verified.
+				return ""
+			}
+			return text
+		}
+	}
+	return ""
 }
 
 // KeyWorkspaceID resolves the stable identifier of the workspace the API
@@ -161,39 +258,79 @@ func (c *Client) KeyWorkspaceID(ctx context.Context) (string, error) {
 	return list.WorkspaceID, nil
 }
 
-// ListAllDeployments follows the cursor pagination of ListDeployments and
-// returns every deployment visible to the key (bounded to maxPages pages as
-// a runaway-cursor guard). The workspace_id of the first page is returned.
+// ListAllDeployments follows the cursor pagination of ListDeployments with
+// the documented active_only=false filter, so inactive and zero-worker
+// targets remain visible for identity verification. It fails closed when the
+// workspace changes between pages or the page bound is reached with another
+// cursor: a partial list is not safe for identity reconciliation.
 func (c *Client) ListAllDeployments(ctx context.Context, maxPages int) (*DeploymentList, error) {
 	if maxPages <= 0 {
 		maxPages = 10
 	}
 	combined := &DeploymentList{}
-	q := url.Values{"limit": {"100"}}
+	q := url.Values{"limit": {"100"}, "active_only": {"false"}}
 	for page := 0; page < maxPages; page++ {
 		list, err := c.ListDeployments(ctx, q)
 		if err != nil {
 			return nil, err
 		}
+		if list.WorkspaceID == "" {
+			return nil, fmt.Errorf("mistral: GET /v1/workflows/deployments: response has no workspace_id")
+		}
 		if page == 0 {
 			combined.WorkspaceID = list.WorkspaceID
+		} else if list.WorkspaceID != combined.WorkspaceID {
+			return nil, fmt.Errorf("mistral: GET /v1/workflows/deployments: workspace_id changed across cursor pages")
 		}
 		combined.Deployments = append(combined.Deployments, list.Deployments...)
 		if list.NextCursor == "" {
 			return combined, nil
 		}
-		q = url.Values{"limit": {"100"}, "cursor": {list.NextCursor}}
+		q = url.Values{"limit": {"100"}, "active_only": {"false"}, "cursor": {list.NextCursor}}
 	}
-	return combined, nil
+	return nil, fmt.Errorf("mistral: GET /v1/workflows/deployments: cursor pagination exceeded %d pages; refusing an incomplete deployment list", maxPages)
 }
 
 func firstBool(obj map[string]any, keys ...string) bool {
-	for _, k := range keys {
-		if v, ok := obj[k]; ok {
-			if b, isBool := v.(bool); isBool {
-				return b
+	value, _ := firstBoolPresent(obj, keys...)
+	return value
+}
+
+func firstBoolPresent(obj map[string]any, keys ...string) (bool, bool) {
+	for _, key := range keys {
+		if value, ok := obj[key]; ok {
+			if boolean, isBool := value.(bool); isBool {
+				return boolean, true
 			}
+			// A recognized field with the wrong type is not evidence of
+			// either state. Do not fall through to an alias and accidentally
+			// turn malformed data into a verified value.
+			return false, false
 		}
 	}
-	return false
+	return false, false
+}
+
+func firstNonNegativeInt(obj map[string]any, keys ...string) (int, bool) {
+	for _, key := range keys {
+		value, ok := obj[key]
+		if !ok {
+			continue
+		}
+		switch number := value.(type) {
+		case float64:
+			if number < 0 || number != math.Trunc(number) || number >= float64(^uint(0)>>1) {
+				return 0, false
+			}
+			return int(number), true
+		case int:
+			if number < 0 {
+				return 0, false
+			}
+			return number, true
+		default:
+			return 0, false
+		}
+	}
+	return 0, false
 }

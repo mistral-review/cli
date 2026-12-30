@@ -46,16 +46,37 @@ type fakeMistralSecrets struct {
 	patchStatus     int               // default 200
 	applied         []json.RawMessage // server-side bindings after a PATCH
 	dropOnReadBack  bool              // post-PATCH GET omits one required binding
+
+	listCount                   int
+	listStatus                  int
+	listBody                    string // optional complete list-response override
+	beforeList                  func(call int)
+	deploymentPresent           bool
+	deploymentID                string
+	deploymentWorkspaceID       string
+	deploymentActive            bool
+	deploymentWorkerCount       int
+	deploymentActiveWorkerCount int
+	deploymentStatusObject      bool
+	deploymentStopped           bool
+	deploymentPhase             string
 }
 
-const defaultDeploymentGetBody = `{"name": "mistral-review-worker", "spec": {"secrets": [` +
-	`{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret", "extra": "keep-me"},` +
-	`{"env_var_name": "ANOTHER_VAR", "reference": "secret:workspace:another"}` +
-	`]}}`
+func defaultDeploymentBindings() []json.RawMessage {
+	return []json.RawMessage{
+		json.RawMessage(`{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret", "extra": "keep-me"}`),
+		json.RawMessage(`{"env_var_name": "ANOTHER_VAR", "reference": "secret:workspace:another"}`),
+	}
+}
 
 func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 	t.Helper()
-	f := &fakeMistralSecrets{putStatus: map[string]int{}, putDefault: http.StatusOK, getStatus: http.StatusOK, patchStatus: http.StatusOK}
+	f := &fakeMistralSecrets{
+		putStatus: map[string]int{}, putDefault: http.StatusOK, getStatus: http.StatusOK, patchStatus: http.StatusOK,
+		listStatus: http.StatusOK, deploymentPresent: true, deploymentID: testDeploymentID, deploymentWorkspaceID: testWorkspaceID,
+		deploymentActive: true, deploymentWorkerCount: 1, deploymentActiveWorkerCount: 1,
+		deploymentStatusObject: true, deploymentPhase: "active",
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/secrets/workspaces/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -93,6 +114,7 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `{}`)
 	})
+	mux.HandleFunc("/v1/workflows/deployments", f.serveList)
 	mux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -112,22 +134,23 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 				fmt.Fprint(w, f.getBody)
 				return
 			}
-			if f.applied != nil {
-				items := f.applied
-				if f.dropOnReadBack {
-					filtered := items[:0]
-					for _, raw := range items {
-						if mistralapi.BindingEnvVar(raw) != "TRIGGER_KEYWORD" {
-							filtered = append(filtered, raw)
-						}
-					}
-					items = filtered
-				}
-				out, _ := json.Marshal(items)
-				fmt.Fprintf(w, `{"name": "mistral-review-worker", "spec": {"secrets": %s}}`, out)
-				return
+			items := f.applied
+			if items == nil {
+				items = defaultDeploymentBindings()
 			}
-			fmt.Fprint(w, defaultDeploymentGetBody)
+			if f.dropOnReadBack {
+				filtered := make([]json.RawMessage, 0, len(items))
+				for _, raw := range items {
+					if mistralapi.BindingEnvVar(raw) != "TRIGGER_KEYWORD" {
+						filtered = append(filtered, raw)
+					}
+				}
+				items = filtered
+			}
+			response := f.deploymentViewLocked()
+			response["spec"] = map[string]any{"secrets": items}
+			out, _ := json.Marshal(response)
+			fmt.Fprint(w, string(out))
 		case http.MethodPatch:
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
@@ -157,6 +180,82 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 	return f
 }
 
+func (f *fakeMistralSecrets) serveList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	f.mu.Lock()
+	f.listCount++
+	call := f.listCount
+	hook := f.beforeList
+	f.mu.Unlock()
+	if hook != nil {
+		hook(call)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	status := f.listStatus
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if status != http.StatusOK {
+		w.WriteHeader(status)
+		fmt.Fprint(w, `{"error":"boom"}`)
+		return
+	}
+	if f.listBody != "" {
+		fmt.Fprint(w, f.listBody)
+		return
+	}
+	deployments := []any{}
+	if f.deploymentPresent {
+		deployments = append(deployments, f.deploymentViewLocked())
+	}
+	out, _ := json.Marshal(map[string]any{
+		"deployments":  deployments,
+		"next_cursor":  nil,
+		"workspace_id": f.deploymentWorkspaceID,
+	})
+	fmt.Fprint(w, string(out))
+}
+
+// deploymentViewLocked returns the same synthetic identity and activity from
+// list and detail handlers. Tests can make it incoherent deliberately.
+func (f *fakeMistralSecrets) deploymentViewLocked() map[string]any {
+	phase := f.deploymentPhase
+	if phase == "" {
+		if f.deploymentActive {
+			phase = "active"
+		} else {
+			phase = "inactive"
+		}
+	}
+	var status any = phase
+	if f.deploymentStatusObject {
+		status = map[string]any{"phase": phase, "stopped": f.deploymentStopped}
+	}
+	return map[string]any{
+		"id":                  f.deploymentID,
+		"name":                testDeployment,
+		"workspace_id":        f.deploymentWorkspaceID,
+		"created_at":          "2026-01-01T00:00:00Z",
+		"updated_at":          "2026-01-01T00:00:00Z",
+		"is_active":           f.deploymentActive,
+		"active":              f.deploymentActive,
+		"worker_count":        f.deploymentWorkerCount,
+		"active_worker_count": f.deploymentActiveWorkerCount,
+		"status":              status,
+	}
+}
+
+func (f *fakeMistralSecrets) lists() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCount
+}
+
 func (f *fakeMistralSecrets) puts() []putCall {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -184,6 +283,7 @@ const (
 	testSecretsAPIKey   = "test-mistral-key"
 	testWorkspaceID     = "ws-1"
 	testDeployment      = "mistral-review-worker"
+	testDeploymentID    = "dep-1"
 	testSecretNamespace = "0123456789abcdef0123456789abcdef"
 )
 
@@ -276,6 +376,9 @@ func (h *secretsHarness) newEngine(t *testing.T, answers config.Answers) *Engine
 	st.Resources.BotLogin = "my-app[bot]"
 	st.Resources.TriggerKeyword = "@my-app"
 	st.Resources.DeploymentName = testDeployment
+	st.Resources.DeploymentID = testDeploymentID
+	st.Resources.DeploymentWorkspaceID = testWorkspaceID
+	st.WorkspaceID = testWorkspaceID
 	if h.namespace != "" {
 		st.Config[mistralapi.WorkspaceSecretNamespaceConfigKey] = h.namespace
 	}
@@ -503,9 +606,10 @@ func TestProvisionWorkspaceSecretsHappyPath(t *testing.T) {
 		}
 	}
 
-	// Read-back verification ran (phase-3 GET + post-PATCH GET) and passed.
-	if h.fs.gets() != 2 {
-		t.Errorf("expected 2 GETs (target read + verification), got %d", h.fs.gets())
+	// Read-back verification ran (initial target read, fresh pre-PATCH read,
+	// and post-PATCH verification) and passed.
+	if h.fs.gets() != 3 {
+		t.Errorf("expected 3 GETs (initial target, fresh pre-PATCH, and verification), got %d", h.fs.gets())
 	}
 	rec := loadBindingRecFromStore(t, h.store)
 	if rec == nil {
@@ -569,18 +673,18 @@ func TestProvisionWorkspaceSecretsResumeIsNoOp(t *testing.T) {
 	}
 
 	// (b) Method-level resume (update-style reset): unchanged values need no
-	// PUT or PATCH, but one read-only target GET must prove required bindings
-	// are still present before the method reports nothing to do.
+	// PUT or PATCH, but fresh read-only target checks must prove identity and
+	// required bindings are still present before the method reports no-op.
 	h.resetSecretsStep(t)
 	eng3 := h.newEngine(t, defaultSecretsAnswers())
 	if err := h.runSecretsStep(t, eng3); err != nil {
 		t.Fatalf("method-level resume: %v", err)
 	}
-	if len(h.fs.puts()) != putsBefore || h.fs.gets() != getsBefore+1 || len(h.fs.patches()) != patchesBefore {
+	if len(h.fs.puts()) != putsBefore || h.fs.gets() != getsBefore+2 || len(h.fs.patches()) != patchesBefore {
 		t.Errorf("unchanged resume must be read-only: puts %d->%d gets %d->%d patches %d->%d",
 			putsBefore, len(h.fs.puts()), getsBefore, h.fs.gets(), patchesBefore, len(h.fs.patches()))
 	}
-	if out := h.ui.allOutput(); !strings.Contains(out, "already provisioned and present in the target read-back") {
+	if out := h.ui.allOutput(); !strings.Contains(out, "already provisioned and present in the fresh target read-back") {
 		t.Error("the read-back-confirmed no-op resume was not reported")
 	}
 }

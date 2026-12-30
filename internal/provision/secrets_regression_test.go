@@ -466,7 +466,7 @@ func TestProvisionWorkspaceSecretsBindingTimeoutRequiresReconciliation(t *testin
 
 func TestProvisionWorkspaceSecretsPostPatchGetFailureIsNotVerified(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.getStatusByCall = map[int]int{2: http.StatusInternalServerError}
+	h.fs.getStatusByCall = map[int]int{3: http.StatusInternalServerError}
 	err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
 	if err == nil || !strings.Contains(err.Error(), "post-PATCH read-back failed") || !strings.Contains(err.Error(), "NOT marked verified") {
 		t.Fatalf("expected unreadable post-PATCH verification error, got %v", err)
@@ -496,6 +496,17 @@ func TestProvisionWorkspaceSecretsPostPatchGetFailureIsNotVerified(t *testing.T)
 // ---------------------------------------------------------------------------
 // stepSecrets integration: the real step path (issue #12 wiring)
 // ---------------------------------------------------------------------------
+
+func clearStableIdentity(t *testing.T, h *secretsHarness, eng *Engine) {
+	t.Helper()
+	st := eng.State()
+	st.WorkspaceID = ""
+	st.Resources.DeploymentID = ""
+	st.Resources.DeploymentWorkspaceID = ""
+	if err := h.store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // setWorkspaceID persists a confirmed workspace ID and optional deployment
 // workspace ID into the harness state, simulating what the identity
@@ -556,6 +567,7 @@ func TestStepSecretsFallsBackToManualWhenWorkspaceIDEmpty(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	// WorkspaceID deliberately left empty: legacy name-only install.
+	clearStableIdentity(t, h, eng)
 
 	if err := runStepSecrets(t, h, eng); err != nil {
 		t.Fatalf("stepSecrets legacy fallback: %v", err)
@@ -564,6 +576,12 @@ func TestStepSecretsFallsBackToManualWhenWorkspaceIDEmpty(t *testing.T) {
 	// No automatic PUT may have been sent: the workspace is unverified.
 	if puts := h.fs.puts(); len(puts) != 0 {
 		t.Errorf("legacy fallback sent %d automatic PUTs; the workspace is unverified and must not be guessed", len(puts))
+	}
+	if patches := h.fs.patches(); len(patches) != 0 {
+		t.Errorf("legacy fallback sent %d automatic PATCHes on an unverified target", len(patches))
+	}
+	if gets := h.fs.gets(); gets != 0 {
+		t.Errorf("legacy fallback made %d automatic deployment detail reads; manual confirmation is not identity verification", gets)
 	}
 	// The manual Studio flow was shown instead.
 	if len(h.ui.manuals) == 0 {
