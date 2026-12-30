@@ -40,17 +40,38 @@ func TestResumeCoalescesFiveSkippedStages(t *testing.T) {
 	u.ReportStage(ctx, provision.StepSecrets, StageStarted, "")
 	u.Flush()
 	got := out.String()
-	want := "Resume: skipped 5: Preflight, Config, Release, GitHub App, Deploy"
+	want := "Resuming at Secrets: 5 steps complete"
 	if !strings.Contains(got, want) {
 		t.Errorf("resume line missing %q:\n%s", want, got)
 	}
 	if !strings.Contains(got, "> [6/11] Secrets") {
 		t.Errorf("current stage is not clear:\n%s", got)
 	}
-	if strings.Count(got, "Resume:") != 1 || strings.Contains(got, "SKIP") || strings.Contains(got, "already completed") {
+	if strings.Count(got, "Resuming at") != 1 || strings.Contains(got, "SKIP") || strings.Contains(got, "already completed") {
 		t.Errorf("resume contains duplicate skip rendering:\n%s", got)
 	}
+	// The default summary carries no per-stage inventory.
+	for _, name := range []string{"Preflight", "Config", "Release", "GitHub App", "Deploy"} {
+		if strings.Contains(got, name) {
+			t.Errorf("default resume line inventories skipped stage %q:\n%s", name, got)
+		}
+	}
 	assertPlainLinesFit(t, got, 80)
+
+	// Verbose mode keeps the completed stage names in the same summary.
+	var verboseOut bytes.Buffer
+	verbose := newPlainUI(strings.NewReader(""), &verboseOut)
+	verbose.SetVerbose(true)
+	verbose.SetWidth(120)
+	for _, id := range ids {
+		verbose.ReportStage(ctx, id, StageSkipped, "")
+	}
+	verbose.ReportStage(ctx, provision.StepSecrets, StageStarted, "")
+	verboseGot := verboseOut.String()
+	verboseWant := "Resuming at Secrets: 5 steps complete (Preflight, Config, Release, GitHub App, Deploy)"
+	if !strings.Contains(verboseGot, verboseWant) {
+		t.Errorf("verbose resume inventory missing %q:\n%s", verboseWant, verboseGot)
+	}
 }
 
 func TestFlushTrailingSkippedStages(t *testing.T) {
@@ -60,7 +81,7 @@ func TestFlushTrailingSkippedStages(t *testing.T) {
 		u.ReportStage(context.Background(), id, StageSkipped, "")
 	}
 	u.Flush()
-	if got, want := out.String(), "Resume: all 11 stages already complete\n"; got != want {
+	if got, want := out.String(), "All 11 steps already complete\n"; got != want {
 		t.Errorf("trailing flush = %q, want %q", got, want)
 	}
 }
@@ -73,19 +94,23 @@ func TestCompactBriefingWidthAndVerboseDetail(t *testing.T) {
 			u.SetWidth(width)
 			u.SetupBriefing("terminal", "https://console.mistral.ai/api-keys")
 			got := out.String()
-			for _, want := range []string{"Mistral Review", "Mode:", "Key:", "Billing:", "Auth:", "Details: --verbose or mistral-review help"} {
+			for _, want := range []string{"Mistral Review", "Setup - terminal (browser only for GitHub/Studio)", "Billing:"} {
 				if !strings.Contains(got, want) {
 					t.Errorf("briefing missing %q:\n%s", want, got)
 				}
 			}
-			if strings.Contains(got, "Two authentications are involved") {
-				t.Errorf("default briefing contains the old long wall:\n%s", got)
+			// The mode lives in the subtitle only; the key line belongs to the
+			// cli's key step; auth detail and help pointers are verbose-only.
+			for _, unwanted := range []string{"Mode:", "Key:", "Auth:", "Details:", "Two authentications are involved"} {
+				if strings.Contains(got, unwanted) {
+					t.Errorf("default briefing retained boilerplate %q:\n%s", unwanted, got)
+				}
 			}
 			if strings.Contains(got, "\x1b") {
 				t.Errorf("plain briefing contains ANSI: %q", got)
 			}
-			if lines := strings.Count(got, "\n"); lines > 12 {
-				t.Errorf("briefing has %d lines, want at most 12:\n%s", lines, got)
+			if lines := strings.Count(got, "\n"); lines > 8 {
+				t.Errorf("briefing has %d lines, want at most 8:\n%s", lines, got)
 			}
 			assertPlainLinesFit(t, got, width)
 		})
@@ -96,7 +121,7 @@ func TestCompactBriefingWidthAndVerboseDetail(t *testing.T) {
 	u.SetVerbose(true)
 	u.SetupBriefing("terminal", "https://console.mistral.ai/api-keys")
 	got := out.String()
-	for _, want := range []string{"Two authentications are involved", "GitHub App authentication", "managed Mistral runtime", "runtime identity", "https://console.mistral.ai/api-keys"} {
+	for _, want := range []string{"Two authentications are involved", "GitHub App authentication", "managed Mistral runtime", "runtime identity", "same workspace", "https://console.mistral.ai/api-keys"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("verbose briefing missing detail %q:\n%s", want, got)
 		}
@@ -222,7 +247,7 @@ func TestNoColorAndAccessibleRendering(t *testing.T) {
 			if strings.Contains(got, "\x1b") || strings.ContainsAny(got, "█▀▄→") {
 				t.Errorf("NO_COLOR/accessible rendering emitted decorative ANSI/Unicode: %q", got)
 			}
-			for _, want := range []string{"Setup - terminal", "Resume: skipped 1: Preflight", "> [6/11] Secrets"} {
+			for _, want := range []string{"Setup - terminal", "Resuming at Secrets: 1 step complete", "> [6/11] Secrets"} {
 				if !strings.Contains(got, want) {
 					t.Errorf("accessible rendering missing %q:\n%s", want, got)
 				}
@@ -254,6 +279,82 @@ func TestPixelMarkPlainFallbackAndWarmPalette(t *testing.T) {
 		if !strings.Contains(coloredMark, want) {
 			t.Errorf("colored mark missing original warm RGB %s: %q", want, coloredMark)
 		}
+	}
+}
+
+// TestBrandAlignsTitleAndSubtitle verifies the pixel-mark rows are padded to
+// one visible width so the title and subtitle start in the same column, in
+// both the ASCII fallback and the colored half-block rendering.
+func TestBrandAlignsTitleAndSubtitle(t *testing.T) {
+	check := func(t *testing.T, out string) {
+		t.Helper()
+		lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+		if len(lines) < 4 {
+			t.Fatalf("brand has %d lines, want 4:\n%s", len(lines), out)
+		}
+		titleAt := strings.Index(lines[0], "Mistral Review")
+		subtitleAt := strings.Index(lines[1], "Setup")
+		if titleAt < 0 || subtitleAt < 0 {
+			t.Fatalf("title or subtitle missing:\n%s", out)
+		}
+		titleCol := ansi.StringWidth(lines[0][:titleAt])
+		subtitleCol := ansi.StringWidth(lines[1][:subtitleAt])
+		if titleCol != subtitleCol {
+			t.Errorf("title column %d != subtitle column %d:\n%s", titleCol, subtitleCol, out)
+		}
+	}
+
+	t.Run("plain", func(t *testing.T) {
+		var out bytes.Buffer
+		u := newPlainUI(strings.NewReader(""), &out)
+		u.SetupBriefing("terminal", "https://console.mistral.ai/api-keys")
+		check(t, out.String())
+	})
+
+	t.Run("colored", func(t *testing.T) {
+		oldProfile := lipgloss.ColorProfile()
+		lipgloss.SetColorProfile(termenv.TrueColor)
+		defer lipgloss.SetColorProfile(oldProfile)
+		var out bytes.Buffer
+		u := newPlainUI(strings.NewReader(""), &out)
+		u.mode = ModeInteractive
+		u.color = true
+		u.SetupBriefing("terminal", "https://console.mistral.ai/api-keys")
+		check(t, out.String())
+	})
+}
+
+// TestShowKeepsActionableGuidanceVisible verifies the default transcript never
+// suppresses a message because of its length or line count: a multi-line
+// registration URL, an overlong single line and a routine-looking line that
+// carries a warning all remain visible.
+func TestShowKeepsActionableGuidanceVisible(t *testing.T) {
+	var out bytes.Buffer
+	u := newPlainUI(strings.NewReader(""), &out)
+	u.SetWidth(80)
+	ctx := context.Background()
+	u.Show(ctx, "Instructions:\n  1. Open the registration page: https://example.example/register?id=abcdef0123456789\n  2. Review the manifest and click Create.")
+	u.Show(ctx, strings.Repeat("ordinary guidance ", 20))
+	u.Show(ctx, "tool mistral: MISSING - install the Mistral CLI and rerun")
+	got := out.String()
+	for _, want := range []string{
+		"https://example.example/register?id=abcdef0123456789",
+		"Review the manifest and click Create.",
+		"ordinary guidance",
+		"MISSING - install the Mistral CLI",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("actionable guidance hidden, missing %q:\n%s", want, got)
+		}
+	}
+	assertPlainLinesFit(t, got, 80)
+
+	// Known routine narration without any warning stays condensed.
+	var routine bytes.Buffer
+	ru := newPlainUI(strings.NewReader(""), &routine)
+	ru.Show(ctx, "Checking required tools and authenticated sessions (read-only).")
+	if strings.Contains(routine.String(), "Checking required tools") {
+		t.Errorf("routine narration was not compacted:\n%s", routine.String())
 	}
 }
 

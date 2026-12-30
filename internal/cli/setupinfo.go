@@ -46,7 +46,7 @@ func ensureProvisioningKey(ctx context.Context, ui *terminalui.UI, stdout, stder
 		return func() {}, nil
 	}
 
-	ui.PrintField("Key", "temporary MISTRAL_API_KEY required; create one at "+keyCreationURL)
+	ui.PrintField("Key", "create one at "+keyCreationURL+"; memory only, never stored or logged")
 	if ui.Verbose() {
 		ui.PrintMuted("Use a key for the target workspace with permission to manage webhooks, triggers, deployment bindings and workspace secrets. A Mistral CLI login session alone may not provide this key.")
 	}
@@ -66,7 +66,6 @@ func ensureProvisioningKey(ctx context.Context, ui *terminalui.UI, stdout, stder
 	if err := os.Setenv("MISTRAL_API_KEY", key); err != nil {
 		return nil, fmt.Errorf("could not hold the key in memory: %w", err)
 	}
-	ui.PrintField("Key", "received; process memory only, cleared on exit; never written to disk or logs")
 	return func() { os.Unsetenv("MISTRAL_API_KEY") }, nil
 }
 
@@ -86,5 +85,5 @@ func printKeyFootnotesWithUI(ui *terminalui.UI, verbose bool) {
 		ui.PrintMuted("GitHub App authentication (worker -> GitHub) and the managed Mistral runtime identity (worker -> Mistral models) are separate from this key; later management commands may require a new key. Runtime usage can still be billed to the workspace.")
 		return
 	}
-	ui.PrintField("Key", "process-only; GitHub App authentication and managed runtime auth are separate; unset MISTRAL_API_KEY when done")
+	ui.PrintField("Key", "memory only; unset MISTRAL_API_KEY when done")
 }

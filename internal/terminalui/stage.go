@@ -35,8 +35,8 @@ var defaultStageNames = map[string]string{
 	provision.StepVerify:    "Verify",
 }
 
-// shortStageNames keeps the aggregate resume line useful at 80 columns. The
-// full names remain in stage headers and in verbose logs.
+// shortStageNames keeps the verbose resume inventory compact. The default
+// resume summary carries no per-stage names at all.
 var shortStageNames = map[string]string{
 	provision.StepPreflight: "Preflight",
 	provision.StepConfig:    "Config",
@@ -98,7 +98,7 @@ func (t *stageTracker) active() string {
 func (t *stageTracker) flush() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.flushSkippedLocked()
+	t.flushSkippedLocked("")
 }
 
 // report renders one stage transition.
@@ -119,7 +119,12 @@ func (t *stageTracker) report(id, status, detail string) {
 	}
 
 	// A new active stage is the natural boundary for the resume summary.
-	t.flushSkippedLocked()
+	// The upcoming stage name lets the summary say where the run resumes.
+	upcoming := ""
+	if status == StageStarted {
+		upcoming = name
+	}
+	t.flushSkippedLocked(upcoming)
 	idx := -1
 	for i, s := range t.steps {
 		if s == id {
@@ -179,24 +184,34 @@ func (t *stageTracker) report(id, status, detail string) {
 }
 
 // flushSkippedLocked writes at most one default line and clears the buffer.
-// The caller holds t.mu. Short names make the common five-stage resume fit at
-// 80 columns; fitLine protects narrower terminals from wrapping.
-func (t *stageTracker) flushSkippedLocked() {
+// The caller holds t.mu. upcoming is the display name of the stage about to
+// start, or "" once the engine has returned. The default line is one short
+// resume summary with no per-stage inventory; verbose mode appends the
+// completed stage names. fitLine protects narrow terminals from wrapping.
+func (t *stageTracker) flushSkippedLocked(upcoming string) {
 	if len(t.skipped) == 0 {
 		return
 	}
-	prefix := "Skipped"
-	if !t.seenActive {
-		prefix = "Resume"
+	count := fmt.Sprintf("%d steps", len(t.skipped))
+	if len(t.skipped) == 1 {
+		count = "1 step"
 	}
 	separator := ": "
 	if t.u.decorative() {
 		separator = " · "
 	}
 	var line string
-	if len(t.steps) > 0 && len(t.skipped) == len(t.steps) {
-		line = fmt.Sprintf("%s%sall %d stages already complete", prefix, separator, len(t.steps))
-	} else {
+	switch {
+	case upcoming != "" && !t.seenActive:
+		line = "Resuming at " + upcoming + separator + count + " complete"
+	case len(t.steps) > 0 && len(t.skipped) == len(t.steps):
+		line = "All " + count + " already complete"
+	default:
+		line = count + " already complete"
+	}
+	if t.u.verbose {
+		// Verbose users explicitly asked for detail: append the completed
+		// stage names and allow the line to wrap instead of truncating.
 		names := make([]string, 0, len(t.skipped))
 		for _, id := range t.skipped {
 			name := shortStageNames[id]
@@ -205,15 +220,7 @@ func (t *stageTracker) flushSkippedLocked() {
 			}
 			names = append(names, name)
 		}
-		if t.seenActive {
-			line = fmt.Sprintf("%s%s%d completed: %s", prefix, separator, len(names), strings.Join(names, ", "))
-		} else {
-			line = fmt.Sprintf("%s%sskipped %d: %s", prefix, separator, len(names), strings.Join(names, ", "))
-		}
-	}
-	if t.u.verbose {
-		// Verbose users explicitly asked for detail; allow the full names to
-		// wrap instead of truncating them.
+		line += " (" + strings.Join(names, ", ") + ")"
 		t.u.writeText(line, "", colorMuted, false)
 	} else {
 		fmt.Fprintln(t.u.out, t.u.paint(t.u.fitLine(line), colorMuted, false))

@@ -196,10 +196,9 @@ func TestRunSetupBriefingAndStages(t *testing.T) {
 	for _, want := range []string{
 		"Mistral Review",
 		"Setup - terminal",
-		"Mode:",
 		"Key:",
 		"Billing:",
-		"process-only",
+		"memory only",
 		"MISTRAL_API_KEY is set",
 		"[1/11] Preflight",
 		"Confirm the deployment target",

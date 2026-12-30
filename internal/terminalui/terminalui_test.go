@@ -364,7 +364,7 @@ func TestStageTrackerRendering(t *testing.T) {
 		"OK   Preflight (1.5s)",
 		"[2/11] Configuration",
 		"ERROR Configuration (2.0s)",
-		"Skipped: 1 completed: Release",
+		"1 step already complete",
 		"[5/11] Deployment",
 		"STOP  Deployment (0.0s) - interrupted; rerun the command to resume",
 	} {
@@ -476,7 +476,7 @@ func TestTranscriptNormalFlow(t *testing.T) {
 		"> [2/11] Configuration",
 		"GitHub owner login (user or organization name)",
 		"OK   Configuration (0.3s)",
-		"Skipped: 1 completed: Release",
+		"1 step already complete",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("transcript missing %q:\n%s", want, got)

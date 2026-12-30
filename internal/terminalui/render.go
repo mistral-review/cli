@@ -120,9 +120,28 @@ func (u *UI) pixelMark() []string {
 	return rows
 }
 
+// modeSubtitle states the interaction mode once, in the brand subtitle, with
+// its actionable consequence; the briefing never repeats it as a field.
+func modeSubtitle(uiMode string) string {
+	if uiMode == "web" {
+		return "web (loopback wizard; terminal: --ui terminal)"
+	}
+	return uiMode + " (browser only for GitHub/Studio)"
+}
+
+// printBrand renders the four-line pixel mark beside the product title and
+// the command subtitle. Every mark row that carries text is padded to the
+// same visible width, so the title and subtitle start in the same column
+// whatever the row's ink.
 func (u *UI) printBrand(command, uiMode string) {
 	mark := u.pixelMark()
-	subtitle := command + " " + u.symbol("·", "-") + " " + uiMode
+	markWidth := 0
+	for _, row := range mark {
+		if w := ansi.StringWidth(row); w > markWidth {
+			markWidth = w
+		}
+	}
+	subtitle := command + " " + u.symbol("·", "-") + " " + modeSubtitle(uiMode)
 	titles := []string{
 		u.paint("Mistral Review", colorAmber, true),
 		u.paint(subtitle, colorText, false),
@@ -134,13 +153,15 @@ func (u *UI) printBrand(command, uiMode string) {
 			fmt.Fprintln(u.out, line)
 			continue
 		}
-		fmt.Fprintf(u.out, "%s  %s\n", line, titles[i])
+		padding := strings.Repeat(" ", markWidth-ansi.StringWidth(line))
+		fmt.Fprintf(u.out, "%s%s  %s\n", line, padding, titles[i])
 	}
 }
 
-// SetupBriefing prints the compact, terminal-first setup introduction. Full
-// authentication and key-lifetime detail is intentionally available only in
-// verbose mode; the safety facts remain visible in the short default lines.
+// SetupBriefing prints the compact, terminal-first setup introduction. The
+// mode lives in the brand subtitle, the key source and lifetime are reported
+// by the cli's key step, and full authentication detail is intentionally
+// available only in verbose mode; the billing fact stays visible by default.
 func (u *UI) SetupBriefing(uiMode, keyURL string) {
 	u.commandBriefing("Setup", uiMode, keyURL)
 }
@@ -152,22 +173,14 @@ func (u *UI) UpdateBriefing(uiMode, keyURL string) {
 
 func (u *UI) commandBriefing(command, uiMode, keyURL string) {
 	u.printBrand(command, uiMode)
-	modeValue := "terminal; browser only for GitHub/Studio"
-	if uiMode == "web" {
-		modeValue = "web; loopback wizard (terminal: --ui terminal)"
-	}
-	u.PrintField("Mode", modeValue)
-	u.PrintField("Key", "MISTRAL_API_KEY via env or hidden prompt; memory only, never stored/logged")
 	u.PrintField("Billing", "workspace usage is billed; mention-only default, auto PR reviews opt-in")
-	u.PrintField("Auth", "CLI + key must share a workspace; runtime auth separate")
-	if u.verbose {
-		u.PrintField("Key URL", keyURL)
-		u.PrintMuted("Two authentications are involved: the Mistral CLI login selects the organization/workspace and runs mistral apps deploy; the temporary provisioning API key authorizes management calls.")
-		u.PrintMuted("Runtime credentials are separate: GitHub App authentication authenticates worker -> GitHub calls; the managed Mistral runtime uses the workspace runtime identity for worker -> Mistral model calls, not the provisioning key.")
-		u.PrintMuted("Key lifetime: the provisioning key is held only in this process, never written to state, credentials, logs or the deployed environment; later management commands may require a new key.")
+	if !u.verbose {
 		return
 	}
-	u.PrintMuted("Details: --verbose or mistral-review help")
+	u.PrintField("Key URL", keyURL)
+	u.PrintMuted("Two authentications are involved: the Mistral CLI login selects the organization/workspace and runs mistral apps deploy; the temporary provisioning API key authorizes management calls. Both must target the same workspace.")
+	u.PrintMuted("Runtime credentials are separate: GitHub App authentication authenticates worker -> GitHub calls; the managed Mistral runtime uses the workspace runtime identity for worker -> Mistral model calls, not the provisioning key.")
+	u.PrintMuted("Key lifetime: the provisioning key is held only in this process, never written to state, credentials, logs or the deployed environment; later management commands may require a new key.")
 }
 
 // PrintField writes one aligned, width-aware label/value line. It is exported
@@ -426,18 +439,6 @@ func hasStrongWarning(lower string) bool {
 	return false
 }
 
-func hasSafetyLanguage(lower string) bool {
-	for _, marker := range []string{
-		"must", "required", "confirm", "verify", "mandatory", "only", "role", "experimental",
-		"unable", "duplicate", "second", "global authorization", "refuse", "warning", "error",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return hasStrongWarning(lower)
-}
-
 func messageTooLong(message string, limit int) bool {
 	for _, line := range strings.Split(message, "\n") {
 		if ansi.StringWidth(strings.TrimSpace(line)) > limit {
@@ -485,25 +486,15 @@ func (u *UI) showCompactDuplicate(message string) bool {
 	return true
 }
 
-// showByDefault is deliberately conservative around safety language. Routine
-// narration is hidden unless verbose, but warnings, failed checks, ambiguous
-// remote outcomes, credential handling, billing and explicit confirmations
-// remain visible.
+// showByDefault hides only known routine narration that duplicates the stage
+// headers, the compact briefing or a following decision; an explicit warning
+// overrides that list. Everything else is shown in full — safety
+// instructions, decisions, multi-line guidance and long lines such as
+// registration URLs. Suppressing arbitrary messages by length or line count
+// can hide actionable guidance, so it is deliberately never done here.
 func (u *UI) showByDefault(message string) bool {
 	lower := strings.ToLower(strings.TrimSpace(message))
-	if hasStrongWarning(lower) {
-		return true
-	}
-	if hasRoutineShowPrefix(lower) {
-		return false
-	}
-	if hasSafetyLanguage(lower) {
-		return true
-	}
-	if strings.Contains(message, "\n") {
-		return false
-	}
-	return !messageTooLong(message, 180)
+	return !hasRoutineShowPrefix(lower) || hasStrongWarning(lower)
 }
 
 func (u *UI) messageColor(message string) string {

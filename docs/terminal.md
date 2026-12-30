@@ -38,12 +38,20 @@ current prompt through the setup context; rerun the same command to resume.
 
 The default transcript is intentionally compact. It shows the original pixel
 Mistral Review mark (warm amber/orange in interactive color mode, ASCII in
-plain/accessible/NO_COLOR modes), four short setup facts (mode, key handling,
-billing and authentication), the current stage and the actual decision. Routine
-engine narration is omitted rather than repeated. Explicit warnings, safety
-instructions, mandatory confirmations and recovery text remain visible;
-repeated rights/authentication/allowlist paragraphs collapse to one short
-reminder per topic.
+plain/accessible/NO_COLOR modes) as four lines whose rows are padded to one
+visible width, so the product title and the command subtitle start in the same
+column. The subtitle states the interaction mode once, with its consequence
+(for example `Setup - terminal (browser only for GitHub/Studio)`); the briefing
+does not repeat it as a field. The key step then prints one short line naming
+the key source and its memory-only lifetime, and one billing line warns that
+workspace usage is billed with mention-only reviews by default and automatic
+pull-request reviews opt-in. Authentication and key-lifetime detail is
+verbose-only. Only known routine engine narration is omitted rather than
+repeated: messages are never suppressed because of their length or line count,
+so multi-line guidance and copyable registration URLs always remain visible.
+Explicit warnings, safety instructions, mandatory confirmations and recovery
+text remain visible; repeated rights/authentication/allowlist paragraphs
+collapse to one short reminder per topic.
 
 `--verbose` restores the full narration and key/authentication help and
 forwards additional engine diagnostics to stderr. Use it only when the extra
@@ -71,8 +79,11 @@ Webhook, Trigger, Hook URL, Install, Verify
 Update uses the subset `Preflight`, `Release`, `Deployment`, `Secrets`,
 `Verify`. Terminal stage markers are `OK`, `ERROR` and `STOP` (interrupted),
 with elapsed time when available. Completed stages are buffered and rendered
-as one aggregate `Resume`/`Skipped` line before the next active stage or at run
-end; the default transcript does not print one `SKIP` line per stage. Interactive
+as one aggregate resume summary — for example `Resuming at Secrets: 5 steps
+complete`, or `All 11 steps already complete` when nothing remains — before
+the next active stage or at run end. The default summary names no completed
+stage individually; `--verbose` appends the completed stage names. The default
+transcript does not print one `SKIP` line per stage. Interactive
 mode uses warm amber current-stage headers and quiet green/red status markers;
 plain and accessible modes retain ASCII markers.
 
@@ -80,13 +91,12 @@ These transcripts are synthetic examples, not promises about live output or
 timing:
 
 ```text
-||##  Mistral Review
-||#####  Setup - terminal
-Mode:    terminal; browser only for GitHub/Studio
-Key:     MISTRAL_API_KEY via env or hidden prompt; memory only, never stored/logged
+||##      Mistral Review
+||#####   Setup - terminal (browser only for GitHub/Studio)
+||######
+||
 Billing: workspace usage is billed; mention-only default, auto PR reviews opt-in
-Auth:    CLI + key must share a workspace; runtime auth separate
-Details: --verbose or mistral-review help
+Key:     MISTRAL_API_KEY is set; value never displayed; memory only
 
 > [1/11] Preflight
   Confirm the deployment target: organization "Example Org", workspace "Example Workspace". [y/N]
@@ -103,7 +113,7 @@ Rerun `mistral-review setup` to resume; completed stages skip, ambiguous steps a
 
 ```text
 Key:     MISTRAL_API_KEY is set; value never displayed; memory only
-Resume: skipped 5: Preflight, Config, Release, GitHub App, Deploy
+Resuming at Secrets: 5 steps complete
 
 > [6/11] Secrets
   Confirm the exact workspace secret names before any write. [y/N]
@@ -235,8 +245,11 @@ Unit and simulated tests cover plain/accessible prompting, hidden-input
 refusal on non-TTY input, cancellation, stage rendering, redaction and resume
 behavior. Terminal regressions also cover five-stage resume coalescing,
 trailing flushes, 80/120-column wrapping, copyable URL/flag preservation,
-manual blank/duplicate removal, warning and confirmation visibility, warm
-pixel-mark colors, and wrapped-error deduplication. The hidden-input path is additionally exercised against real
+manual blank/duplicate removal, warning and confirmation visibility, aligned
+brand title/subtitle columns in plain and colored rendering, visibility of
+multi-line and overlong actionable guidance, warm pixel-mark colors, and
+wrapped-error deduplication. The hidden-input path is additionally exercised
+against real
 pseudo-terminals (PTYs) on macOS and Linux: echo state during and after the
 read, echo restoration on cancellation, absence of a stale reader afterwards,
 the `TERM=dumb` and redirected-stdout prompt paths, and a masked interactive
