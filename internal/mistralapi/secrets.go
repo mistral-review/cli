@@ -20,8 +20,12 @@
 package mistralapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -77,6 +81,50 @@ func ValidateWorkspaceID(id string) error {
 	return nil
 }
 
+// WorkspaceSecretWriteError describes a failed PUT without exposing the
+// request value or response body. StatusCode is zero when no HTTP status was
+// received. OutcomeUnknown reports whether the caller must reconcile before
+// retrying: explicit 4xx rejections (except 408 and 429) are definite, while
+// transport failures, timeouts and 5xx responses may have applied the write.
+type WorkspaceSecretWriteError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *WorkspaceSecretWriteError) Error() string {
+	if e == nil || e.Err == nil {
+		return "mistral: workspace secret write failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *WorkspaceSecretWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// OutcomeUnknown reports whether retrying could duplicate or rotate a write
+// whose result the caller cannot prove.
+func (e *WorkspaceSecretWriteError) OutcomeUnknown() bool {
+	if e == nil {
+		return true
+	}
+	return e.StatusCode == 0 || e.StatusCode == http.StatusRequestTimeout ||
+		e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+}
+
+// WorkspaceSecretWriteOutcomeUnknown classifies an error returned by
+// PutWorkspaceSecret. Unknown error types fail closed as uncertain.
+func WorkspaceSecretWriteOutcomeUnknown(err error) bool {
+	var writeErr *WorkspaceSecretWriteError
+	if errors.As(err, &writeErr) {
+		return writeErr.OutcomeUnknown()
+	}
+	return true
+}
+
 // PutWorkspaceSecret creates the workspace secret or sets a new version of
 // it: PUT /v1/secrets/workspaces/{workspaceID}/{name} with the JSON body
 // {"value": value}, as documented in "Store the registry credentials" at
@@ -84,7 +132,7 @@ func ValidateWorkspaceID(id string) error {
 //
 // The value travels only inside the JSON request body over HTTPS. It never
 // appears in the URL, in error messages or in logs, and error response
-// bodies are withheld by do because they may echo secret values back.
+// bodies are withheld because they may echo secret values back.
 // Multiline values (e.g. a PEM private key) are preserved by JSON encoding.
 // Setting a value on an existing name creates a new version upstream; the
 // caller is responsible for the collision gates (see the provision package).
@@ -101,6 +149,42 @@ func (c *Client) PutWorkspaceSecret(ctx context.Context, workspaceID, name, valu
 	if len(value) > MaxWorkspaceSecretValueBytes {
 		return fmt.Errorf("mistral: value for workspace secret %q exceeds the documented %d byte limit (%d bytes)", name, MaxWorkspaceSecretValueBytes, len(value))
 	}
+	if c.APIKey == "" {
+		return fmt.Errorf("mistral: MISTRAL_API_KEY is not set")
+	}
 	path := "/v1/secrets/workspaces/" + url.PathEscape(workspaceID) + "/" + url.PathEscape(name)
-	return c.do(ctx, http.MethodPut, path, map[string]any{"value": value}, nil)
+	payload, err := json.Marshal(map[string]any{"value": value})
+	if err != nil {
+		return fmt.Errorf("mistral: encode workspace secret %q: %w", name, err)
+	}
+	base := c.BaseURL
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	client := c.HTTP
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(base, "/")+path, bytes.NewReader(payload))
+	if err != nil {
+		return &WorkspaceSecretWriteError{Err: fmt.Errorf("mistral: PUT %s: %w", path, err)}
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return &WorkspaceSecretWriteError{Err: fmt.Errorf("mistral: PUT %s: %w", path, err)}
+	}
+	defer resp.Body.Close()
+	// The response schema is unused and the body may echo the value. Drain a
+	// bounded amount for connection reuse, but never include it in errors.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 400 {
+		return &WorkspaceSecretWriteError{
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("mistral: PUT %s failed: status %d (response body withheld: it may contain secrets)", path, resp.StatusCode),
+		}
+	}
+	return nil
 }

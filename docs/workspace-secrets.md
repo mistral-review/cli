@@ -1,212 +1,249 @@
 # Workspace secrets — automatic provisioning (issue #12)
 
-This document describes the automatic workspace-secret provisioning implemented
-in `internal/mistralapi/secrets.go` and `internal/provision/secrets.go`, the
-verified API contract it relies on, its safety model, and the exact integration
-changes required in files owned by other workstreams (`provision.go`,
-`state.go`, web UI, README).
+This document describes the implementation in `internal/mistralapi/secrets*.go`
+and `internal/provision/secrets*.go`, its safety model, and the integration
+work still owned by other workstreams (`provision.go`, `state.go`, doctor,
+uninstall, web UI and documentation).
 
-## Verified official contract
+## Documented API contract and verification limits
 
-Checked against the official Mistral documentation (fetched from
-docs.mistral.ai while implementing this):
+Issue #12 and the original implementation recorded the following official
+Mistral documentation. This review did not call a live workspace or revalidate
+these endpoints against cloud infrastructure.
 
-| Interface | Status | Source |
+| Interface | Contract used here | Source |
 | --- | --- | --- |
-| `PUT /v1/secrets/workspaces/{workspace_id}/{name}`, Bearer auth, JSON body `{"value": "<secret>"}` | **Documented and implemented** (`Client.PutWorkspaceSecret`) | "Store the registry credentials", https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths (exact `curl -X PUT "https://api.mistral.ai/v1/secrets/workspaces/$WORKSPACE_ID/my-registry"` example) |
-| Secret limits: names ≤ 256 chars (letters, digits, `-`, `_`; normalized to lowercase upstream; unique per workspace), values ≤ 64 KiB, descriptions ≤ 512 bytes | **Documented; enforced fail-closed** (`ValidateWorkspaceSecretName`, value checks) | https://docs.mistral.ai/studio/secrets ("Before you begin", "Create a secret") |
-| Writing requires the **Developer** workspace role (included in Workspace Contributor/Admin) | **Documented**; a 403 surfaces an explicit remedy naming the role | https://docs.mistral.ai/studio/secrets |
-| Values are **write-only**: masked after write, not readable back through the console; only authorized workloads read them via the API, audited | **Documented**; the CLI never attempts to read values back | https://docs.mistral.ai/studio/secrets ("Secret values are write-only") |
-| Setting a new value creates a **new version**; `secret:workspace:<name>` resolves the **latest** version; a running workload keeps the value it started with until restarted | **Documented**; drives the resume model and the restart notice | https://docs.mistral.ai/studio/secrets ("Manage secrets", "Reference secrets from deployments", "Rotate a secret") |
-| Workspace identity: `GET /v1/users/me`, `GET /v1/users/me/workspaces`, `GET /v1/whoami` | **Documented**; used by the caller to resolve the stable `workspaceID` (issue #11), not by this code | https://docs.mistral.ai/api/endpoint/beta/users |
-| `POST /v1/workflows/deployments/{name}/restart` | **Documented** on the deploy-paths page, but its semantics for archive/`--from-disk` deployments are unverified → **deliberately not called automatically** | https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths |
-| Any REST endpoint to **list** workspace secrets or read a secret **value/metadata** back | **NOT documented anywhere** (checked the API reference navigation, the secrets guide, the deploy-paths page, and web search) → **not implemented, not invented** | — |
+| `PUT /v1/secrets/workspaces/{workspace_id}/{name}` | Bearer auth, JSON body `{"value":"<secret>"}`; implemented by `Client.PutWorkspaceSecret` | https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths#store-the-registry-credentials |
+| Secret limits | Names up to 256 characters using letters, digits, `-` and `_`; values up to 64 KiB; names are normalized upstream, so this CLI requires already-lowercase names | https://docs.mistral.ai/studio/secrets |
+| Write permission | Developer workspace role; a definite 403 returns an explicit role remedy | https://docs.mistral.ai/studio/secrets |
+| Values | Write-only; the CLI never reads a value back | https://docs.mistral.ai/studio/secrets |
+| New versions | Setting an existing name creates a new version; a running workload keeps its started value until restart | https://docs.mistral.ai/studio/secrets |
+| Workspace identity | The caller passes the confirmed common `state.State.WorkspaceID`; the identity workstream resolves it from the deployments API's top-level `workspace_id` and matching deploy/CLI target, never from a display name | https://docs.mistral.ai/api/endpoint/workflows/deployments |
+| Deployment GET/PATCH | Used best-effort for read-merge-write and read-back; failure or an unreadable shape blocks replacing PATCHes | Existing CLI contract; not revalidated live in this review |
+| Secret list/read metadata endpoints | No documented endpoint was identified; none is invented | — |
+| Automatic restart/delete | Not implemented | — |
 
-Consequence of the missing list/read endpoint: the CLI **cannot verify remotely
-whether a secret name already exists** or what value it holds. Collision safety
-therefore rests entirely on the local per-operation metadata, the installation
-namespace, and explicit confirmation gates — never on invented reads.
+Because secret names cannot be listed or read through the documented API, a
+random namespace prevents cross-install collisions by construction but cannot
+prove that a name is absent. Confirmation gates and persisted ownership remain
+necessary.
 
-## What gets provisioned
+## Per-install namespace
 
-`Engine.provisionWorkspaceSecrets(ctx, workspaceID)` writes one workspace
-secret per entry of `Answers.RequiredBindings(botLogin, keyword)` — the two
-GitHub App credentials (`GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY`, the latter
-byte-faithful multiline PEM via JSON encoding) plus one secret per non-default
-worker setting from `Answers.WorkerEnv` (always including the fail-closed
-`ALLOWED_REPOSITORIES` / `ALLOWED_TRIGGER_AUTHORS`). It then applies the
-`spec.secrets` bindings on the recorded deployment with a read-merge-write
-`PATCH` that preserves unrelated existing bindings (unknown fields included)
-and verifies the result by read-back whenever the best-effort GET allows it.
+Every new installation generates 128 bits from `crypto/rand`, encoded as 32
+lowercase hex characters. The token is persisted as:
 
-Never written as workspace secrets (guarded in `desiredWorkspaceSecrets`,
-tested end-to-end): the temporary **Mistral provisioning key**
-(`MISTRAL_API_KEY`), the GitHub App **webhook signing secret** (used only by
-GitHub and the Mistral webhook) and the App **client secret**.
+```text
+State.Config["workspaceSecretNamespace"]
+```
 
-## Safety model
+The save must succeed before any secret PUT or deployment PATCH. A later
+refusal can leave the namespace persisted; the namespace alone is not ownership
+and no remote resource is claimed by generating it.
 
-- **Namespace.** Every provisioned name carries the `mistral-review-` prefix
-  (`config.SecretName`); names outside the namespace, outside the documented
-  charset/length, or duplicated across env vars are refused before any remote
-  call. Names must already be lowercase (upstream normalizes silently, which
-  would make the written name differ from the referenced one).
-- **Typed per-operation metadata.** Each successful write is recorded
-  individually and immediately (`WorkspaceSecretOperation`: env var, secret
-  name, kind `created`/`updated`, workspace ID, one-way SHA-256 fingerprint of
-  the value, timestamp, attempt, note) — never the value itself. Binding
-  applications are recorded separately (`WorkspaceSecretBindingRecord` with a
-  fingerprint of the canonical required-binding list and a `Verified` flag).
-- **Resume / restart / ambiguity.**
-  - Recorded name + matching value fingerprint + same workspace → **skipped,
-    zero remote calls** (a fully provisioned, unchanged rerun performs no
-    remote call at all).
-  - Recorded name + different desired value → the installer owns the name;
-    the update still requires an **explicit confirmation** (never a silent
-    credential rotation) and is recorded as `updated`.
-  - Unrecorded name → remote existence is unknowable; the write happens only
-    behind an **explicit informed confirmation** that names every secret and
-    explains the new-version/overwrite semantics. Refusal stops the run with a
-    concrete remedy (Studio > Secrets Manager) and writes nothing.
-  - A previous attempt that ended ambiguously (failed/interrupted after the
-    persisted remote-call marker) shows an ambiguity notice on resume; the
-    per-name rules above then apply uniformly. A write that succeeded but
-    whose metadata could not be persisted stops the run immediately with an
-    "outcome ambiguous — reconcile" error.
-  - Corrupted metadata fails **closed** (treated as an error, never as
-    "no record"), so gates cannot be bypassed by a damaged state file.
-- **Target safety.** The recorded deployment is read (read-only GET) before
-  any write; a name mismatch stops everything ("incoherent target"). If the
-  GET fails or returns no well-formed `spec.secrets` list, values are still
-  provisioned (they are workspace-scoped) but **no replacing PATCH is sent** —
-  the binding alone falls back to the manual Studio checklist.
-- **Redaction.** Values travel only inside HTTPS JSON request bodies. They
-  never appear in URLs, error messages (error response bodies are withheld by
-  `mistralapi.do`), logs, UI messages, or persisted metadata (fingerprints
-  only). Tested with an upstream that echoes values in error bodies.
-- **No automatic restart.** After a value change the user is told to restart
-  the deployment in Studio (documented rotation semantics); the installer
-  never restarts deployments itself.
-- **Fail-fast.** Every local problem (bad workspace ID, missing API key,
-  missing credentials, missing deployment name, invalid answers, forbidden
-  value, corrupted metadata) is refused before any remote call or prompt.
+Names and bindings derive from the token and worker env var:
 
-## State wiring
+```text
+mistral-review-<32-lowercase-hex>-<lowercase-env-var-with-dashes>
+```
 
-`state.go` is owned by another workstream, so the metadata persists through
-the existing non-sensitive `State.Config` map — **no edit to `state.go` is
-required for this to work**:
+For example, namespace `0123456789abcdef0123456789abcdef` and env var
+`GITHUB_APP_ID` produce:
 
-- `Config["workspaceSecretOperations"]` → `map[string]WorkspaceSecretOperation`
-  (keyed by secret name)
-- `Config["workspaceSecretBinding"]` → `WorkspaceSecretBindingRecord`
+```text
+mistral-review-0123456789abcdef0123456789abcdef-github-app-id
+```
 
-Both round-trip through `state.json` like any other Config entry and are
-decoded defensively (fail-closed on corruption). All persisted content is
-non-sensitive: names, env vars, kinds, timestamps, workspaces and one-way
-SHA-256 fingerprints. Low-entropy values (the GitHub App ID) are already
-persisted in plaintext in `Resources.GitHubAppID` by design; fingerprinting
-them adds no exposure, and high-entropy values (the PEM) are one-way digests.
+`config.SecretName` still returns the legacy global `mistral-review-...` name.
+It is used only to recognize legacy resources during reconciliation, never to
+derive a new write or binding. Two independent state stores therefore receive
+different names even in the same workspace.
 
-Optional promotion (state.go owner): move `WorkspaceSecretOperation` /
-`WorkspaceSecretBindingRecord` into the `state` package (e.g. a new
-`internal/state/secrets.go`) and add typed fields such as
-`State.SecretOperations map[string]state.WorkspaceSecretOperation` and
-`State.SecretBinding *state.WorkspaceSecretBindingRecord`, then switch the
-four load/save helpers in `internal/provision/secrets.go` to the typed fields.
-The Config seam can then be removed. Until then the seam is the supported
-persistence.
+Exported naming helpers for integrations:
 
-## Exact integration changes required (files NOT edited here)
+- `mistralapi.NewWorkspaceSecretNamespace`
+- `mistralapi.WorkspaceSecretNamespaceFromConfig`
+- `mistralapi.WorkspaceSecretNamePrefix`
+- `mistralapi.WorkspaceSecretName`
 
-1. **`internal/provision/provision.go` — `stepSecrets`** (owner: provision
-   workstream). Replace the manual Studio-instructions flow with:
+## Persisted metadata and exported read helper
 
-   ```go
-   func (e *Engine) stepSecrets(ctx context.Context) error {
-       workspaceID := <stable confirmed workspace ID> // see 2
-       return e.provisionWorkspaceSecrets(ctx, workspaceID)
-   }
-   ```
+All metadata uses the existing non-sensitive `State.Config` seam; no
+`state.go` edit is required.
 
-   Call it inside the existing `runStep(ctx, StepSecrets, ...)` wiring so the
-   remote-call marker and ambiguity guards apply (the method marks
-   `StepSecrets` itself before the first remote write). Keep
-   `e.manualSecrets` — the method reuses it for the blocked-binding fallback.
+| Key | Meaning |
+| --- | --- |
+| `workspaceSecretNamespace` | Validated per-install random token |
+| `workspaceSecretOperations` | Successful PUTs only, keyed by secret name; these are the ownership records |
+| `workspaceSecretWriteIntents` | Pre-PUT intents and their `in_progress`, `rejected` or `uncertain` status; never ownership |
+| `workspaceSecretBinding` | A completely read-back-verified binding application; unverified outcomes are not saved here |
+| `workspaceSecretBindingIntent` | Pre-PATCH intent with required-list and complete-merged-list fingerprints; never proof of verification |
 
-2. **Workspace ID resolution** (issue #11 workstream). `provisionWorkspaceSecrets`
-   takes the stable confirmed `workspaceID` as a parameter and never guesses
-   it. Resolve it from the documented identity endpoints
-   (`GET /v1/users/me/workspaces`, `GET /v1/whoami`) or the persisted
-   deployment block (`workspaceId`), revalidate it at preflight/resume, and
-   persist it (e.g. a new `Resources.WorkspaceID` field in `state.go`). Do not
-   derive it from the local CLI context display name alone.
+Successful operations and binding records carry the namespace, workspace,
+operation fingerprints, timestamps and attempt numbers, but never secret
+values. Intent records likewise contain fingerprints, not values.
 
-3. **`internal/state/state.go`** (owner: state workstream). No change required
-   (Config seam above). Optional: typed metadata fields and
-   `Resources.WorkspaceID` as described above.
+`provision.ReadWorkspaceSecretMetadata(st.Config)` exports the complete
+read-only view for doctor, uninstall and integration code. It returns legacy
+records for reconciliation instead of silently dropping them. Callers must
+observe these rules:
 
-4. **Web UI / terminal surfaces, README, `docs/provisioning.md` step 6,
-   `docs/limits.md`** (owners: web workstream / maintainer PR per AGENTS.md
-   governance). Update the secrets step copy: values are now written
-   automatically behind confirmation gates; the manual Studio checklist remains
-   only as the fallback for a blocked binding or a refused gate. In
-   `docs/limits.md`, move `PUT /v1/secrets/workspaces/{id}/{name}` from "not
-   part of the documented contract" to "implemented per the deploy-paths
-   documentation; still unverified against a real workspace", and record that
-   no list/read secrets endpoint exists.
+- Only `Operations` are successful secret-write ownership records.
+- `WriteIntents` and `BindingIntent` are ambiguous or rejected attempts, not
+  owned resources and not verified bindings.
+- Records with an empty `Namespace` are legacy and must not be adopted.
+- Doctor remains read-only and never displays values.
+- Uninstall must not delete an intent or legacy record automatically; remote
+  deletion remains a manual Studio checklist after the user verifies the exact
+  name and ownership.
 
-5. **Uninstall** (owner: uninstall workstream). Remote deletion stays manual
-   (no documented delete endpoint). The manual checklist may list only secrets
-   with a `WorkspaceSecretOperation` record, and must tell the user to verify
-   each name in Studio first: remote existence was confirmed by the user, not
-   verified via API.
+## Mutation and resume safety model
 
-6. **Restart** (optional, explicit authorization only). If an authorized
-   restart is ever automated, use the documented
-   `POST /v1/workflows/deployments/{name}/restart` only after validating its
-   semantics for archive deployments on a disposable workspace; today the
-   method only surfaces the restart notice.
+1. **Fail closed on local state.** Malformed JSON, cross-namespace records,
+   inconsistent create/update intents, missing target data, invalid answers and
+   forbidden values stop before remote mutation or confirmation.
+2. **Validate, then persist the namespace.** A candidate namespace is used to
+   validate every derived name and value locally. It is persisted before any
+   remote mutation.
+3. **Classify successful operations separately from intents.** A matching
+   successful fingerprint is skipped. A changed value on a recorded name is an
+   update behind an explicit gate. An active intent is never treated as a
+   successful write.
+4. **Check the deployment target.** The GET response name must exactly equal
+   the recorded deployment; an empty or different name refuses all mutations.
+   Duplicate env vars, conflicting references, legacy fixed-prefix bindings,
+   and exact-match bindings with no ownership record also refuse mutation.
+   Every required reference must be present; drift behind an old verified
+   record triggers a confirmed repair instead of a no-op. Completed steps skip
+   normally, but an explicit secrets rerun performs this read-only target check
+   even when all values are unchanged.
+5. **Handle GET failure conservatively.** Without an ambiguous operation,
+   workspace-scoped values may be written, but no replacing PATCH is sent and
+   only the binding falls back to the manual Studio checklist. If a write or
+   binding intent is already ambiguous, a failed/unreadable target GET blocks
+   every retry until reconciliation.
+6. **Persist intent before every PUT.** The intent is saved immediately before
+   the request. Success saves the operation and clears the intent in one atomic
+   state save. A persistence failure leaves the intent blocking retry.
+7. **Classify failure without leaking values.** Explicit 4xx rejections other
+   than 408/429 are recorded as `rejected` and may be retried behind the normal
+   gate after the cause is fixed. Transport errors, interruptions, timeouts,
+   408, 429 and 5xx responses are `uncertain` and require explicit,
+   per-secret reconciliation before one retry. Confirmation never marks the
+   secret owned; only a subsequent successful response and persisted operation
+   do that.
+8. **Preserve bindings and persist PATCH intent.** The target list is merged
+   with required namespaced bindings, preserving unrelated raw objects and
+   unknown fields. The complete merged list is fingerprinted and the intent is
+   saved before the replacing PATCH.
+9. **Verify the complete result before recording it.** Post-PATCH GET must
+   return the exact target name, a well-formed list, every required reference,
+   every unrelated pre-existing binding unchanged, and a complete semantic
+   fingerprint equal to the merged intent. Only then is a `Verified: true`
+   record saved and the intent cleared atomically. Any failure leaves an
+   uncertain intent, returns an error and makes no verified claim.
+10. **Reconcile ambiguous PATCHes explicitly.** On resume, a fresh target GET
+    and an explicit gate are required. If the complete read-back matches the
+    persisted intent, confirmation can record that read-back as verified without
+    another PATCH. If it differs, only a fresh read-merge-write behind the normal
+    target confirmation may proceed. Refusal sends nothing and records nothing.
 
-## Tests (fake upstream only — httptest, no real API/cloud/credentials/env)
+The step-level remote-call marker remains a second line of defense. It does not
+replace the per-operation intents above.
 
-`internal/mistralapi/secrets_test.go`:
-- exact PUT path/auth/body, multiline PEM byte-faithful round-trip;
-- fail-closed validation (12 invalid input shapes) with zero HTTP requests;
-- error redaction: status surfaces, echoed value and response body never do;
-- missing API key; name/ID validator units.
+## Legacy installations
 
-`internal/provision/secrets_test.go`:
-- happy path: 6 deterministic PUTs with exact values, both confirmation gates,
-  one preserving PATCH (unrelated bindings + unknown fields intact), read-back
-  verification, persisted typed metadata, restart notice, no leaks;
-- resume: step-level skip and method-level no-op (zero remote calls);
-- collision refusal: nothing written, remedy shown, only the read-only GET;
-- update gate: refusal writes nothing; acceptance writes only the changed
-  secret as `updated`, no PATCH (bindings unchanged), restart notice;
-- ambiguous resume after a mid-write crash: recorded names skipped, notice
-  shown, only unrecorded names written, binding completed;
-- permission failure (403 + echoed value): stops, records nothing, leaks
-  nothing, names the Developer-role remedy;
-- GET failure: values provisioned, no PATCH, manual fallback for the binding
-  only, no binding record;
-- incoherent target name: zero mutations;
-- post-PATCH verification failure: hard error, nothing recorded as applied;
-- fail-fast table (7 local problems): zero remote calls, zero prompts;
-- missing API key.
+Automatic migration is deliberately not attempted:
+
+- Legacy operation/binding metadata without a per-install namespace is refused
+  before remote calls.
+- Legacy records encountered after a namespace exists are still refused; they
+  are not silently adopted into the new namespace.
+- A target binding that references `config.SecretName(env)` is a collision and
+  stops before value writes or PATCHes.
+- Exact-match namespaced bindings with no ownership record are also refused as
+  possible adoption.
+
+The user must reconcile the fixed-prefix secrets and bindings in Studio and the
+state must be migrated explicitly. The integration workstream must provide the
+final user-facing migration flow; this review does not silently rewrite legacy
+ownership.
+
+## Values that are never provisioned
+
+The temporary Mistral provisioning key, GitHub webhook signing secret and
+GitHub App client secret are refused if they appear as a desired value. The
+GitHub App PEM is written only as `GITHUB_APP_PRIVATE_KEY`, byte-faithfully via
+JSON encoding. Values never appear in URLs, logs, UI messages, returned error
+bodies or persisted metadata. PUT response bodies are withheld because they may
+echo credentials.
+
+Deployments are never restarted automatically. After a value change, the UI
+surfaces the documented Studio restart requirement.
+
+## Exact integration changes required (files not edited here)
+
+1. **`internal/provision/provision.go` — `stepSecrets`:** require a non-empty
+   `e.st.WorkspaceID`, then call
+   `provisionWorkspaceSecrets(ctx, e.st.WorkspaceID)` inside the existing
+   `runStep` wiring. Remove the global-fixed-name manual flow from the normal
+   path. Keep manual Studio fallback only for the blocked binding or explicit
+   reconciliation path.
+2. **Target identity (issues #11/#13):** the identity workstream owns live
+   revalidation before this call. `state.State.WorkspaceID` is the confirmed
+   common API-key/worker workspace; empty means unverified and must not be
+   guessed. Revalidate `resources.deploymentWorkspaceId` and the stable
+   `resources.deploymentId` against the recorded deployment before mutation.
+   This file independently requires an exact deployment-name read-back, but
+   does not duplicate the identity workstream's stable-ID reconciliation.
+3. **Other binding callers:** derive new names with
+   `mistralapi.WorkspaceSecretName(namespace, env)` or the namespaced bindings
+   returned by this flow. Do not use `config.SecretName` for new resources.
+4. **Doctor:** use `provision.ReadWorkspaceSecretMetadata` and the exported
+   namespace helpers for read-only diagnostics. Surface legacy and uncertain
+   intents as warnings; never modify state or display values.
+5. **Uninstall:** inventory only matching-namespace successful `Operations` as
+   installer-written secrets. Keep intents and legacy records in an
+   ambiguous/manual-verification bucket; never automatically delete them.
+6. **Web/terminal UI, README and provisioning docs:** describe per-install
+   names, explicit uncertain-write reconciliation, and the fact that failed or
+   unreadable verification is not claimed as verified.
+7. **`internal/state/state.go`:** no change required. A future owner may promote
+   these types to typed state fields and remove the Config seam.
+
+## Tests (fake upstreams only)
+
+The scoped suites cover:
+
+- exact PUT path/auth/body, multiline PEM, validation and error redaction;
+- random namespace shape/uniqueness and two installs sharing one fake workspace;
+- namespace and intent persistence inside the fake PUT handler before request;
+- successful create/update, unchanged resume and definite-rejection retry;
+- 5xx and timeout-after-write requiring explicit reconciliation, with refusal
+  sending no retry and creating no ownership;
+- legacy metadata, legacy/conflicting/duplicate bindings and unrecorded
+  exact-match adoption;
+- initial GET failure, incoherent targets, preserved unrelated bindings and
+  unknown fields;
+- PATCH timeout and post-PATCH GET/verification failure leaving uncertain
+  intent, no verified record and no success claim;
+- explicit binding reconciliation from a matching read-back without a duplicate
+  PATCH;
+- state/log/UI/error redaction, including upstream bodies that echo values.
+
+No test uses a real account, live cloud, real credential or secret inspection.
+Validation against an authorized disposable workspace remains required before
+release.
 
 ## Known limits
 
-- Read-merge-write has the usual TOCTOU window between the read GET and the
-  PATCH; the confirmation gate names the target and the merged env vars, and
-  the post-PATCH read-back verification catches lost or altered bindings when
-  the GET contract allows it.
-- The post-PATCH verification GET relies on the same best-effort, not fully
-  verified deployment GET contract as the rest of the CLI; when it is
-  unavailable the binding is recorded with `Verified: false` and a note.
-- Remote secret existence is never API-verified (no documented endpoint); the
-  confirmation gates and local metadata are the safety mechanism, and the
-  uninstall checklist must say so.
-- Everything is tested against fake upstreams only; validation against an
-  authorized disposable workspace is still required before release (issue #12
-  acceptance criteria).
+- Remote secret existence and values cannot be API-verified with the documented
+  endpoints. Random names and local ownership reduce risk; they do not replace
+  Studio reconciliation for ambiguous writes.
+- Read-merge-write has a TOCTOU window. Complete post-PATCH fingerprinting
+  detects changes when GET is readable; otherwise the operation remains
+  uncertain rather than being claimed as verified.
+- Explicit reconciliation relies on the user checking Studio because secret
+  values are write-only. A confirmation alone never creates secret ownership.
+- Everything here is tested against fake upstreams only; no live validation is
+  claimed.

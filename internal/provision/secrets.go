@@ -1,32 +1,23 @@
 // Automatic workspace secret provisioning (issue #12).
 //
 // This file is self-contained on purpose: provision.go and state.go are owned
-// by another workstream, so everything here lives in new files and persists
-// its typed per-operation metadata through the non-sensitive State.Config
-// map (seam documented in docs/workspace-secrets.md — no edit to state.go is
-// required for it to work).
+// by another workstream, so typed metadata persists through the non-sensitive
+// State.Config map. ReadWorkspaceSecretMetadata is the exported read-only seam
+// for doctor, uninstall and other integrations.
 //
-// Safety model (details and verified endpoints: docs/workspace-secrets.md):
-//   - Every secret name carries the installation namespace prefix
-//     ("mistral-review-", see config.SecretName) and is validated against the
-//     documented charset/limits before anything is sent.
-//   - The documented API has NO list/read endpoint for workspace secrets
-//     (values are write-only), so ownership is tracked locally: each
-//     successful write is recorded individually, immediately, with a one-way
-//     SHA-256 fingerprint of the value. On resume, a recorded name with a
-//     matching fingerprint is skipped without any remote call; a recorded
-//     name whose desired value changed is an update of a resource this
-//     installer owns and requires an explicit confirmation; an unrecorded
-//     name may collide with someone else's secret, so it is written only
-//     after an explicit informed confirmation — never silently.
-//   - The webhook signing secret and the temporary Mistral provisioning key
-//     are never written as workspace secrets (guarded in
-//     desiredWorkspaceSecrets).
-//   - Bindings are applied with a read-merge-write PATCH that preserves
-//     unrelated existing bindings (unknown fields included) and is verified
-//     by read-back whenever the best-effort GET contract allows it.
-//   - No value ever appears in errors, logs, UI messages or persisted
-//     metadata: only names, env var names, fingerprints and timestamps.
+// Safety model (details: docs/workspace-secrets.md):
+//   - Every installation generates and persists an unpredictable namespace
+//     before any PUT. Names and bindings derive from that namespace, never
+//     from config.SecretName's global fixed prefix.
+//   - Legacy fixed-prefix metadata/bindings and reference collisions fail
+//     closed. Existing resources are never silently overwritten or adopted.
+//   - Every PUT and replacing PATCH has a persisted intent before the request.
+//     Successful operations are recorded separately. Timeouts, interruptions,
+//     5xx responses and unreadable verification require explicit reconciliation
+//     before retry and never mark a resource owned or verified by themselves.
+//   - The target deployment name and binding list are checked before mutation.
+//     Read-merge-write preserves unrelated bindings and unknown fields.
+//   - No value ever appears in errors, logs, UI messages or persisted metadata.
 package provision
 
 import (
@@ -43,33 +34,25 @@ import (
 
 	"github.com/mistral-review/cli/internal/config"
 	"github.com/mistral-review/cli/internal/mistralapi"
-	"github.com/mistral-review/cli/internal/state"
 )
 
 // SecretOperationKind classifies one recorded operation on one workspace
-// secret.
+// secret. Only successful operations use these kinds; intents are separate.
 type SecretOperationKind string
 
 const (
-	// SecretOpCreated records the first write of a name by this installer.
-	// Remote existence could not be verified (no documented list endpoint);
-	// the write happened behind an explicit user confirmation.
 	SecretOpCreated SecretOperationKind = "created"
-	// SecretOpUpdated records a new version set on a name this installer
-	// already owns (recorded operation with a different value fingerprint).
 	SecretOpUpdated SecretOperationKind = "updated"
 )
 
-// WorkspaceSecretOperation is the typed per-operation metadata persisted for
-// every workspace secret value this installer writes. It contains NO secret
-// value: only the secret name, the env var it feeds, a one-way SHA-256
-// fingerprint of the value written, the workspace, the outcome and when it
-// happened. Low-entropy values (e.g. the GitHub App ID) are already persisted
-// in plaintext elsewhere in state.json by design; fingerprinting them adds no
-// exposure, and high-entropy values (the PEM) are one-way digests.
+// WorkspaceSecretOperation is the typed metadata persisted after a successful
+// workspace-secret write. It contains no secret value. Namespace must match
+// the persisted per-install namespace; legacy records without it are never
+// adopted automatically.
 type WorkspaceSecretOperation struct {
 	EnvVar      string              `json:"envVar"`
 	SecretName  string              `json:"secretName"`
+	Namespace   string              `json:"namespace,omitempty"`
 	Kind        SecretOperationKind `json:"kind"`
 	WorkspaceID string              `json:"workspaceId"`
 	ValueSHA256 string              `json:"valueSha256"`
@@ -78,110 +61,209 @@ type WorkspaceSecretOperation struct {
 	Note        string              `json:"note,omitempty"`
 }
 
-// WorkspaceSecretBindingRecord is the typed metadata of one spec.secrets
-// binding application on a deployment. BindingsSHA256 fingerprints the
-// canonical required-binding list so a resume can skip an unchanged PATCH.
+// WorkspaceSecretBindingRecord records a verified spec.secrets application.
+// MergedSHA256 fingerprints the complete verified list, including unrelated
+// bindings. Unverified or unreadable outcomes are never saved as records.
 type WorkspaceSecretBindingRecord struct {
 	Deployment     string    `json:"deployment"`
 	WorkspaceID    string    `json:"workspaceId"`
+	Namespace      string    `json:"namespace,omitempty"`
 	BindingsSHA256 string    `json:"bindingsSha256"`
+	MergedSHA256   string    `json:"mergedSha256,omitempty"`
 	EnvVars        []string  `json:"envVars"`
 	At             time.Time `json:"at"`
 	Verified       bool      `json:"verified"`
 	Note           string    `json:"note,omitempty"`
 }
 
-// State.Config seam keys holding the metadata above. state.go is owned by
-// another workstream; these keys need no edit there and round-trip through
-// state.json like every other Config entry. See docs/workspace-secrets.md
-// for the optional promotion to typed state fields.
+// WorkspaceSecretMetadata is the exported, read-only view used by doctor,
+// uninstall and integration workstreams. Operations are successful writes;
+// intents are ambiguous or rejected attempts and must never be treated as
+// ownership. Legacy records can have an empty Namespace and require manual
+// reconciliation.
+type WorkspaceSecretMetadata struct {
+	Namespace     string                                `json:"namespace"`
+	Operations    map[string]WorkspaceSecretOperation   `json:"operations"`
+	WriteIntents  map[string]WorkspaceSecretWriteIntent `json:"writeIntents"`
+	Binding       *WorkspaceSecretBindingRecord         `json:"binding,omitempty"`
+	BindingIntent *WorkspaceSecretBindingIntent         `json:"bindingIntent,omitempty"`
+}
+
 const (
 	secretOpsConfigKey     = "workspaceSecretOperations"
 	secretBindingConfigKey = "workspaceSecretBinding"
+
+	WorkspaceSecretOperationsConfigKey = secretOpsConfigKey
+	WorkspaceSecretBindingConfigKey    = secretBindingConfigKey
 )
 
-// secretNamespacePrefix is the installation namespace every provisioned
-// secret name must carry (config.SecretName derives names with this prefix).
-const secretNamespacePrefix = "mistral-review-"
-
-// secretValueFingerprint returns the one-way SHA-256 hex fingerprint of a
-// value. It is used to detect "same value as recorded" on resume without
-// persisting the value itself.
-func secretValueFingerprint(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:])
+// ReadWorkspaceSecretMetadata decodes the State.Config seam without modifying
+// it. Malformed JSON fails closed. Namespace validation is performed by
+// mistralapi.WorkspaceSecretNamespaceFromConfig; legacy operation records are
+// returned for reconciliation rather than silently discarded.
+func ReadWorkspaceSecretMetadata(values map[string]any) (WorkspaceSecretMetadata, error) {
+	metadata := WorkspaceSecretMetadata{
+		Operations:   map[string]WorkspaceSecretOperation{},
+		WriteIntents: map[string]WorkspaceSecretWriteIntent{},
+	}
+	var err error
+	metadata.Namespace, err = mistralapi.WorkspaceSecretNamespaceFromConfig(values)
+	if err != nil {
+		return metadata, err
+	}
+	metadata.Operations, err = decodeSecretOperations(values)
+	if err != nil {
+		return metadata, err
+	}
+	metadata.WriteIntents, err = decodeSecretWriteIntents(values)
+	if err != nil {
+		return metadata, err
+	}
+	metadata.Binding, err = decodeSecretBindingRecord(values)
+	if err != nil {
+		return metadata, err
+	}
+	metadata.BindingIntent, err = decodeSecretBindingIntent(values)
+	if err != nil {
+		return metadata, err
+	}
+	return metadata, nil
 }
 
-// loadSecretOperations reads the recorded per-secret operations from the
-// state Config seam. It fails closed on corrupted metadata: treating it as
-// "no record" would make the collision gates fire on names this installer
-// already owns and could overwrite them.
-func (e *Engine) loadSecretOperations() (map[string]WorkspaceSecretOperation, error) {
+func decodeSecretOperations(values map[string]any) (map[string]WorkspaceSecretOperation, error) {
 	ops := map[string]WorkspaceSecretOperation{}
-	raw, ok := e.st.Config[secretOpsConfigKey]
-	if !ok || raw == nil {
-		return ops, nil
-	}
-	data, err := json.Marshal(raw)
-	if err != nil {
-		return nil, fmt.Errorf("secrets: cannot read the recorded secret-operations metadata: %w", err)
-	}
-	if err := json.Unmarshal(data, &ops); err != nil {
-		return nil, fmt.Errorf("secrets: the recorded secret-operations metadata in %s is corrupted (%v); refusing to provision — repair or remove the %q key in %s and rerun",
-			e.deps.Store.Dir()+"/"+state.StateFile, err, secretOpsConfigKey, e.deps.Store.Dir()+"/"+state.StateFile)
+	if err := decodeSecretConfig(values, secretOpsConfigKey, &ops); err != nil {
+		return nil, err
 	}
 	return ops, nil
 }
 
-// saveSecretOperation records one operation and persists the state
-// immediately, so a crash afterwards leaves a resumable record.
+func decodeSecretBindingRecord(values map[string]any) (*WorkspaceSecretBindingRecord, error) {
+	raw, ok := values[secretBindingConfigKey]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	var record WorkspaceSecretBindingRecord
+	if err := decodeSecretConfig(values, secretBindingConfigKey, &record); err != nil {
+		return nil, err
+	}
+	return &record, nil
+}
+
+func (e *Engine) loadSecretOperations() (map[string]WorkspaceSecretOperation, error) {
+	return decodeSecretOperations(e.st.Config)
+}
+
+func (e *Engine) loadSecretBindingRecord() (*WorkspaceSecretBindingRecord, error) {
+	return decodeSecretBindingRecord(e.st.Config)
+}
+
+// saveConfigChanges applies a small State.Config transaction and restores the
+// exact in-memory values if persistence fails. This prevents same-process
+// retries from treating unpersisted ownership or intent changes as real.
+func (e *Engine) saveConfigChanges(set map[string]any, deleteKeys ...string) error {
+	if e.st.Config == nil {
+		e.st.Config = map[string]any{}
+	}
+	type previousValue struct {
+		value   any
+		existed bool
+	}
+	for _, key := range deleteKeys {
+		if _, duplicated := set[key]; duplicated {
+			return fmt.Errorf("secrets: invalid internal config transaction for %s", key)
+		}
+	}
+	previous := map[string]previousValue{}
+	remember := func(key string) {
+		if _, ok := previous[key]; ok {
+			return
+		}
+		value, existed := e.st.Config[key]
+		previous[key] = previousValue{value: value, existed: existed}
+	}
+	for key, value := range set {
+		remember(key)
+		e.st.Config[key] = value
+	}
+	for _, key := range deleteKeys {
+		remember(key)
+		delete(e.st.Config, key)
+	}
+	if err := e.save(); err != nil {
+		for key, old := range previous {
+			if old.existed {
+				e.st.Config[key] = old.value
+			} else {
+				delete(e.st.Config, key)
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// saveSecretOperation records success and clears the corresponding intent in
+// one atomic state save. If the save fails, the persisted intent remains and
+// blocks silent retry.
 func (e *Engine) saveSecretOperation(op WorkspaceSecretOperation) error {
 	ops, err := e.loadSecretOperations()
 	if err != nil {
 		return err
 	}
-	ops[op.SecretName] = op
-	e.st.Config[secretOpsConfigKey] = ops
-	return e.save()
-}
-
-// loadSecretBindingRecord reads the recorded binding application, if any.
-// Fail-closed on corrupted metadata, like loadSecretOperations.
-func (e *Engine) loadSecretBindingRecord() (*WorkspaceSecretBindingRecord, error) {
-	raw, ok := e.st.Config[secretBindingConfigKey]
-	if !ok || raw == nil {
-		return nil, nil
-	}
-	data, err := json.Marshal(raw)
+	intents, err := e.loadSecretWriteIntents()
 	if err != nil {
-		return nil, fmt.Errorf("secrets: cannot read the recorded binding metadata: %w", err)
+		return err
 	}
-	var rec WorkspaceSecretBindingRecord
-	if err := json.Unmarshal(data, &rec); err != nil {
-		return nil, fmt.Errorf("secrets: the recorded binding metadata in %s is corrupted (%v); refusing to provision — repair or remove the %q key and rerun",
-			e.deps.Store.Dir()+"/"+state.StateFile, err, secretBindingConfigKey)
+	ops[op.SecretName] = op
+	delete(intents, op.SecretName)
+	set := map[string]any{secretOpsConfigKey: ops}
+	deleteKeys := []string{}
+	if len(intents) == 0 {
+		deleteKeys = append(deleteKeys, secretWriteIntentsConfigKey)
+	} else {
+		set[secretWriteIntentsConfigKey] = intents
 	}
-	return &rec, nil
+	return e.saveConfigChanges(set, deleteKeys...)
 }
 
-// saveSecretBindingRecord records one binding application and persists.
-func (e *Engine) saveSecretBindingRecord(rec WorkspaceSecretBindingRecord) error {
-	e.st.Config[secretBindingConfigKey] = rec
-	return e.save()
+// saveSecretBindingRecord records only a verified binding application and
+// clears its intent atomically.
+func (e *Engine) saveSecretBindingRecord(record WorkspaceSecretBindingRecord) error {
+	return e.saveConfigChanges(
+		map[string]any{secretBindingConfigKey: record},
+		secretBindingIntentConfigKey,
+	)
 }
 
-// desiredSecret is one workspace secret the worker needs: its binding and
-// the exact value to write.
+// desiredSecret is one workspace secret the worker needs: its namespaced
+// binding and the exact value to write.
 type desiredSecret struct {
 	binding config.Binding
 	value   string
 }
 
-// desiredWorkspaceSecrets builds and validates the complete desired set of
-// workspace secrets. It performs NO remote call and shows NO prompt: every
-// problem is returned before anything is written or confirmed.
+// desiredWorkspaceSecrets is kept as a small integration wrapper. New code
+// should persist/read the namespace first; an absent namespace is refused.
 func (e *Engine) desiredWorkspaceSecrets(workspaceID string) ([]desiredSecret, error) {
+	namespace, err := mistralapi.WorkspaceSecretNamespaceFromConfig(e.st.Config)
+	if err != nil {
+		return nil, err
+	}
+	if namespace == "" {
+		return nil, fmt.Errorf("secrets: per-install workspace secret namespace is not initialized")
+	}
+	return e.desiredWorkspaceSecretsInNamespace(workspaceID, namespace)
+}
+
+// desiredWorkspaceSecretsInNamespace performs every local validation and
+// derives names from namespace. It performs no remote call, prompt or state
+// mutation, so a newly generated candidate can be validated before persistence.
+func (e *Engine) desiredWorkspaceSecretsInNamespace(workspaceID, namespace string) ([]desiredSecret, error) {
 	if err := mistralapi.ValidateWorkspaceID(workspaceID); err != nil {
+		return nil, fmt.Errorf("secrets: %w", err)
+	}
+	if _, err := mistralapi.WorkspaceSecretNamePrefix(namespace); err != nil {
 		return nil, fmt.Errorf("secrets: %w", err)
 	}
 	if e.deps.Mistral == nil || e.deps.Mistral.APIKey == "" {
@@ -203,8 +285,8 @@ func (e *Engine) desiredWorkspaceSecrets(workspaceID string) ([]desiredSecret, e
 	if appID == 0 {
 		return nil, fmt.Errorf("secrets: no GitHub App ID available; refusing to provision")
 	}
-	a := e.answers()
-	if problems := a.Validate(); len(problems) > 0 {
+	answers := e.answers()
+	if problems := answers.Validate(); len(problems) > 0 {
 		return nil, fmt.Errorf("secrets: the recorded configuration is invalid: %s", strings.Join(problems, "; "))
 	}
 	botLogin := e.st.Resources.BotLogin
@@ -213,252 +295,489 @@ func (e *Engine) desiredWorkspaceSecrets(workspaceID string) ([]desiredSecret, e
 		botLogin = config.BotLogin(e.creds.GitHubAppSlug)
 		keyword = config.TriggerKeyword(e.creds.GitHubAppSlug)
 	}
-	bindings := a.RequiredBindings(botLogin, keyword)
-	env := a.WorkerEnv(botLogin, keyword)
-
-	// Values that must never be stored as workspace secrets: the temporary
-	// Mistral provisioning key and the GitHub App credentials that stay out
-	// of the worker (webhook signing secret, client secret). The PEM is
-	// deliberately NOT forbidden: it is the GITHUB_APP_PRIVATE_KEY binding.
+	legacyBindings := answers.RequiredBindings(botLogin, keyword)
+	if len(legacyBindings) == 0 {
+		return nil, fmt.Errorf("secrets: required binding list is empty; refusing an ambiguous replacing PATCH")
+	}
+	env := answers.WorkerEnv(botLogin, keyword)
 	forbidden := []string{e.deps.Mistral.APIKey, e.creds.WebhookSecret, e.creds.ClientSecret}
 
-	out := make([]desiredSecret, 0, len(bindings))
-	seen := map[string]string{} // secret name -> env var
-	for _, b := range bindings {
-		if !strings.HasPrefix(b.SecretName, secretNamespacePrefix) {
-			return nil, fmt.Errorf("secrets: refusing to write secret %q for env %s: it is outside the installation namespace %q", b.SecretName, b.EnvVar, secretNamespacePrefix)
-		}
-		if err := mistralapi.ValidateWorkspaceSecretName(b.SecretName); err != nil {
+	out := make([]desiredSecret, 0, len(legacyBindings))
+	seenNames := map[string]string{}
+	seenEnv := map[string]string{}
+	for _, legacy := range legacyBindings {
+		name, err := mistralapi.WorkspaceSecretName(namespace, legacy.EnvVar)
+		if err != nil {
 			return nil, fmt.Errorf("secrets: %w", err)
 		}
-		if prev, dup := seen[b.SecretName]; dup {
-			return nil, fmt.Errorf("secrets: env vars %s and %s map to the same secret name %q; refusing ambiguous writes", prev, b.EnvVar, b.SecretName)
+		binding := config.Binding{EnvVar: legacy.EnvVar, SecretName: name}
+		if err := mistralapi.ValidateWorkspaceSecretName(name); err != nil {
+			return nil, fmt.Errorf("secrets: %w", err)
 		}
-		seen[b.SecretName] = b.EnvVar
+		if previous, duplicate := seenNames[name]; duplicate {
+			return nil, fmt.Errorf("secrets: env vars %s and %s map to the same secret name %q; refusing ambiguous writes", previous, binding.EnvVar, name)
+		}
+		if previous, duplicate := seenEnv[binding.EnvVar]; duplicate {
+			return nil, fmt.Errorf("secrets: secret names %s and %s map to the same env var %s; refusing ambiguous bindings", previous, name, binding.EnvVar)
+		}
+		seenNames[name] = binding.EnvVar
+		seenEnv[binding.EnvVar] = name
+
 		var value string
-		switch b.EnvVar {
+		switch binding.EnvVar {
 		case config.EnvGitHubAppID:
 			value = strconv.FormatInt(appID, 10)
 		case config.EnvGitHubAppPrivateKey:
 			value = e.creds.PEM
 		default:
-			v, ok := env[b.EnvVar]
+			configured, ok := env[binding.EnvVar]
 			if !ok {
-				return nil, fmt.Errorf("secrets: no value available for env var %s (secret %q)", b.EnvVar, b.SecretName)
+				return nil, fmt.Errorf("secrets: no value available for env var %s (secret %q)", binding.EnvVar, name)
 			}
-			value = v
+			value = configured
 		}
 		if value == "" {
-			return nil, fmt.Errorf("secrets: refusing to write an empty value for env var %s (secret %q)", b.EnvVar, b.SecretName)
+			return nil, fmt.Errorf("secrets: refusing to write an empty value for env var %s (secret %q)", binding.EnvVar, name)
 		}
 		if len(value) > mistralapi.MaxWorkspaceSecretValueBytes {
-			return nil, fmt.Errorf("secrets: value for env var %s (secret %q) exceeds the documented %d byte limit", b.EnvVar, b.SecretName, mistralapi.MaxWorkspaceSecretValueBytes)
+			return nil, fmt.Errorf("secrets: value for env var %s (secret %q) exceeds the documented %d byte limit", binding.EnvVar, name, mistralapi.MaxWorkspaceSecretValueBytes)
 		}
-		for _, f := range forbidden {
-			if f != "" && value == f {
-				return nil, fmt.Errorf("secrets: refusing to bind env var %s (secret %q): its value is a credential that must never be stored as a workspace secret (provisioning key or GitHub App secret)", b.EnvVar, b.SecretName)
+		for _, forbiddenValue := range forbidden {
+			if forbiddenValue != "" && value == forbiddenValue {
+				return nil, fmt.Errorf("secrets: refusing to bind env var %s (secret %q): its value is a credential that must never be stored as a workspace secret (provisioning key or GitHub App secret)", binding.EnvVar, name)
 			}
 		}
-		out = append(out, desiredSecret{binding: b, value: value})
+		out = append(out, desiredSecret{binding: binding, value: value})
 	}
 	return out, nil
 }
 
-// bindingsFingerprint fingerprints the canonical required-binding list
-// (env var + reference, sorted) so a resume can detect an unchanged PATCH.
+func secretValueFingerprint(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
+}
+
 func bindingsFingerprint(bindings []config.Binding) string {
 	lines := make([]string, 0, len(bindings))
-	for _, b := range bindings {
-		lines = append(lines, b.EnvVar+"="+b.Reference())
+	for _, binding := range bindings {
+		lines = append(lines, binding.EnvVar+"="+binding.Reference())
 	}
 	sort.Strings(lines)
 	return secretValueFingerprint(strings.Join(lines, "\n"))
 }
 
-// envVarNames returns the sorted env var names of a binding list.
 func envVarNames(bindings []config.Binding) []string {
 	names := make([]string, 0, len(bindings))
-	for _, b := range bindings {
-		names = append(names, b.EnvVar)
+	for _, binding := range bindings {
+		names = append(names, binding.EnvVar)
 	}
 	sort.Strings(names)
 	return names
 }
 
-// pendingSecretWrite is one classified write: a desired secret plus the
-// operation kind it will record.
 type pendingSecretWrite struct {
 	desired desiredSecret
 	kind    SecretOperationKind
 }
 
-// provisionWorkspaceSecrets implements issue #12: safe automatic provisioning
-// of the workspace secrets the worker needs, plus their spec.secrets bindings
-// on the recorded deployment.
-//
-// It is meant to be called from the secrets step, inside
-// runStep(ctx, StepSecrets, ...) so the remote-call marker and the ambiguity
-// guards apply; it marks StepSecrets itself before the first remote write.
-// workspaceID is the stable confirmed workspace ID resolved by the caller
-// (issue #11); it is validated for path safety, never guessed here.
-//
-// Phases:
-//  1. fail-fast local validation of every name and value (no remote call,
-//     no prompt);
-//  2. local classification against the recorded per-operation metadata —
-//     when nothing changed, the method returns without any remote call;
-//  3. read-only GET of the recorded deployment: an incoherent target name
-//     stops everything BEFORE any write;
-//  4. explicit confirmation gates, then one PUT per secret that is not
-//     already recorded with the same value fingerprint, each recorded
-//     individually immediately after success;
-//  5. read-merge-write PATCH of spec.secrets preserving unrelated bindings,
-//     verified by read-back whenever the best-effort GET allows it.
-//
-// No secret value ever appears in errors, logs, UI messages or persisted
-// metadata. The webhook signing secret and the Mistral provisioning key are
-// never written. Deployments are never restarted automatically: after a value
-// change the user is told to restart in Studio (a running worker keeps the
-// value it started with, per the documented rotation semantics).
-func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID string) error {
-	desired, err := e.desiredWorkspaceSecrets(workspaceID)
-	if err != nil {
-		return err
-	}
-	ops, err := e.loadSecretOperations()
-	if err != nil {
-		return err
-	}
-	bindingRec, err := e.loadSecretBindingRecord()
-	if err != nil {
-		return err
-	}
-	depName := e.st.Resources.DeploymentName
-	attempt := e.deps.Store.Step(e.st, StepSecrets).Attempts
+type uncertainSecretWrite struct {
+	write  pendingSecretWrite
+	intent WorkspaceSecretWriteIntent
+}
 
-	if e.ambiguous(StepSecrets) {
-		e.deps.UI.Show(ctx, "A previous secrets attempt ended ambiguously (failed or interrupted after remote calls). Reconciling from the recorded per-operation metadata: secrets with a recorded matching write are skipped without a remote call; every other name requires explicit confirmation again before any write.")
-	}
+func metadataHasResources(metadata WorkspaceSecretMetadata) bool {
+	return len(metadata.Operations) != 0 || len(metadata.WriteIntents) != 0 ||
+		metadata.Binding != nil || metadata.BindingIntent != nil
+}
 
-	// Phase 2: local classification.
-	var firstWrites, updates []pendingSecretWrite
-	for _, d := range desired {
-		fp := secretValueFingerprint(d.value)
-		if op, ok := ops[d.binding.SecretName]; ok && op.WorkspaceID == workspaceID {
-			if op.ValueSHA256 == fp {
-				continue // recorded with this exact value: skip, no remote call
-			}
-			updates = append(updates, pendingSecretWrite{desired: d, kind: SecretOpUpdated})
-		} else {
-			firstWrites = append(firstWrites, pendingSecretWrite{desired: d, kind: SecretOpCreated})
+// validateMetadataNamespace rejects legacy, cross-namespace and malformed
+// metadata before any candidate namespace can be persisted or used.
+func validateMetadataNamespace(metadata WorkspaceSecretMetadata, namespace string) error {
+	for key, op := range metadata.Operations {
+		if op.Namespace == "" {
+			return fmt.Errorf("secrets: legacy fixed-prefix operation metadata for %q has no per-install namespace; refusing silent adoption — reconcile it in Studio and migrate the state explicitly", key)
+		}
+		if op.Namespace != namespace {
+			return fmt.Errorf("secrets: operation metadata for %q belongs to a different installation namespace; refusing to use it", key)
+		}
+		if op.SecretName != key || op.EnvVar == "" || op.WorkspaceID == "" || op.ValueSHA256 == "" ||
+			(op.Kind != SecretOpCreated && op.Kind != SecretOpUpdated) {
+			return fmt.Errorf("secrets: operation metadata for %q is corrupted; refusing to provision", key)
 		}
 	}
+	for key, intent := range metadata.WriteIntents {
+		if intent.Namespace == "" {
+			return fmt.Errorf("secrets: legacy write intent for %q has no per-install namespace; refusing silent adoption", key)
+		}
+		if intent.Namespace != namespace {
+			return fmt.Errorf("secrets: write intent for %q belongs to a different installation namespace; refusing to use it", key)
+		}
+		if intent.SecretName != key || intent.EnvVar == "" || intent.WorkspaceID == "" || intent.ValueSHA256 == "" ||
+			(intent.Kind != SecretOpCreated && intent.Kind != SecretOpUpdated) ||
+			(intent.Status != SecretIntentInProgress && intent.Status != SecretIntentRejected && intent.Status != SecretIntentUncertain) {
+			return fmt.Errorf("secrets: write intent for %q is corrupted; refusing to provision", key)
+		}
+	}
+	if metadata.Binding != nil {
+		record := metadata.Binding
+		if record.Namespace == "" {
+			return fmt.Errorf("secrets: legacy binding metadata has no per-install namespace; refusing silent adoption — reconcile the fixed-prefix bindings explicitly")
+		}
+		if record.Namespace != namespace {
+			return fmt.Errorf("secrets: binding metadata belongs to a different installation namespace; refusing to use it")
+		}
+		if record.Deployment == "" || record.WorkspaceID == "" || record.BindingsSHA256 == "" {
+			return fmt.Errorf("secrets: binding metadata is corrupted; refusing to provision")
+		}
+	}
+	if metadata.BindingIntent != nil {
+		intent := metadata.BindingIntent
+		if intent.Namespace == "" {
+			return fmt.Errorf("secrets: legacy binding intent has no per-install namespace; refusing silent adoption")
+		}
+		if intent.Namespace != namespace {
+			return fmt.Errorf("secrets: binding intent belongs to a different installation namespace; refusing to use it")
+		}
+		if intent.Deployment == "" || intent.WorkspaceID == "" || intent.BindingsSHA256 == "" || intent.MergedSHA256 == "" ||
+			(intent.Status != SecretIntentInProgress && intent.Status != SecretIntentRejected && intent.Status != SecretIntentUncertain) {
+			return fmt.Errorf("secrets: binding intent is corrupted; refusing to provision")
+		}
+	}
+	return nil
+}
+
+// classifySecretWrites separates normal writes from uncertain intents. An
+// update intent legitimately coexists with the previous successful operation;
+// a create intent may not. Reconciled intents are forced through one explicit
+// retry even when the old fingerprint matches, because the remote outcome of
+// the earlier request remains unknown until that new request succeeds.
+func classifySecretWrites(
+	desired []desiredSecret,
+	ops map[string]WorkspaceSecretOperation,
+	intents map[string]WorkspaceSecretWriteIntent,
+	workspaceID, namespace string,
+	reconciled map[string]bool,
+) (firstWrites, updates []pendingSecretWrite, uncertain []uncertainSecretWrite, err error) {
+	for _, desiredSecret := range desired {
+		name := desiredSecret.binding.SecretName
+		envVar := desiredSecret.binding.EnvVar
+		fingerprint := secretValueFingerprint(desiredSecret.value)
+		op, hasOp := ops[name]
+		intent, hasIntent := intents[name]
+		if hasOp {
+			if op.EnvVar != envVar || op.SecretName != name || op.Namespace != namespace || op.WorkspaceID != workspaceID {
+				return nil, nil, nil, fmt.Errorf("secrets: recorded operation for %q does not match the desired env, namespace or workspace; refusing to overwrite or adopt it", name)
+			}
+		}
+		if hasIntent {
+			if intent.EnvVar != envVar || intent.SecretName != name || intent.Namespace != namespace || intent.WorkspaceID != workspaceID {
+				return nil, nil, nil, fmt.Errorf("secrets: write intent for %q does not match the desired env, namespace or workspace; explicit reconciliation is required", name)
+			}
+			if intent.Kind == SecretOpCreated && hasOp {
+				return nil, nil, nil, fmt.Errorf("secrets: create intent for %q coexists with an ownership record; metadata is inconsistent and requires reconciliation", name)
+			}
+			if intent.Kind == SecretOpUpdated && !hasOp {
+				return nil, nil, nil, fmt.Errorf("secrets: update intent for %q has no previous ownership record; refusing to invent ownership", name)
+			}
+		}
+		if hasIntent && intent.Status != SecretIntentRejected {
+			pending := pendingSecretWrite{desired: desiredSecret, kind: intent.Kind}
+			if reconciled[name] {
+				if intent.Kind == SecretOpUpdated {
+					updates = append(updates, pending)
+				} else {
+					firstWrites = append(firstWrites, pending)
+				}
+			} else {
+				uncertain = append(uncertain, uncertainSecretWrite{write: pending, intent: intent})
+			}
+			continue
+		}
+		if hasOp {
+			if op.ValueSHA256 == fingerprint {
+				continue
+			}
+			updates = append(updates, pendingSecretWrite{desired: desiredSecret, kind: SecretOpUpdated})
+		} else {
+			firstWrites = append(firstWrites, pendingSecretWrite{desired: desiredSecret, kind: SecretOpCreated})
+		}
+	}
+	return firstWrites, updates, uncertain, nil
+}
+
+// provisionWorkspaceSecrets implements issue #12 with per-install names and
+// explicit uncertain-write reconciliation. workspaceID is the stable confirmed
+// workspace resolved by the caller; it is validated, never guessed here.
+func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID string) error {
+	metadata, err := ReadWorkspaceSecretMetadata(e.st.Config)
+	if err != nil {
+		return err
+	}
+	namespace := metadata.Namespace
+	generatedNamespace := false
+	if namespace == "" {
+		if metadataHasResources(metadata) {
+			return fmt.Errorf("secrets: legacy or incomplete workspace-secret metadata exists without a per-install namespace; refusing automatic overwrite or adoption. Reconcile the fixed-prefix secrets and bindings in Studio and migrate the state explicitly")
+		}
+		namespace, err = mistralapi.NewWorkspaceSecretNamespace()
+		if err != nil {
+			return fmt.Errorf("secrets: %w", err)
+		}
+		generatedNamespace = true
+	}
+	if err := validateMetadataNamespace(metadata, namespace); err != nil {
+		return err
+	}
+	desired, err := e.desiredWorkspaceSecretsInNamespace(workspaceID, namespace)
+	if err != nil {
+		return err
+	}
+	if generatedNamespace {
+		// This save must succeed before any remote mutation. The namespace is
+		// non-sensitive and may remain persisted after a later refusal so the
+		// user sees stable names across retries.
+		if err := e.saveConfigChanges(map[string]any{mistralapi.WorkspaceSecretNamespaceConfigKey: namespace}); err != nil {
+			return fmt.Errorf("secrets: cannot persist the per-install namespace before any remote write: %w", err)
+		}
+	}
+
+	depName := e.st.Resources.DeploymentName
+	attempt := e.deps.Store.Step(e.st, StepSecrets).Attempts
+	if e.ambiguous(StepSecrets) {
+		e.deps.UI.Show(ctx, "A previous secrets attempt ended ambiguously. Recorded successful writes are skipped; every uncertain intent requires explicit reconciliation before any retry, and no intent marks a resource owned or verified.")
+	}
+	if metadata.Binding != nil {
+		if metadata.Binding.Deployment != depName || metadata.Binding.WorkspaceID != workspaceID {
+			return fmt.Errorf("secrets: recorded binding target %q/%q does not match the requested deployment %q/workspace %q; refusing to reuse it", metadata.Binding.Deployment, metadata.Binding.WorkspaceID, depName, workspaceID)
+		}
+		if !metadata.Binding.Verified {
+			return fmt.Errorf("secrets: recorded binding for %q is not verified; refusing to claim it is current — reconcile the deployment in Studio", depName)
+		}
+	}
+	if metadata.BindingIntent != nil {
+		if metadata.BindingIntent.Deployment != depName || metadata.BindingIntent.WorkspaceID != workspaceID {
+			return fmt.Errorf("secrets: binding intent target does not match the requested deployment/workspace; explicit reconciliation is required")
+		}
+		if metadata.Binding != nil {
+			return fmt.Errorf("secrets: both a binding record and a binding intent exist; metadata is inconsistent and requires reconciliation")
+		}
+	}
+
 	required := make([]config.Binding, 0, len(desired))
-	for _, d := range desired {
-		required = append(required, d.binding)
+	for _, desiredSecret := range desired {
+		required = append(required, desiredSecret.binding)
 	}
 	bindingFP := bindingsFingerprint(required)
-	bindingCurrent := bindingRec != nil && bindingRec.Deployment == depName &&
-		bindingRec.WorkspaceID == workspaceID && bindingRec.BindingsSHA256 == bindingFP
+	bindingCurrent := metadata.Binding != nil && metadata.Binding.Verified &&
+		metadata.Binding.Deployment == depName && metadata.Binding.WorkspaceID == workspaceID &&
+		metadata.Binding.Namespace == namespace && metadata.Binding.BindingsSHA256 == bindingFP
+	bindingIntent := metadata.BindingIntent
+	activeBindingIntent := bindingIntent != nil && bindingIntent.Status != SecretIntentRejected
 
-	if len(firstWrites) == 0 && len(updates) == 0 && bindingCurrent {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Workspace secrets and bindings for deployment %q are already provisioned and unchanged — nothing to do.", depName))
-		return nil
+	firstWrites, updates, uncertain, err := classifySecretWrites(desired, metadata.Operations, metadata.WriteIntents, workspaceID, namespace, nil)
+	if err != nil {
+		return err
 	}
-
-	// Phase 3: read-only GET of the recorded deployment. An incoherent
-	// target name stops everything before any write; a failed or unreadable
-	// GET only blocks the binding phase (values are workspace-scoped).
+	// Read and validate the target before any mutation. A failed GET blocks a
+	// replacing PATCH; it does not make workspace-scoped value writes unsafe.
+	// An already ambiguous operation additionally blocks all retries until the
+	// target can be read and explicitly reconciled.
 	dep, getErr := e.deps.Mistral.GetDeployment(ctx, depName)
 	bindingsKnown := false
 	if getErr == nil {
-		if dep.Name != "" && dep.Name != depName {
-			return fmt.Errorf("secrets: the deployment read-back names %q but the recorded target is %q; refusing to write anything on an incoherent target — verify the deployment in Studio", dep.Name, depName)
+		if dep.Name != depName {
+			return fmt.Errorf("secrets: the deployment read-back names %q but the recorded target is %q (an empty name is unverified); refusing to write anything on an incoherent target — verify the deployment in Studio", dep.Name, depName)
 		}
 		bindingsKnown = dep.SecretsPresent
+		if bindingsKnown {
+			allowExisting := metadata.Binding != nil || activeBindingIntent
+			if err := validateTargetBindings(dep.Secrets, required, allowExisting); err != nil {
+				return fmt.Errorf("secrets: target deployment %q failed the binding safety check: %w", depName, err)
+			}
+			present, err := requiredBindingsPresent(dep.Secrets, required)
+			if err != nil {
+				return fmt.Errorf("secrets: target deployment %q failed the binding safety check: %w", depName, err)
+			}
+			if bindingCurrent && !present {
+				// The old record is not proof of the current remote state. Repair
+				// missing required bindings through the normal confirmed merge.
+				bindingCurrent = false
+			}
+		}
+	}
+	if (len(uncertain) != 0 || activeBindingIntent) && (getErr != nil || !bindingsKnown) {
+		return fmt.Errorf("secrets: a previous write is ambiguous and the target bindings could not be read; no retry was sent. Restore read access and explicitly reconcile deployment %q in Studio before rerunning", depName)
 	}
 
-	// Phase 4: confirmation gates, then the value writes.
+	// Every uncertain secret write gets its own explicit reconciliation gate.
+	// Confirmation authorizes one retry; it never marks the secret owned.
+	reconciled := map[string]bool{}
+	for _, uncertainWrite := range uncertain {
+		name := uncertainWrite.write.desired.binding.SecretName
+		envVar := uncertainWrite.write.desired.binding.EnvVar
+		ok, confirmErr := e.deps.UI.Confirm(ctx, fmt.Sprintf("Reconciliation required for workspace secret %q (env %s) in workspace %s. A previous PUT was interrupted, timed out or returned an uncertain outcome. Verify that exact name and its current version in Studio > Secrets Manager. Confirm only after reconciling it and authorizing ONE new PUT with the currently desired value; this confirmation does not mark the secret owned.", name, envVar, workspaceID))
+		if confirmErr != nil {
+			return confirmErr
+		}
+		if !ok {
+			return fmt.Errorf("secrets: reconciliation refused for workspace secret %q; no retry was sent and it was not marked owned", name)
+		}
+		reconciled[name] = true
+	}
+	if len(reconciled) != 0 {
+		firstWrites, updates, uncertain, err = classifySecretWrites(desired, metadata.Operations, metadata.WriteIntents, workspaceID, namespace, reconciled)
+		if err != nil {
+			return err
+		}
+		if len(uncertain) != 0 {
+			return fmt.Errorf("secrets: internal reconciliation classification left uncertain writes; refusing to continue")
+		}
+	}
+
+	// A replacing PATCH has the same ambiguous-outcome problem. Reconcile it
+	// against a fresh read-back before either recording it or sending a new one.
+	if activeBindingIntent {
+		currentFP, fingerprintErr := bindingsSnapshotFingerprint(dep.Secrets)
+		if fingerprintErr != nil {
+			return fmt.Errorf("secrets: cannot reconcile the ambiguous binding PATCH on %q: %w", depName, fingerprintErr)
+		}
+		matches := currentFP == bindingIntent.MergedSHA256 && bindingFP == bindingIntent.BindingsSHA256
+		stateDescription := "the current bindings DIFFER from the persisted intent; a fresh read-merge-write will be required"
+		if matches {
+			stateDescription = "the current read-back exactly matches the persisted intended binding list; no new PATCH is needed"
+		}
+		ok, confirmErr := e.deps.UI.Confirm(ctx, fmt.Sprintf("Reconciliation required for deployment binding on %q. A previous replacing PATCH ended ambiguously or could not be verified. %s. Verify the target and every unrelated binding in Studio. Confirm only after reconciling and authorizing either recording the matching read-back as verified or ONE fresh read-merge-write; this does not silently adopt or overwrite bindings.", depName, stateDescription))
+		if confirmErr != nil {
+			return confirmErr
+		}
+		if !ok {
+			return fmt.Errorf("secrets: binding reconciliation refused for %q; no retry was sent and the binding was not marked verified", depName)
+		}
+		if matches {
+			record := WorkspaceSecretBindingRecord{
+				Deployment:     depName,
+				WorkspaceID:    workspaceID,
+				Namespace:      namespace,
+				BindingsSHA256: bindingFP,
+				MergedSHA256:   currentFP,
+				EnvVars:        envVarNames(required),
+				At:             e.deps.Now(),
+				Verified:       true,
+				Note:           "ambiguous PATCH explicitly reconciled; fresh read-back matched the persisted complete intent",
+			}
+			if err := e.saveSecretBindingRecord(record); err != nil {
+				return fmt.Errorf("secrets: reconciled bindings on %q could not be persisted: %w — the intent remains and explicit reconciliation is still required", depName, err)
+			}
+			metadata.Binding = &record
+			bindingCurrent = true
+			bindingIntent = nil
+			activeBindingIntent = false
+		}
+	}
+
+	if len(firstWrites) == 0 && len(updates) == 0 && bindingCurrent && !activeBindingIntent && getErr == nil && bindingsKnown {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Required workspace secrets and bindings for deployment %q are already provisioned and present in the target read-back — nothing to do.", depName))
+		return nil
+	}
+
 	if len(firstWrites) > 0 {
 		names := describePendingWrites(firstWrites)
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Automatic provisioning will write %d workspace secret(s) in workspace %s:\n%s\n\nWriting a name that already exists sets a NEW VERSION on that secret: the previous value stops resolving, and values are write-only — the documented API offers no way to list or read existing secrets, so the installer cannot verify these names are free. Confirm only if you accept writing these exact names (Studio > Secrets Manager shows the current names).", len(firstWrites), workspaceID, names))
+		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Automatic provisioning will write %d workspace secret(s) in workspace %s using this install's unpredictable namespace:\n%s\n\nWriting a name that already exists sets a NEW VERSION. The namespace prevents cross-install collisions by construction, but the documented API still cannot list or read names. Confirm these exact names (Studio > Secrets Manager shows current names).", len(firstWrites), workspaceID, names))
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("secrets: provisioning refused for:\n%s\nNo value was written. Remedy: create, rename or delete the conflicting secrets in Studio > Secrets Manager, then rerun", names)
+			return fmt.Errorf("secrets: provisioning refused for:\n%s\nNo value was written. Remedy: reconcile the named secrets in Studio > Secrets Manager, then rerun", names)
 		}
 	}
 	if len(updates) > 0 {
 		names := describePendingWrites(updates)
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Workspace secret(s) previously written by this installer now have a different desired value:\n%s\n\nSetting a new version replaces the value the worker resolves at its next start; the running worker keeps the old value until the deployment restarts. Confirm setting new versions on these exact names.", names))
+		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Workspace secret(s) previously written by this installer now require a new version:\n%s\n\nSetting a new version replaces the value the worker resolves at its next start; the running worker keeps the old value until restart. Confirm these exact names.", names))
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("secrets: update refused for:\n%s\nNo value was written. Remedy: reconcile the desired values or the existing secrets in Studio > Secrets Manager, then rerun", names)
+			return fmt.Errorf("secrets: update refused for:\n%s\nNo value was written. Remedy: reconcile the desired values or existing secrets in Studio > Secrets Manager, then rerun", names)
 		}
 	}
 
 	wrote := false
-	if len(firstWrites)+len(updates) > 0 {
+	queue := make([]pendingSecretWrite, 0, len(firstWrites)+len(updates))
+	queue = append(queue, firstWrites...)
+	queue = append(queue, updates...)
+	if len(queue) > 0 {
 		if err := e.markRemoteCall(StepSecrets); err != nil {
 			return err
 		}
-		queue := make([]pendingSecretWrite, 0, len(firstWrites)+len(updates))
-		queue = append(queue, firstWrites...)
-		queue = append(queue, updates...)
-		for _, w := range queue {
-			name := w.desired.binding.SecretName
-			if err := e.deps.Mistral.PutWorkspaceSecret(ctx, workspaceID, name, w.desired.value); err != nil {
-				return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — no further secret is written; already-recorded operations are kept so a rerun resumes safely. On a 403 the API key needs the Developer workspace role (Studio > Secrets Manager)", name, w.desired.binding.EnvVar, err)
+		for _, pending := range queue {
+			name := pending.desired.binding.SecretName
+			intent := WorkspaceSecretWriteIntent{
+				EnvVar:      pending.desired.binding.EnvVar,
+				SecretName:  name,
+				Namespace:   namespace,
+				Kind:        pending.kind,
+				WorkspaceID: workspaceID,
+				ValueSHA256: secretValueFingerprint(pending.desired.value),
+				Status:      SecretIntentInProgress,
+				At:          e.deps.Now(),
+				Attempt:     attempt,
+				Note:        "intent persisted before the PUT; not ownership",
 			}
-			note := "remote existence not verifiable (no documented list endpoint); write confirmed by the user"
-			if w.kind == SecretOpUpdated {
-				note = "new version on a name recorded as owned by this installer; change confirmed by the user"
+			if len(reconciled) != 0 && reconciled[name] {
+				intent.Note = "explicit reconciliation confirmed; one retry authorized; not ownership"
+			}
+			if err := e.saveSecretWriteIntent(intent); err != nil {
+				return fmt.Errorf("secrets: cannot persist the write intent for %q before the request: %w — no PUT was sent for this operation", name, err)
+			}
+			if err := e.deps.Mistral.PutWorkspaceSecret(ctx, workspaceID, name, pending.desired.value); err != nil {
+				return e.secretWriteFailed(intent, err)
+			}
+			note := "successful namespaced write; remote existence was not listable; write confirmed by the user"
+			if pending.kind == SecretOpUpdated {
+				note = "successful new version on a name recorded as owned by this installation; change confirmed by the user"
 			}
 			op := WorkspaceSecretOperation{
-				EnvVar:      w.desired.binding.EnvVar,
+				EnvVar:      pending.desired.binding.EnvVar,
 				SecretName:  name,
-				Kind:        w.kind,
+				Namespace:   namespace,
+				Kind:        pending.kind,
 				WorkspaceID: workspaceID,
-				ValueSHA256: secretValueFingerprint(w.desired.value),
+				ValueSHA256: secretValueFingerprint(pending.desired.value),
 				At:          e.deps.Now(),
 				Attempt:     attempt,
 				Note:        note,
 			}
 			if err := e.saveSecretOperation(op); err != nil {
-				return fmt.Errorf("secrets: workspace secret %q was written but its operation could not be persisted: %w — the outcome is ambiguous; reconcile in Studio > Secrets Manager before rerunning", name, err)
+				return fmt.Errorf("secrets: workspace secret %q was written but its successful operation could not be persisted: %w — the intent remains, ownership was not recorded, and explicit reconciliation is required before retry", name, err)
 			}
 			wrote = true
-			e.log("step %s: wrote workspace secret %s (env %s, %s)", StepSecrets, name, w.desired.binding.EnvVar, w.kind)
+			e.log("step %s: wrote workspace secret %s (env %s, %s)", StepSecrets, name, pending.desired.binding.EnvVar, pending.kind)
 		}
 	}
 
-	// Phase 5: bindings.
-	if bindingCurrent {
-		// References are unchanged; only values moved. Tell the user about
-		// the documented restart semantics — never restart automatically.
-		if wrote {
-			e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) changed; the binding list is unchanged. A running worker keeps the value it started with: restart the deployment in Studio (Deployments > %s) so it resolves the new versions. The installer does not restart deployments automatically.", depName))
-		}
-		return nil
-	}
 	if getErr != nil || !bindingsKnown {
-		// Values are provisioned and recorded above; only the binding is
-		// blocked, so the manual fallback covers exactly that resource.
 		reason := "the existing bindings could not be read"
 		if getErr == nil {
 			reason = "the existing bindings list is absent or unreadable"
 		}
-		e.deps.UI.Show(ctx, "Secret values were provisioned automatically; only the binding falls back to Studio because "+reason+".")
+		e.deps.UI.Show(ctx, "Secret values were provisioned automatically; the current binding state falls back to Studio because "+reason+". No current binding state is claimed as verified.")
 		return e.manualSecrets(ctx, depName, required, reason)
+	}
+	if bindingCurrent {
+		if wrote {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) changed; every required binding reference is present and unchanged in the target read-back. A running worker keeps the value it started with: restart the deployment in Studio (Deployments > %s) so it resolves the new versions. The installer does not restart deployments automatically.", depName))
+		}
+		return nil
 	}
 
 	merged := mergeBindings(dep.Secrets, required)
+	mergedFP, err := bindingsSnapshotFingerprint(merged)
+	if err != nil {
+		return fmt.Errorf("secrets: cannot fingerprint the merged bindings for %q: %w", depName, err)
+	}
 	names := make([]string, 0, len(merged))
-	for _, b := range merged {
-		names = append(names, mistralapi.BindingEnvVar(b))
+	for _, binding := range merged {
+		names = append(names, mistralapi.BindingEnvVar(binding))
 	}
 	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Bind these environment variables on deployment %q: %s. The PATCH replaces the whole spec.secrets list; unrelated existing bindings are preserved unchanged (read-merge-write, unknown fields included). Confirm the target deployment %q?", depName, strings.Join(names, ", "), depName))
 	if err != nil {
@@ -470,63 +789,112 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if err := e.markRemoteCall(StepSecrets); err != nil {
 		return err
 	}
-	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
-		return fmt.Errorf("secrets: applying the bindings on deployment %q failed: %w", depName, err)
-	}
-
-	// Verify by read-back whenever the best-effort GET contract allows it.
-	verified := false
-	note := ""
-	post, vErr := e.deps.Mistral.GetDeployment(ctx, depName)
-	switch {
-	case vErr != nil:
-		note = "post-PATCH read-back failed; bindings applied but not verified"
-	case !post.SecretsPresent:
-		note = "post-PATCH read-back returned no well-formed bindings list; bindings applied but not verified"
-	default:
-		if err := verifyAppliedBindings(dep.Secrets, post.Secrets, required); err != nil {
-			return fmt.Errorf("secrets: the bindings were sent but the read-back verification failed: %v — check Studio > Deployments > %s before continuing", err, depName)
-		}
-		verified = true
-	}
-	rec := WorkspaceSecretBindingRecord{
+	bindingIntent = &WorkspaceSecretBindingIntent{
 		Deployment:     depName,
 		WorkspaceID:    workspaceID,
+		Namespace:      namespace,
 		BindingsSHA256: bindingFP,
+		MergedSHA256:   mergedFP,
+		EnvVars:        envVarNames(required),
+		Status:         SecretIntentInProgress,
+		At:             e.deps.Now(),
+		Attempt:        attempt,
+		Note:           "intent persisted before the replacing PATCH; not verified",
+	}
+	if activeBindingIntent {
+		bindingIntent.Note = "ambiguous PATCH explicitly reconciled; one fresh read-merge-write authorized; not verified"
+	}
+	if err := e.saveSecretBindingIntent(*bindingIntent); err != nil {
+		return fmt.Errorf("secrets: cannot persist the binding intent for %q before the request: %w — no PATCH was sent", depName, err)
+	}
+	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("applying the replacing PATCH: %w", err))
+	}
+
+	post, verifyErr := e.deps.Mistral.GetDeployment(ctx, depName)
+	if verifyErr != nil {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back failed: %w", verifyErr))
+	}
+	if post.Name != depName {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back named %q instead of %q", post.Name, depName))
+	}
+	if !post.SecretsPresent {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back returned no well-formed bindings list"))
+	}
+	if err := verifyAppliedBindings(dep.Secrets, post.Secrets, required); err != nil {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("read-back verification failed: %w", err))
+	}
+	postFP, err := bindingsSnapshotFingerprint(post.Secrets)
+	if err != nil {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH binding list is malformed: %w", err))
+	}
+	if postFP != mergedFP {
+		return e.bindingWriteFailed(*bindingIntent, fmt.Errorf("post-PATCH read-back differs from the complete merged list, including unrelated bindings"))
+	}
+	record := WorkspaceSecretBindingRecord{
+		Deployment:     depName,
+		WorkspaceID:    workspaceID,
+		Namespace:      namespace,
+		BindingsSHA256: bindingFP,
+		MergedSHA256:   postFP,
 		EnvVars:        envVarNames(required),
 		At:             e.deps.Now(),
-		Verified:       verified,
-		Note:           note,
+		Verified:       true,
+		Note:           "replacing PATCH and complete semantic read-back verified",
 	}
-	if err := e.saveSecretBindingRecord(rec); err != nil {
-		return fmt.Errorf("secrets: the bindings were applied on %q but the operation could not be persisted: %w — the outcome is ambiguous; reconcile before rerunning", depName, err)
+	if err := e.saveSecretBindingRecord(record); err != nil {
+		return fmt.Errorf("secrets: bindings on %q were read back successfully but the verified record could not be persisted: %w — the intent remains and explicit reconciliation is required before retry", depName, err)
 	}
 	if wrote {
 		e.deps.UI.Show(ctx, fmt.Sprintf("Secret value(s) were written. A running worker keeps the value it started with: restart the deployment in Studio (Deployments > %s) so it resolves the new versions. The installer does not restart deployments automatically.", depName))
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Workspace secrets provisioned and bound on deployment %q.", depName))
+	e.deps.UI.Show(ctx, fmt.Sprintf("Workspace secrets provisioned and the complete binding list was verified on deployment %q.", depName))
 	return nil
 }
 
-// describePendingWrites renders the confirmation-gate list: secret names and
-// env vars only, never values.
+func (e *Engine) secretWriteFailed(intent WorkspaceSecretWriteIntent, writeErr error) error {
+	unknown := mistralapi.WorkspaceSecretWriteOutcomeUnknown(writeErr)
+	intent.At = e.deps.Now()
+	if unknown {
+		intent.Status = SecretIntentUncertain
+		intent.Note = "outcome uncertain; explicit reconciliation required; not ownership"
+	} else {
+		intent.Status = SecretIntentRejected
+		intent.Note = "request definitely rejected; not ownership"
+	}
+	if err := e.saveSecretWriteIntent(intent); err != nil {
+		return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — the outcome update could not be persisted: %v; treat the outcome as ambiguous and explicitly reconcile before retry", intent.SecretName, intent.EnvVar, writeErr, err)
+	}
+	if unknown {
+		return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — outcome ambiguous; no further secret was written, this name was NOT marked owned, and explicit reconciliation is required before any retry", intent.SecretName, intent.EnvVar, writeErr)
+	}
+	return fmt.Errorf("secrets: writing workspace secret %q (env %s) was rejected: %w — no further secret was written and this name was NOT marked owned. On a 403 the API key needs the Developer workspace role (Studio > Secrets Manager); fix the cause and rerun", intent.SecretName, intent.EnvVar, writeErr)
+}
+
+func (e *Engine) bindingWriteFailed(intent WorkspaceSecretBindingIntent, cause error) error {
+	intent.Status = SecretIntentUncertain
+	intent.At = e.deps.Now()
+	intent.Note = "PATCH outcome or verification uncertain; explicit reconciliation required; not verified"
+	if err := e.saveSecretBindingIntent(intent); err != nil {
+		return fmt.Errorf("secrets: binding operation on %q failed: %w — the uncertain intent could not be updated: %v; explicit reconciliation is required before retry", intent.Deployment, cause, err)
+	}
+	return fmt.Errorf("secrets: binding operation on %q failed: %w — outcome ambiguous or unverified; the binding was NOT marked verified and explicit reconciliation is required before any retry", intent.Deployment, cause)
+}
+
 func describePendingWrites(writes []pendingSecretWrite) string {
 	lines := make([]string, 0, len(writes))
-	for _, w := range writes {
-		lines = append(lines, fmt.Sprintf("- %s (env %s)", w.desired.binding.SecretName, w.desired.binding.EnvVar))
+	for _, write := range writes {
+		lines = append(lines, fmt.Sprintf("- %s (env %s)", write.desired.binding.SecretName, write.desired.binding.EnvVar))
 	}
 	return strings.Join(lines, "\n")
 }
 
-// verifyAppliedBindings checks a post-PATCH read-back: every required
-// binding is present with its exact reference, and every UNRELATED
-// pre-existing binding survived semantically unchanged (unknown fields
-// included). Bindings the installer owns are normalized by the merge, so
-// they are checked for presence and reference only.
+// verifyAppliedBindings checks required references and semantic preservation
+// of every unrelated pre-existing binding, including unknown fields.
 func verifyAppliedBindings(pre, post []json.RawMessage, required []config.Binding) error {
 	requiredEnv := map[string]config.Binding{}
-	for _, b := range required {
-		requiredEnv[b.EnvVar] = b
+	for _, binding := range required {
+		requiredEnv[binding.EnvVar] = binding
 	}
 	postByEnv := map[string]json.RawMessage{}
 	for _, raw := range post {
@@ -534,30 +902,38 @@ func verifyAppliedBindings(pre, post []json.RawMessage, required []config.Bindin
 		if name == "" {
 			return fmt.Errorf("the read-back contains a malformed binding entry")
 		}
+		if _, duplicate := postByEnv[name]; duplicate {
+			return fmt.Errorf("the read-back contains duplicate bindings for env %s", name)
+		}
 		postByEnv[name] = raw
 	}
-	for _, b := range required {
-		raw, ok := postByEnv[b.EnvVar]
+	for _, binding := range required {
+		raw, ok := postByEnv[binding.EnvVar]
 		if !ok {
-			return fmt.Errorf("required binding %s is missing from the read-back", b.EnvVar)
+			return fmt.Errorf("required binding %s is missing from the read-back", binding.EnvVar)
 		}
 		var got struct {
 			Reference string `json:"reference"`
 		}
 		if err := json.Unmarshal(raw, &got); err != nil {
-			return fmt.Errorf("required binding %s is malformed in the read-back", b.EnvVar)
+			return fmt.Errorf("required binding %s is malformed in the read-back", binding.EnvVar)
 		}
-		if got.Reference != b.Reference() {
-			return fmt.Errorf("required binding %s has reference %q, expected %q", b.EnvVar, got.Reference, b.Reference())
+		if got.Reference != binding.Reference() {
+			return fmt.Errorf("required binding %s has reference %q, expected %q", binding.EnvVar, got.Reference, binding.Reference())
 		}
 	}
+	preSeen := map[string]struct{}{}
 	for _, raw := range pre {
 		name := mistralapi.BindingEnvVar(raw)
 		if name == "" {
-			continue // the pre list was validated by GetDeployment; defensive
+			return fmt.Errorf("the pre-PATCH list contains a malformed binding entry")
 		}
+		if _, duplicate := preSeen[name]; duplicate {
+			return fmt.Errorf("the pre-PATCH list contains duplicate bindings for env %s", name)
+		}
+		preSeen[name] = struct{}{}
 		if _, owned := requiredEnv[name]; owned {
-			continue // installer-owned bindings are normalized by the merge
+			continue
 		}
 		postRaw, ok := postByEnv[name]
 		if !ok {
@@ -570,15 +946,13 @@ func verifyAppliedBindings(pre, post []json.RawMessage, required []config.Bindin
 	return nil
 }
 
-// jsonSemanticallyEqual compares two raw JSON objects by value, so key order
-// and whitespace do not matter but every field (known or unknown) does.
 func jsonSemanticallyEqual(a, b json.RawMessage) bool {
-	var va, vb any
-	if err := json.Unmarshal(a, &va); err != nil {
+	var valueA, valueB any
+	if err := json.Unmarshal(a, &valueA); err != nil {
 		return false
 	}
-	if err := json.Unmarshal(b, &vb); err != nil {
+	if err := json.Unmarshal(b, &valueB); err != nil {
 		return false
 	}
-	return reflect.DeepEqual(va, vb)
+	return reflect.DeepEqual(valueA, valueB)
 }

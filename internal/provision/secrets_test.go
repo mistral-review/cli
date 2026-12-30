@@ -33,17 +33,19 @@ type fakeMistralSecrets struct {
 	mu  sync.Mutex
 	srv *httptest.Server
 
-	putCalls       []putCall
-	putStatus      map[string]int // per secret name; default putDefaultStatus
-	putDefault     int
-	putEchoLeak    bool // echo the value in error bodies (redaction test)
-	getCount       int
-	getStatus      int    // default 200
-	getBody        string // override GET body ("" = default/applied)
-	patchCalls     []map[string]any
-	patchStatus    int               // default 200
-	applied        []json.RawMessage // server-side bindings after a PATCH
-	dropOnReadBack bool              // post-PATCH GET omits one required binding
+	putCalls        []putCall
+	putStatus       map[string]int // per secret name; default putDefaultStatus
+	putDefault      int
+	putEchoLeak     bool         // echo the value in error bodies (redaction test)
+	beforePut       func(string) // observes persisted intent before the request
+	getCount        int
+	getStatus       int         // default 200
+	getStatusByCall map[int]int // optional per-call override, including post-PATCH
+	getBody         string      // override GET body ("" = default/applied)
+	patchCalls      []map[string]any
+	patchStatus     int               // default 200
+	applied         []json.RawMessage // server-side bindings after a PATCH
+	dropOnReadBack  bool              // post-PATCH GET omits one required binding
 }
 
 const defaultDeploymentGetBody = `{"name": "mistral-review-worker", "spec": {"secrets": [` +
@@ -71,6 +73,9 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		value, _ := body["value"].(string)
+		if f.beforePut != nil {
+			f.beforePut(parts[1])
+		}
 		f.putCalls = append(f.putCalls, putCall{ws: parts[0], name: parts[1], value: value})
 		status := f.putDefault
 		if s, ok := f.putStatus[parts[1]]; ok {
@@ -94,8 +99,12 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 		switch r.Method {
 		case http.MethodGet:
 			f.getCount++
-			if f.getStatus != http.StatusOK {
-				w.WriteHeader(f.getStatus)
+			status := f.getStatus
+			if callStatus, ok := f.getStatusByCall[f.getCount]; ok {
+				status = callStatus
+			}
+			if status != http.StatusOK {
+				w.WriteHeader(status)
 				fmt.Fprint(w, `{"error": "boom"}`)
 				return
 			}
@@ -171,19 +180,21 @@ func (f *fakeMistralSecrets) patches() []map[string]any {
 // ---------------------------------------------------------------------------
 
 const (
-	testSecretsPEM    = "-----BEGIN RSA PRIVATE KEY-----\nMIIBFakeKeyMaterial\nLineTwo\n-----END RSA PRIVATE KEY-----\n"
-	testSecretsAPIKey = "test-mistral-key"
-	testWorkspaceID   = "ws-1"
-	testDeployment    = "mistral-review-worker"
+	testSecretsPEM      = "-----BEGIN RSA PRIVATE KEY-----\nMIIBFakeKeyMaterial\nLineTwo\n-----END RSA PRIVATE KEY-----\n"
+	testSecretsAPIKey   = "test-mistral-key"
+	testWorkspaceID     = "ws-1"
+	testDeployment      = "mistral-review-worker"
+	testSecretNamespace = "0123456789abcdef0123456789abcdef"
 )
 
 type secretsHarness struct {
-	t      *testing.T
-	fs     *fakeMistralSecrets
-	ui     *fakeUI
-	store  *state.Store
-	logBuf *bytes.Buffer
-	deps   Deps
+	t         *testing.T
+	fs        *fakeMistralSecrets
+	ui        *fakeUI
+	store     *state.Store
+	logBuf    *bytes.Buffer
+	deps      Deps
+	namespace string
 }
 
 func defaultSecretsAnswers() config.Answers {
@@ -216,7 +227,11 @@ func answersConfigMap(t *testing.T, a config.Answers) map[string]any {
 // a store without credentials.json.
 func newSecretsHarness(t *testing.T, withCredentials bool) *secretsHarness {
 	t.Helper()
-	fs := newFakeMistralSecrets(t)
+	return newSecretsHarnessWithFake(t, withCredentials, newFakeMistralSecrets(t))
+}
+
+func newSecretsHarnessWithFake(t *testing.T, withCredentials bool, fs *fakeMistralSecrets) *secretsHarness {
+	t.Helper()
 	ui := &fakeUI{confirmAnswers: map[string]bool{}, defaultConfirm: true}
 	store := state.NewStore(filepath.Join(t.TempDir(), "home"))
 	if withCredentials {
@@ -243,7 +258,7 @@ func newSecretsHarness(t *testing.T, withCredentials bool) *secretsHarness {
 		Log:     logBuf,
 		Now:     func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
 	}
-	return &secretsHarness{t: t, fs: fs, ui: ui, store: store, logBuf: logBuf, deps: deps}
+	return &secretsHarness{t: t, fs: fs, ui: ui, store: store, logBuf: logBuf, deps: deps, namespace: testSecretNamespace}
 }
 
 // newEngine creates an engine and seeds the persisted state the deploy and
@@ -261,6 +276,9 @@ func (h *secretsHarness) newEngine(t *testing.T, answers config.Answers) *Engine
 	st.Resources.BotLogin = "my-app[bot]"
 	st.Resources.TriggerKeyword = "@my-app"
 	st.Resources.DeploymentName = testDeployment
+	if h.namespace != "" {
+		st.Config[mistralapi.WorkspaceSecretNamespaceConfigKey] = h.namespace
+	}
 	if err := h.store.Save(st); err != nil {
 		t.Fatal(err)
 	}
@@ -338,6 +356,19 @@ func loadBindingRecFromStore(t *testing.T, store *state.Store) *WorkspaceSecretB
 	return &rec
 }
 
+func loadSecretsMetadataFromStore(t *testing.T, store *state.Store) WorkspaceSecretMetadata {
+	t.Helper()
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := ReadWorkspaceSecretMetadata(st.Config)
+	if err != nil {
+		t.Fatalf("decode secrets metadata: %v", err)
+	}
+	return metadata
+}
+
 // assertNoSecretLeaks checks state.json, the log and every UI surface for
 // credential values. The GitHub App ID is deliberately NOT checked: it is
 // persisted in plaintext in state.json by design (Resources.GitHubAppID).
@@ -379,12 +410,12 @@ func readStateFile(store *state.Store) (string, error) {
 // expectedSecretNames is the deterministic write order of RequiredBindings
 // for defaultSecretsAnswers with bot login my-app[bot] / keyword @my-app.
 var expectedSecretNames = []string{
-	"mistral-review-github-app-id",
-	"mistral-review-github-app-private-key",
-	"mistral-review-allowed-repositories",
-	"mistral-review-allowed-trigger-authors",
-	"mistral-review-github-app-bot-login",
-	"mistral-review-trigger-keyword",
+	"mistral-review-" + testSecretNamespace + "-github-app-id",
+	"mistral-review-" + testSecretNamespace + "-github-app-private-key",
+	"mistral-review-" + testSecretNamespace + "-allowed-repositories",
+	"mistral-review-" + testSecretNamespace + "-allowed-trigger-authors",
+	"mistral-review-" + testSecretNamespace + "-github-app-bot-login",
+	"mistral-review-" + testSecretNamespace + "-trigger-keyword",
 }
 
 // ---------------------------------------------------------------------------
@@ -462,8 +493,13 @@ func TestProvisionWorkspaceSecretsHappyPath(t *testing.T) {
 			t.Errorf("required binding %s missing", want)
 			continue
 		}
-		if !strings.HasPrefix(b["reference"].(string), "secret:workspace:mistral-review-") {
-			t.Errorf("binding %s has unexpected reference %v", want, b["reference"])
+		wantName, err := mistralapi.WorkspaceSecretName(testSecretNamespace, want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantReference := "secret:workspace:" + wantName
+		if b["reference"].(string) != wantReference {
+			t.Errorf("binding %s has reference %v, want %q", want, b["reference"], wantReference)
 		}
 	}
 
@@ -475,7 +511,7 @@ func TestProvisionWorkspaceSecretsHappyPath(t *testing.T) {
 	if rec == nil {
 		t.Fatal("no binding record persisted")
 	}
-	if !rec.Verified || rec.Deployment != testDeployment || rec.WorkspaceID != testWorkspaceID {
+	if !rec.Verified || rec.Deployment != testDeployment || rec.WorkspaceID != testWorkspaceID || rec.Namespace != testSecretNamespace || rec.MergedSHA256 == "" {
 		t.Errorf("bad binding record: %+v", rec)
 	}
 	if len(rec.EnvVars) != 6 {
@@ -494,11 +530,15 @@ func TestProvisionWorkspaceSecretsHappyPath(t *testing.T) {
 			t.Errorf("no operation record for %s", name)
 			continue
 		}
-		if op.Kind != SecretOpCreated || op.WorkspaceID != testWorkspaceID || op.ValueSHA256 == "" || op.At.IsZero() {
+		if op.Kind != SecretOpCreated || op.WorkspaceID != testWorkspaceID || op.Namespace != testSecretNamespace || op.ValueSHA256 == "" || op.At.IsZero() {
 			t.Errorf("bad operation record for %s: %+v", name, op)
 		}
 	}
-	if ops["mistral-review-github-app-private-key"].ValueSHA256 != secretValueFingerprint(testSecretsPEM) {
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if metadata.Namespace != testSecretNamespace || len(metadata.WriteIntents) != 0 || metadata.BindingIntent != nil {
+		t.Errorf("successful run left ambiguous metadata: %+v", metadata)
+	}
+	if ops[expectedSecretNames[1]].ValueSHA256 != secretValueFingerprint(testSecretsPEM) {
 		t.Error("PEM fingerprint mismatch")
 	}
 
@@ -528,19 +568,20 @@ func TestProvisionWorkspaceSecretsResumeIsNoOp(t *testing.T) {
 		t.Error("a done step must not trigger any remote call on resume")
 	}
 
-	// (b) Method-level resume (update-style reset): everything recorded and
-	// unchanged means zero remote calls inside the method too.
+	// (b) Method-level resume (update-style reset): unchanged values need no
+	// PUT or PATCH, but one read-only target GET must prove required bindings
+	// are still present before the method reports nothing to do.
 	h.resetSecretsStep(t)
 	eng3 := h.newEngine(t, defaultSecretsAnswers())
 	if err := h.runSecretsStep(t, eng3); err != nil {
 		t.Fatalf("method-level resume: %v", err)
 	}
-	if len(h.fs.puts()) != putsBefore || h.fs.gets() != getsBefore || len(h.fs.patches()) != patchesBefore {
-		t.Errorf("unchanged resume must be a no-op: puts %d->%d gets %d->%d patches %d->%d",
+	if len(h.fs.puts()) != putsBefore || h.fs.gets() != getsBefore+1 || len(h.fs.patches()) != patchesBefore {
+		t.Errorf("unchanged resume must be read-only: puts %d->%d gets %d->%d patches %d->%d",
 			putsBefore, len(h.fs.puts()), getsBefore, h.fs.gets(), patchesBefore, len(h.fs.patches()))
 	}
-	if out := h.ui.allOutput(); !strings.Contains(out, "already provisioned and unchanged") {
-		t.Error("the no-op resume was not reported")
+	if out := h.ui.allOutput(); !strings.Contains(out, "already provisioned and present in the target read-back") {
+		t.Error("the read-back-confirmed no-op resume was not reported")
 	}
 }
 
@@ -610,15 +651,15 @@ func TestProvisionWorkspaceSecretsUpdateGate(t *testing.T) {
 		t.Fatalf("expected exactly one new PUT, got %d", len(puts)-putsBefore)
 	}
 	last := puts[len(puts)-1]
-	if last.name != "mistral-review-allowed-repositories" || last.value != "octocat/hello,octocat/world" {
+	if last.name != expectedSecretNames[2] || last.value != "octocat/hello,octocat/world" {
 		t.Errorf("unexpected updated write: %+v", last)
 	}
 	if len(h.fs.patches()) != 1 {
 		t.Errorf("the binding list is unchanged: no new PATCH expected, got %d", len(h.fs.patches()))
 	}
 	ops := loadOpsFromStore(t, h.store)
-	if ops["mistral-review-allowed-repositories"].Kind != SecretOpUpdated {
-		t.Errorf("expected an updated operation record, got %+v", ops["mistral-review-allowed-repositories"])
+	if ops[expectedSecretNames[2]].Kind != SecretOpUpdated {
+		t.Errorf("expected an updated operation record, got %+v", ops[expectedSecretNames[2]])
 	}
 	if out := h.ui.allOutput(); !strings.Contains(out, "restart the deployment in Studio") {
 		t.Error("the restart notice must be shown after a value change")
@@ -626,30 +667,45 @@ func TestProvisionWorkspaceSecretsUpdateGate(t *testing.T) {
 	h.assertNoSecretLeaks(t, testSecretsPEM, testSecretsAPIKey, "wh-secret", "cs-secret")
 }
 
-// TestProvisionWorkspaceSecretsAmbiguousResume simulates a crash mid-writes:
-// the 4th PUT fails, three operations are already recorded. On resume the
-// recorded names are skipped without a remote call, the ambiguous notice is
-// shown, and only the unrecorded names are written behind the gate again.
+// TestProvisionWorkspaceSecretsAmbiguousResume proves a 500 after three
+// successful writes leaves an uncertain intent. Resume cannot retry silently:
+// refusal sends nothing, while explicit reconciliation permits only the
+// remaining writes and never rewrites the three recorded successes.
 func TestProvisionWorkspaceSecretsAmbiguousResume(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.putStatus["mistral-review-allowed-trigger-authors"] = http.StatusInternalServerError
+	h.fs.putStatus[expectedSecretNames[3]] = http.StatusInternalServerError
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	if err := h.runSecretsStep(t, eng); err == nil {
 		t.Fatal("expected the first run to fail")
 	}
-	// 4 PUTs attempted (3 succeeded + 1 failed), 3 operations recorded.
 	if len(h.fs.puts()) != 4 {
 		t.Fatalf("expected 4 PUT attempts, got %d", len(h.fs.puts()))
 	}
 	if ops := loadOpsFromStore(t, h.store); len(ops) != 3 {
 		t.Fatalf("expected 3 recorded operations, got %d", len(ops))
 	}
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if intent := metadata.WriteIntents[expectedSecretNames[3]]; intent.Status != SecretIntentUncertain {
+		t.Fatalf("failed write intent = %+v, want uncertain", intent)
+	}
 
-	// Resume: the failure is cleared; the step record is failed+remoteCalled.
-	delete(h.fs.putStatus, "mistral-review-allowed-trigger-authors")
+	delete(h.fs.putStatus, expectedSecretNames[3])
+	h.ui.confirmAnswers["Reconciliation required for workspace secret"] = false
 	eng2 := h.newEngine(t, defaultSecretsAnswers())
-	if err := h.runSecretsStep(t, eng2); err != nil {
-		t.Fatalf("resume: %v", err)
+	if err := h.runSecretsStep(t, eng2); err == nil || !strings.Contains(err.Error(), "reconciliation refused") {
+		t.Fatalf("expected reconciliation refusal, got %v", err)
+	}
+	if len(h.fs.puts()) != 4 {
+		t.Fatalf("refused reconciliation silently retried a PUT: %d", len(h.fs.puts()))
+	}
+	if ops := loadOpsFromStore(t, h.store); len(ops) != 3 {
+		t.Fatalf("refused reconciliation marked ownership: %+v", ops)
+	}
+
+	h.ui.confirmAnswers["Reconciliation required for workspace secret"] = true
+	eng3 := h.newEngine(t, defaultSecretsAnswers())
+	if err := h.runSecretsStep(t, eng3); err != nil {
+		t.Fatalf("explicitly reconciled resume: %v", err)
 	}
 	if out := h.ui.allOutput(); !strings.Contains(out, "ended ambiguously") {
 		t.Error("the ambiguity notice was not shown on resume")
@@ -658,38 +714,36 @@ func TestProvisionWorkspaceSecretsAmbiguousResume(t *testing.T) {
 	if len(puts) != 7 {
 		t.Fatalf("expected 7 total PUTs (4 + 3), got %d", len(puts))
 	}
-	// The three recorded names were NOT re-written.
 	rewritten := map[string]int{}
 	for _, p := range puts[4:] {
 		rewritten[p.name]++
 	}
-	for _, skipped := range []string{"mistral-review-github-app-id", "mistral-review-github-app-private-key", "mistral-review-allowed-repositories"} {
+	for _, skipped := range []string{expectedSecretNames[0], expectedSecretNames[1], expectedSecretNames[2]} {
 		if rewritten[skipped] != 0 {
 			t.Errorf("recorded secret %s was re-written on resume", skipped)
 		}
 	}
-	for _, written := range []string{"mistral-review-allowed-trigger-authors", "mistral-review-github-app-bot-login", "mistral-review-trigger-keyword"} {
+	for _, written := range []string{expectedSecretNames[3], expectedSecretNames[4], expectedSecretNames[5]} {
 		if rewritten[written] != 1 {
 			t.Errorf("unrecorded secret %s should be written exactly once on resume", written)
 		}
 	}
-	// The binding phase completed on resume.
 	if len(h.fs.patches()) != 1 {
 		t.Errorf("expected the binding PATCH on resume, got %d", len(h.fs.patches()))
 	}
 	if rec := loadBindingRecFromStore(t, h.store); rec == nil || !rec.Verified {
 		t.Errorf("binding record missing or unverified after resume: %+v", rec)
 	}
-	if ops := loadOpsFromStore(t, h.store); len(ops) != 6 {
-		t.Errorf("expected 6 operation records after resume, got %d", len(ops))
+	metadata = loadSecretsMetadataFromStore(t, h.store)
+	if len(metadata.Operations) != 6 || len(metadata.WriteIntents) != 0 {
+		t.Errorf("unexpected metadata after reconciled resume: %+v", metadata)
 	}
 	h.assertNoSecretLeaks(t, testSecretsPEM, testSecretsAPIKey, "wh-secret", "cs-secret")
 }
 
 // TestProvisionWorkspaceSecretsPermissionFailure proves a 403 (missing
-// Developer workspace role) stops the run, writes nothing further, records
-// nothing, and leaks nothing even when the upstream echoes the value in its
-// error body.
+// Developer workspace role) stops the run, writes nothing further, records no
+// ownership, and leaks nothing even when the upstream echoes the value.
 func TestProvisionWorkspaceSecretsPermissionFailure(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.putDefault = http.StatusForbidden
@@ -709,7 +763,11 @@ func TestProvisionWorkspaceSecretsPermissionFailure(t *testing.T) {
 		t.Error("no PATCH may be sent after a value failure")
 	}
 	if ops := loadOpsFromStore(t, h.store); len(ops) != 0 {
-		t.Errorf("a failed write must not be recorded: %v", ops)
+		t.Errorf("a failed write must not be recorded as owned: %v", ops)
+	}
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if intent := metadata.WriteIntents[expectedSecretNames[0]]; intent.Status != SecretIntentRejected {
+		t.Errorf("a definite 403 rejection should be recorded as rejected, got %+v", intent)
 	}
 	// The echoed value must not leak through the error, the UI, the log or
 	// the state file.
@@ -741,6 +799,16 @@ func TestProvisionWorkspaceSecretsNoPatchWhenGetFails(t *testing.T) {
 	if rec := loadBindingRecFromStore(t, h.store); rec != nil {
 		t.Errorf("no binding record may be persisted when no PATCH was sent: %+v", rec)
 	}
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if metadata.BindingIntent != nil {
+		t.Errorf("no PATCH intent may exist when the initial GET blocks the binding: %+v", metadata.BindingIntent)
+	}
+	if !strings.Contains(joined, testSecretNamespace) {
+		t.Error("the manual fallback must use the per-install namespace")
+	}
+	if strings.Contains(h.ui.allOutput(), "complete binding list was verified") {
+		t.Error("a failed GET must not be claimed as verified")
+	}
 }
 
 func TestProvisionWorkspaceSecretsRefusesIncoherentTarget(t *testing.T) {
@@ -769,6 +837,13 @@ func TestProvisionWorkspaceSecretsVerificationFailure(t *testing.T) {
 	}
 	if rec := loadBindingRecFromStore(t, h.store); rec != nil {
 		t.Errorf("an unverified binding must not be recorded as applied: %+v", rec)
+	}
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if metadata.BindingIntent == nil || metadata.BindingIntent.Status != SecretIntentUncertain {
+		t.Errorf("unreadable verification must leave an uncertain binding intent: %+v", metadata.BindingIntent)
+	}
+	if strings.Contains(h.ui.allOutput(), "complete binding list was verified") {
+		t.Error("an unreadable read-back must not be claimed as verified")
 	}
 }
 
