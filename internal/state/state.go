@@ -296,7 +296,7 @@ var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 func (s *Store) Wipe() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := refuseDangerousDir(s.dir); err != nil {
+	if err := refuseDangerousDir(s.dir, "wipe"); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(s.dir); err != nil {
@@ -354,16 +354,17 @@ func (s *Store) Wipe() error {
 	return nil
 }
 
-// refuseDangerousDir refuses store directories whose recursive removal would
-// be catastrophic or ambiguous: the empty path, the filesystem root and the
-// user's home directory (also after resolving symlinks).
-func refuseDangerousDir(dir string) error {
+// refuseDangerousDir refuses store directories whose use would be catastrophic
+// or ambiguous: the empty path, the filesystem root and the user's home
+// directory (also after resolving symlinks). op names the calling operation in
+// the error messages ("wipe", "write").
+func refuseDangerousDir(dir, op string) error {
 	if strings.TrimSpace(dir) == "" {
-		return fmt.Errorf("state: refusing to wipe an empty store directory path")
+		return fmt.Errorf("state: %s: refusing an empty store directory path", op)
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return fmt.Errorf("state: resolve store directory %q: %w", dir, err)
+		return fmt.Errorf("state: %s: resolve store directory %q: %w", op, dir, err)
 	}
 	candidates := []string{abs}
 	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
@@ -377,10 +378,10 @@ func refuseDangerousDir(dir string) error {
 	for _, c := range candidates {
 		vol := filepath.VolumeName(c)
 		if c == string(filepath.Separator) || c == vol+string(filepath.Separator) {
-			return fmt.Errorf("state: refusing to wipe the filesystem root %q", c)
+			return fmt.Errorf("state: %s: refusing the filesystem root %q as store directory", op, c)
 		}
 		if homeAbs != "" && c == homeAbs {
-			return fmt.Errorf("state: refusing to wipe the home directory %q; point --home at a dedicated subdirectory", c)
+			return fmt.Errorf("state: %s: refusing the home directory %q as store directory; point --home at a dedicated subdirectory", op, c)
 		}
 	}
 	return nil
@@ -389,11 +390,8 @@ func refuseDangerousDir(dir string) error {
 func (s *Store) writeJSON(name string, v any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return fmt.Errorf("state: create dir %s: %w", s.dir, err)
-	}
-	if err := secureDir(s.dir); err != nil {
-		return fmt.Errorf("state: secure dir %s: %w", s.dir, err)
+	if err := s.prepareDir(); err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -418,6 +416,45 @@ func (s *Store) writeJSON(name string, v any) error {
 	}
 	if err := os.Rename(tmpName, filepath.Join(s.dir, name)); err != nil {
 		return fmt.Errorf("state: rename into %s: %w", name, err)
+	}
+	return nil
+}
+
+// prepareDir makes sure the store directory exists and is user-only before any
+// file is written. Because --home is user-customizable, a pre-existing
+// directory is only ever VERIFIED, never modified: its permissions or ACLs are
+// never replaced, since it may be a shared or third-party folder. A directory
+// the tool creates itself is created 0700 and secured. Dangerous targets (empty
+// path, filesystem root, the user's home directory, a symlink) are refused
+// before any modification, with an explicit error pointing at a dedicated
+// directory.
+func (s *Store) prepareDir() error {
+	if err := refuseDangerousDir(s.dir, "write"); err != nil {
+		return err
+	}
+	info, err := os.Lstat(s.dir)
+	switch {
+	case err == nil:
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("state: refusing store directory %q: it is a symlink; point --home at a dedicated real directory", s.dir)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("state: refusing store directory %q: not a directory", s.dir)
+		}
+	case os.IsNotExist(err):
+		if err := os.MkdirAll(s.dir, 0o700); err != nil {
+			return fmt.Errorf("state: create dir %s: %w", s.dir, err)
+		}
+		if err := secureDir(s.dir); err != nil {
+			return fmt.Errorf("state: secure dir %s: %w", s.dir, err)
+		}
+	default:
+		return fmt.Errorf("state: inspect store directory %s: %w", s.dir, err)
+	}
+	// Verify only: a pre-existing directory is used when it is already
+	// user-only and refused otherwise — its rights are never replaced.
+	if err := CheckDirPermissions(s.dir); err != nil {
+		return fmt.Errorf("state: refusing store directory %q: %v; point --home at a dedicated directory with user-only permissions", s.dir, err)
 	}
 	return nil
 }

@@ -74,6 +74,11 @@ type manifestEntry struct {
 	value     string
 	expiresAt time.Time
 	codeCh    chan string
+	// delivered records that the single callback delivery already happened.
+	// The entry stays registered until WaitForManifestCode consumes the code
+	// or abandons the wait, so a callback that arrives before the wait still
+	// delivers exactly once.
+	delivered bool
 }
 
 type registration struct {
@@ -309,29 +314,48 @@ func (s *Server) RegisterManifestState(state string, expiresAt time.Time) error 
 }
 
 // WaitForManifestCode implements provision.Browser. It blocks until the
-// callback delivers a code, the context ends, or the state expires.
+// callback delivers a code, the context ends, or the state expires. The
+// delivery may happen before this wait starts: the entry stays registered
+// until the code is consumed here or the wait is abandoned, and every exit
+// path removes the entry exactly once.
 func (s *Server) WaitForManifestCode(ctx context.Context, state string) (string, error) {
 	s.mu.Lock()
 	entry, ok := s.states[state]
+	now := s.now()
 	s.mu.Unlock()
 	if !ok {
 		return "", ErrStateInvalid
 	}
-	wait := time.Until(entry.expiresAt)
+	wait := entry.expiresAt.Sub(now)
 	if wait <= 0 {
+		s.forgetManifestState(state, entry)
 		return "", ErrStateExpired
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case code := <-entry.codeCh:
+		s.forgetManifestState(state, entry)
 		return code, nil
 	case <-ctx.Done():
+		s.forgetManifestState(state, entry)
 		return "", ctx.Err()
 	case <-timer.C:
+		s.forgetManifestState(state, entry)
 		return "", ErrStateExpired
 	case <-s.closed:
+		s.forgetManifestState(state, entry)
 		return "", fmt.Errorf("webui: assistant closed")
+	}
+}
+
+// forgetManifestState removes the entry when it is still the registered one,
+// so a stale waiter never drops a re-registered state.
+func (s *Server) forgetManifestState(state string, entry *manifestEntry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.states[state] == entry {
+		delete(s.states, state)
 	}
 }
 
@@ -526,7 +550,7 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 	entry, ok := s.states[stateParam]
 	if ok {
 		// Constant-time comparison of the presented state against the stored
-		// value, then single-use invalidation.
+		// value.
 		if subtle.ConstantTimeCompare([]byte(stateParam), []byte(entry.value)) != 1 {
 			ok = false
 		}
@@ -535,19 +559,33 @@ func (s *Server) handleCallback(w http.ResponseWriter, r *http.Request) {
 		delete(s.states, stateParam)
 		ok = false
 	}
-	if ok {
-		delete(s.states, stateParam) // single-use
+	if ok && entry.delivered {
+		// Duplicate or replay: the single delivery already happened.
+		ok = false
+	}
+	var errMsg string
+	switch {
+	case !ok:
+		errMsg = "invalid, expired or already-used state"
+	case code == "":
+		// A callback without a code (for example the user denied on GitHub)
+		// is refused without consuming the state: a correct callback can
+		// still deliver until the state expires.
+		errMsg = "missing code"
+	default:
+		// Single delivery, marked and sent while holding the lock: the
+		// channel is buffered (cap 1) and this is its only send, so it never
+		// blocks. The entry stays registered until WaitForManifestCode
+		// consumes the code or abandons the wait, so a callback that arrives
+		// before the wait still delivers.
+		entry.delivered = true
+		entry.codeCh <- code
 	}
 	s.mu.Unlock()
-	if !ok {
-		http.Error(w, "invalid, expired or already-used state", http.StatusBadRequest)
+	if errMsg != "" {
+		http.Error(w, errMsg, http.StatusBadRequest)
 		return
 	}
-	if code == "" {
-		http.Error(w, "missing code", http.StatusBadRequest)
-		return
-	}
-	entry.codeCh <- code
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := s.templates.ExecuteTemplate(w, "callback.html", struct{ BaseURL string }{BaseURL: s.baseURL}); err != nil {
 		http.Error(w, "template error", http.StatusInternalServerError)

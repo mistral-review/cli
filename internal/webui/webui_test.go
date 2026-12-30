@@ -2,11 +2,13 @@ package webui
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,6 +264,238 @@ func TestWaitForManifestCodeExpiry(t *testing.T) {
 	_, err := s.WaitForManifestCode(context.Background(), state)
 	if err != ErrStateExpired {
 		t.Errorf("err = %v, want ErrStateExpired", err)
+	}
+}
+
+// TestManifestCallbackDeliveredBeforeWait covers the order where the browser
+// redirect lands before WaitForManifestCode starts (fast callback right after
+// Open). The delivery must still reach the wait, exactly once.
+func TestManifestCallbackDeliveredBeforeWait(t *testing.T) {
+	s := newTestServer(t)
+	state := "early-callback-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// The callback completes fully before the wait starts.
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=early-code&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status = %d, want 200", resp.StatusCode)
+	}
+	code, err := s.WaitForManifestCode(context.Background(), state)
+	if err != nil {
+		t.Fatalf("wait after early callback: %v", err)
+	}
+	if code != "early-code" {
+		t.Errorf("delivered code = %q, want %q", code, "early-code")
+	}
+	// Consumed exactly once: a replayed callback and a second wait are refused.
+	resp, err = http.Get(s.URL() + "/github/manifest/callback?code=replay&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("replayed callback status = %d, want 400", resp.StatusCode)
+	}
+	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+		t.Errorf("second wait err = %v, want ErrStateInvalid", err)
+	}
+}
+
+// TestManifestCallbackDeliveredWhileWaiting covers the order where the waiter
+// is already blocked when the callback lands. Either interleaving of the two
+// goroutines must deliver the same single code.
+func TestManifestCallbackDeliveredWhileWaiting(t *testing.T) {
+	s := newTestServer(t)
+	state := "waiting-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	type waitResult struct {
+		code string
+		err  error
+	}
+	resultCh := make(chan waitResult, 1)
+	go func() {
+		code, err := s.WaitForManifestCode(context.Background(), state)
+		resultCh <- waitResult{code, err}
+	}()
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=streamed-code&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case r := <-resultCh:
+		if r.err != nil {
+			t.Fatalf("wait: %v", r.err)
+		}
+		if r.code != "streamed-code" {
+			t.Errorf("delivered code = %q, want %q", r.code, "streamed-code")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("code never delivered")
+	}
+}
+
+// TestManifestCallbackEmptyCodeKeepsState proves a callback without a code is
+// refused without consuming the state: a correct callback can still deliver.
+func TestManifestCallbackEmptyCodeKeepsState(t *testing.T) {
+	s := newTestServer(t)
+	state := "empty-code-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty-code callback status = %d, want 400", resp.StatusCode)
+	}
+	// The state is still valid: the correct callback delivers.
+	resp, err = http.Get(s.URL() + "/github/manifest/callback?code=real-code&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("callback after empty-code refusal status = %d, want 200", resp.StatusCode)
+	}
+	code, err := s.WaitForManifestCode(context.Background(), state)
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if code != "real-code" {
+		t.Errorf("delivered code = %q, want %q", code, "real-code")
+	}
+}
+
+// TestManifestCallbackConcurrentDuplicates fires many callbacks for the same
+// state concurrently: exactly one may deliver, and the wait consumes exactly
+// one code, whatever the goroutine interleaving.
+func TestManifestCallbackConcurrentDuplicates(t *testing.T) {
+	s := newTestServer(t)
+	state := "concurrent-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	start := make(chan struct{})
+	statuses := make(chan int, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			resp, err := http.Get(fmt.Sprintf("%s/github/manifest/callback?code=code-%d&state=%s", s.URL(), i, state))
+			if err != nil {
+				statuses <- -1
+				return
+			}
+			resp.Body.Close()
+			statuses <- resp.StatusCode
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(statuses)
+	okCount := 0
+	for status := range statuses {
+		switch status {
+		case http.StatusOK:
+			okCount++
+		case http.StatusBadRequest:
+		default:
+			t.Errorf("unexpected callback status %d", status)
+		}
+	}
+	if okCount != 1 {
+		t.Errorf("successful callbacks = %d, want exactly 1", okCount)
+	}
+	code, err := s.WaitForManifestCode(context.Background(), state)
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	if !strings.HasPrefix(code, "code-") {
+		t.Errorf("delivered code = %q, want one of code-0..code-%d", code, n-1)
+	}
+	// The single consumption is over: any further wait or callback is refused.
+	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+		t.Errorf("second wait err = %v, want ErrStateInvalid", err)
+	}
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=late&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("callback after consumption status = %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestWaitForManifestCodeAbandonCleansUp proves that abandoning the wait
+// (context cancellation) removes the state: a late callback is refused and a
+// new wait fails fast, wherever the cancellation lands relative to the lookup.
+func TestWaitForManifestCodeAbandonCleansUp(t *testing.T) {
+	s := newTestServer(t)
+	state := "abandoned-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := s.WaitForManifestCode(ctx, state)
+		waitErr <- err
+	}()
+	cancel()
+	if err := <-waitErr; err != context.Canceled {
+		t.Errorf("wait err = %v, want context.Canceled", err)
+	}
+	// Cleanup after abandon: the state is gone.
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=late&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("callback after abandon status = %d, want 400", resp.StatusCode)
+	}
+	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+		t.Errorf("wait on abandoned state err = %v, want ErrStateInvalid", err)
+	}
+}
+
+// TestWaitForManifestCodeExpiredAtStartCleansUp proves a state already expired
+// when the wait starts is refused, removed, and never deliverable afterwards.
+// The injected clock makes the expiry deterministic.
+func TestWaitForManifestCodeExpiredAtStartCleansUp(t *testing.T) {
+	s := newTestServer(t)
+	state := "expired-at-start-state"
+	if err := s.RegisterManifestState(state, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	s.SetNow(func() time.Time { return time.Now().Add(2 * time.Hour) })
+	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateExpired {
+		t.Errorf("wait err = %v, want ErrStateExpired", err)
+	}
+	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=late&state=" + state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("callback on cleaned-up expired state status = %d, want 400", resp.StatusCode)
 	}
 }
 

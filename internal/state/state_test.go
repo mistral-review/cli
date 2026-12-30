@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,150 @@ func TestFilePermissions(t *testing.T) {
 	}
 	if err := CheckDirPermissions(store.Dir()); err != nil {
 		t.Errorf("dir: %v", err)
+	}
+}
+
+// TestSaveRefusesDangerousDirs proves the write path refuses catastrophic
+// targets before any modification. The home directory is faked through the
+// environment so the real home is never referenced, let alone touched.
+func TestSaveRefusesDangerousDirs(t *testing.T) {
+	for name, dir := range map[string]string{
+		"empty": "",
+		"root":  string(filepath.Separator),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := NewStore(dir).Save(NewState(time.Now())); err == nil || !strings.Contains(err.Error(), "refusing") {
+				t.Errorf("save to %q should be refused, got %v", dir, err)
+			}
+		})
+	}
+	t.Run("file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "afile")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := NewStore(path).Save(NewState(time.Now())); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("save to a file path should be refused, got %v", err)
+		}
+	})
+	t.Run("home", func(t *testing.T) {
+		fakeHome := filepath.Join(t.TempDir(), "fake-home")
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+		if err := NewStore(fakeHome).Save(NewState(time.Now())); err == nil || !strings.Contains(err.Error(), "refusing") {
+			t.Errorf("save to the home directory should be refused, got %v", err)
+		}
+		if _, err := os.Lstat(fakeHome); !os.IsNotExist(err) {
+			t.Errorf("refused save must not create the home directory")
+		}
+	})
+}
+
+// TestSaveRefusesSymlinkDir proves a symlinked store directory is refused
+// before any modification and the link target keeps its exact rights.
+func TestSaveRefusesSymlinkDir(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	beforeInfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCheck := CheckDirPermissions(target)
+	if err := NewStore(link).Save(NewState(time.Now())); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("save through a symlinked store dir should be refused, got %v", err)
+	}
+	// The target is untouched: no state file, same mode, same posture.
+	if _, err := os.Lstat(filepath.Join(target, StateFile)); !os.IsNotExist(err) {
+		t.Errorf("refused save must not write into the symlink target")
+	}
+	afterInfo, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeInfo.Mode() != afterInfo.Mode() {
+		t.Errorf("symlink target mode changed: %v -> %v", beforeInfo.Mode(), afterInfo.Mode())
+	}
+	if afterCheck := CheckDirPermissions(target); (afterCheck == nil) != (beforeCheck == nil) {
+		t.Errorf("symlink target user-only posture changed: before %v, after %v", beforeCheck, afterCheck)
+	}
+}
+
+// TestSaveRefusesSharedDir proves a pre-existing directory that is not
+// user-only — a potentially shared, third-party folder such as /tmp — is
+// refused and its rights are never replaced.
+func TestSaveRefusesSharedDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		// MkdirAll honors the umask; force the shared mode explicitly.
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	thirdParty := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(thirdParty, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	beforeInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeCheck := CheckDirPermissions(dir)
+	if beforeCheck == nil {
+		t.Fatal("fixture dir should not be user-only")
+	}
+	if err := NewStore(dir).Save(NewState(time.Now())); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("save into a shared dir should be refused, got %v", err)
+	}
+	// Rights preserved: same mode, same posture, no state file written, and
+	// the third-party content is intact.
+	afterInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beforeInfo.Mode() != afterInfo.Mode() {
+		t.Errorf("shared dir mode changed: %v -> %v", beforeInfo.Mode(), afterInfo.Mode())
+	}
+	if afterCheck := CheckDirPermissions(dir); (afterCheck == nil) != (beforeCheck == nil) {
+		t.Errorf("shared dir user-only posture changed: before %v, after %v", beforeCheck, afterCheck)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, StateFile)); !os.IsNotExist(err) {
+		t.Errorf("refused save must not write state.json into the shared dir")
+	}
+	if data, err := os.ReadFile(thirdParty); err != nil || string(data) != "mine" {
+		t.Errorf("third-party file touched: %q, %v", data, err)
+	}
+}
+
+// TestSaveReusesExistingDedicatedDir proves a pre-existing directory that is
+// already user-only — a dedicated store left by a previous run — is reused
+// without error, and repeated saves keep working.
+func TestSaveReusesExistingDedicatedDir(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := secureDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(dir)
+	if err := store.Save(NewState(time.Now())); err != nil {
+		t.Fatalf("save into an existing dedicated dir: %v", err)
+	}
+	if err := store.Save(NewState(time.Now())); err != nil {
+		t.Fatalf("second save into the same dir: %v", err)
+	}
+	if err := CheckDirPermissions(dir); err != nil {
+		t.Errorf("dir permissions after saves: %v", err)
 	}
 }
 
@@ -128,7 +273,7 @@ func TestLoadMissing(t *testing.T) {
 }
 
 func TestMarkStepAttempts(t *testing.T) {
-	store := NewStore(t.TempDir())
+	store := NewStore(filepath.Join(t.TempDir(), "home"))
 	st := NewState(time.Now())
 	if err := store.MarkStep(st, "deploy", StatusInProgress, ""); err != nil {
 		t.Fatal(err)
@@ -301,7 +446,7 @@ func TestStateFileContainsNoCredentialValues(t *testing.T) {
 	// The state file must never contain credential values even when a caller
 	// mistakenly puts them in a detail string: this test documents the
 	// contract that redaction happens before persisting (see provision tests).
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "home")
 	store := NewStore(dir)
 	st := NewState(time.Now())
 	st.Resources.GitHubAppSlug = "app"

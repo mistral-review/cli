@@ -25,8 +25,11 @@ assistant — that drives the installation from the browser.
 ## GitHub callback state
 
 - The manifest flow `state` is 32 random bytes, stored server-side with a
-  1-hour expiry, compared in constant time, and **single-use**: it is deleted
-  on first valid use, so a replayed callback is rejected.
+  1-hour expiry, compared in constant time, and **single-use**: the first
+  valid callback delivers the code exactly once — whether it lands before or
+  after the installer starts waiting — and any duplicate, replayed, expired
+  or code-less callback is rejected. The state is removed when the code is
+  consumed or the wait is abandoned.
 - The callback only records the temporary `code` locally; the code is exchanged
   server-side with `api.github.com` within the hour. Neither the code nor any
   credential is ever rendered into a page.
@@ -38,6 +41,12 @@ assistant — that drives the installation from the browser.
 - Credentials (App PEM, client secret, webhook secret) live only in
   `~/.mistral-review/credentials.json` (0600, directory 0700). The Mistral API
   key is read from `MISTRAL_API_KEY` at call time and never persisted.
+- The store directory is created `0700` on first use. A pre-existing directory
+  is only used when it is already user-only: the filesystem root, the home
+  directory, a symlink and shared (non-user-only) folders — including a
+  custom `--home` — are refused with an explicit error before any
+  modification, so the CLI never replaces the permissions or ACLs of a
+  third-party directory.
 - The CLI talks directly to `api.github.com` and `api.mistral.ai` over HTTPS.
   **No credential is ever transmitted to the project site, the landing page,
   or any third party.** The web assistant only ever talks to its own loopback
