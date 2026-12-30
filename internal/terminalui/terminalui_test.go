@@ -4,10 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/charmbracelet/x/term"
 
 	"github.com/mistral-review/cli/internal/provision"
 )
@@ -125,6 +131,95 @@ func TestHiddenNeverEchoes(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "super-secret-key") {
 		t.Errorf("hidden value echoed to output:\n%s", out.String())
+	}
+}
+
+// TestSyncWriterFdForwarding covers the TTY-detection contract the Huh forms
+// rely on: bubbletea asserts the form output to term.File and, on Windows,
+// enables virtual-terminal processing on the returned handle. A wrapper that
+// hides the descriptor would silently disable both.
+func TestSyncWriterFdForwarding(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sw := newSyncWriter(f)
+	if sw.Fd() != f.Fd() {
+		t.Errorf("Fd = %d, want the wrapped file's %d", sw.Fd(), f.Fd())
+	}
+	// Compile-time proof that bubbletea's type assertion succeeds.
+	var _ term.File = sw
+
+	// A non-file writer must report an invalid descriptor that every TTY
+	// check treats as "not a terminal" (no panic, no false positive).
+	buf := newSyncWriter(&bytes.Buffer{})
+	if buf.Fd() != invalidFd {
+		t.Errorf("Fd = %#x, want invalidFd %#x", buf.Fd(), invalidFd)
+	}
+	if term.IsTerminal(buf.Fd()) {
+		t.Error("invalid descriptor reported as a terminal")
+	}
+}
+
+// TestSyncWriterCloseIsNoOp guards the shared writer: bubbletea's renderer
+// may close its output, and doing so must never close the underlying stream
+// the UI and stage tracker still write to.
+func TestSyncWriterCloseIsNoOp(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	sw := newSyncWriter(f)
+	if err := sw.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := sw.Write([]byte("still-open")); err != nil {
+		t.Errorf("write through syncWriter after Close failed: %v", err)
+	}
+	if _, err := f.WriteString("-direct"); err != nil {
+		t.Errorf("underlying file was closed by syncWriter.Close: %v", err)
+	}
+}
+
+// overlapDetectWriter fails the test if two Write calls ever overlap,
+// which is exactly what syncWriter's mutex must prevent.
+type overlapDetectWriter struct {
+	active     atomic.Int32
+	overlapped atomic.Bool
+	buf        bytes.Buffer
+}
+
+func (w *overlapDetectWriter) Write(p []byte) (int, error) {
+	if w.active.Add(1) > 1 {
+		w.overlapped.Store(true)
+	}
+	time.Sleep(time.Millisecond) // widen the race window
+	n, err := w.buf.Write(p)
+	w.active.Add(-1)
+	return n, err
+}
+
+func TestSyncWriterSerializesConcurrentWrites(t *testing.T) {
+	w := &overlapDetectWriter{}
+	sw := newSyncWriter(w)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				fmt.Fprintf(sw, "goroutine-%d-write-%d\n", g, i)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if w.overlapped.Load() {
+		t.Error("concurrent writes overlapped: syncWriter did not serialize them")
+	}
+	if got := strings.Count(w.buf.String(), "\n"); got != 8*50 {
+		t.Errorf("wrote %d complete lines, want %d", got, 8*50)
 	}
 }
 

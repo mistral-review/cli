@@ -76,11 +76,36 @@ const (
 // or captured.
 var errNonTerminalSecret = errors.New("cannot prompt for a secret on a non-terminal stdin: set MISTRAL_API_KEY in the environment instead (a secret is never echoed, logged or persisted)")
 
+// invalidFd is reported by syncWriter.Fd when the wrapped writer has no file
+// descriptor. Every TTY check (term.IsTerminal, console mode queries) fails
+// on it, which is exactly the "not a terminal" answer those callers need.
+const invalidFd = ^uintptr(0)
+
 // syncWriter serializes writes coming from the UI, the Huh forms and the
 // stage tracker, which all share the same output.
+//
+// It also implements term.File (Fd, Read, Close) so TTY-aware consumers —
+// bubbletea, which drives the Huh forms — still detect the wrapped terminal:
+// without Fd the form output looks like a plain pipe, window size queries
+// fail and, on Windows, bubbletea never enables virtual-terminal processing
+// on the console handle, so ANSI sequences would render as raw text. Read
+// and Close exist only to satisfy that interface: bubbletea never reads the
+// form output, and Close is deliberately a no-op so the shared underlying
+// writer is never closed from under the UI.
 type syncWriter struct {
 	mu sync.Mutex
 	w  io.Writer
+	f  *os.File // wrapped file, nil when w is not an *os.File
+}
+
+// newSyncWriter wraps w for serialized writes, remembering the underlying
+// file when there is one so Fd can forward it.
+func newSyncWriter(w io.Writer) *syncWriter {
+	s := &syncWriter{w: w}
+	if f, ok := w.(*os.File); ok {
+		s.f = f
+	}
+	return s
 }
 
 func (s *syncWriter) Write(p []byte) (int, error) {
@@ -89,15 +114,43 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
+// Fd implements term.File: it forwards the wrapped file's descriptor, or
+// invalidFd when the writer is not a file.
+func (s *syncWriter) Fd() uintptr {
+	if s.f == nil {
+		return invalidFd
+	}
+	return s.f.Fd()
+}
+
+// Read implements term.File. Nothing reads the form output; it forwards to
+// the wrapped reader when there is one so the interface contract stays
+// honest.
+func (s *syncWriter) Read(p []byte) (int, error) {
+	if r, ok := s.w.(io.Reader); ok {
+		return r.Read(p)
+	}
+	return 0, errors.New("terminalui: syncWriter is not readable")
+}
+
+// Close implements term.File as a no-op: the underlying writer is shared
+// with the UI and the stage tracker and must outlive any single form.
+func (s *syncWriter) Close() error { return nil }
+
 // UI prompts on the terminal. It implements provision.UI and the optional
 // typed widgets described in the package doc.
 type UI struct {
-	rawIn io.Reader     // unbuffered input, handed to Huh forms
-	in    *bufio.Reader // buffered input for line-based prompts
-	out   *syncWriter   // serialized output shared with forms and stages
-	mode  Mode
-	color bool
-	width int
+	rawIn  io.Reader     // unbuffered input, handed to Huh forms
+	in     *bufio.Reader // buffered input for line-based prompts
+	out    *syncWriter   // serialized output shared with forms and stages
+	errOut io.Writer     // cue output for prompts that must stay visible when out is redirected (default os.Stderr)
+	mode   Mode
+	color  bool
+	width  int
+
+	// hiddenMu serializes hidden (no-echo) reads so two prompts can never
+	// disable echo or consume input concurrently on the same terminal.
+	hiddenMu sync.Mutex
 
 	// onCancel is called when the user aborts an interactive prompt
 	// (Ctrl-C / esc). The entrypoint wires it to the setup context cancel
@@ -118,11 +171,12 @@ type UI struct {
 func New(in io.Reader, out io.Writer) *UI {
 	mode := DetectMode(in, out)
 	u := &UI{
-		rawIn: in,
-		in:    bufio.NewReader(in),
-		out:   &syncWriter{w: out},
-		mode:  mode,
-		now:   time.Now,
+		rawIn:  in,
+		in:     bufio.NewReader(in),
+		out:    newSyncWriter(out),
+		errOut: os.Stderr,
+		mode:   mode,
+		now:    time.Now,
 	}
 	u.color = mode != ModePlain && colorsEnabled(out)
 	if mode != ModePlain && !u.color {
@@ -388,28 +442,44 @@ func (u *UI) MultiSelect(ctx context.Context, title string, options []string, de
 }
 
 // Hidden is an optional typed widget (not part of provision.UI): it reads a
-// secret with no echo. Interactive mode uses a masked Huh input; accessible
-// mode reads the TTY with echo disabled; plain mode refuses — a secret must
-// never be read from a pipe, file or other non-terminal input. The value is
-// returned to the caller only; it is never written to the output.
+// secret with no echo. The decision is based on stdin, not on the display
+// mode: whenever stdin is a terminal the secret is read from it with echo
+// disabled — interactive mode uses a masked Huh input, other modes (accessible,
+// TERM=dumb, or stdout redirected to a file or pipe) read the TTY directly.
+// When the UI output is not a terminal the prompt is written to errOut
+// (stderr by default) so it stays visible. Piped or redirected stdin is
+// always refused: a secret must never be read from a pipe or file where it
+// could be echoed or captured. The value is returned to the caller only; it
+// is never written to any output.
 func (u *UI) Hidden(ctx context.Context, prompt string) (string, error) {
 	if u.readSecret != nil {
 		fmt.Fprintf(u.out, "%s ", prompt)
 		return u.readSecret()
 	}
-	switch u.mode {
-	case ModeInteractive:
-		return u.hiddenInteractive(ctx, prompt)
-	case ModeAccessible:
-		f, ok := u.rawIn.(*os.File)
-		if !ok || !term.IsTerminal(f.Fd()) {
-			return "", errNonTerminalSecret
-		}
-		fmt.Fprintf(u.out, "%s ", prompt)
-		return u.readPasswordCtx(ctx, f)
-	default:
+	f, ok := u.rawIn.(*os.File)
+	if !ok || !term.IsTerminal(f.Fd()) {
 		return "", errNonTerminalSecret
 	}
+	if u.mode == ModeInteractive {
+		return u.hiddenInteractive(ctx, prompt)
+	}
+	u.hiddenMu.Lock()
+	defer u.hiddenMu.Unlock()
+	// The prompt goes to the UI output when it is a terminal; otherwise to
+	// errOut so the user still sees it when stdout is redirected.
+	w := io.Writer(u.out)
+	if !term.IsTerminal(u.out.Fd()) {
+		w = u.errOut
+		fmt.Fprintln(w, "note: stdout is not a terminal; the hidden prompt is shown here on stderr (input is never echoed).")
+	}
+	fmt.Fprintf(w, "%s ", prompt)
+	line, err := u.readPasswordCtx(ctx, f)
+	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		// End the prompt line once the read completed (success or error),
+		// but not on cancellation, matching the historic behavior.
+		fmt.Fprintln(w)
+	}
+	return line, err
 }
 
 // Note is an optional typed widget (not part of provision.UI): it prints a
@@ -459,29 +529,18 @@ func (u *UI) LogWriter(next io.Writer) io.Writer {
 	return u.stages.logWriter(next)
 }
 
-// readPasswordCtx reads a line from the TTY with echo disabled, honoring
-// ctx cancellation. The blocked read goroutine is abandoned on cancellation;
-// the process exits right after, which reclaims it.
+// readPasswordCtx reads one line from the TTY f with echo disabled, honoring
+// ctx cancellation. The read is cancellable on every supported platform
+// (see readpassword_*.go): the terminal state is restored before return on
+// every path — including Ctrl-C, which the entrypoint maps to ctx
+// cancellation — and no reader goroutine is left blocked on the terminal to
+// steal the next prompt's input.
 func (u *UI) readPasswordCtx(ctx context.Context, f *os.File) (string, error) {
-	type result struct {
-		line string
-		err  error
+	line, err := readPasswordTTY(ctx, f)
+	if err != nil {
+		return "", err
 	}
-	ch := make(chan result, 1)
-	go func() {
-		b, err := term.ReadPassword(f.Fd())
-		ch <- result{line: string(b), err: err}
-	}()
-	select {
-	case r := <-ch:
-		fmt.Fprintln(u.out)
-		if r.err != nil {
-			return "", r.err
-		}
-		return strings.TrimSpace(r.line), nil
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
+	return strings.TrimSpace(line), nil
 }
 
 func (u *UI) readLine(ctx context.Context) (string, error) {

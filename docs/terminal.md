@@ -169,8 +169,20 @@ billed even when the provisioning key is temporary.
 
 If `MISTRAL_API_KEY` is absent, `setup` and `update` ask once on the local
 terminal with hidden input **before** the web or terminal UI starts. The key is
-never collected by a browser form or chat. On non-terminal stdin, the prompt
-is refused with actionable environment guidance.
+never collected by a browser form or chat.
+
+The hidden prompt needs a **terminal on stdin**, and works in every display
+mode: interactive mode uses a masked form input; accessible mode, `TERM=dumb`
+and redirected stdout read the terminal directly with echo disabled. When
+stdout is redirected to a file or pipe, the prompt is printed on stderr instead
+so it stays visible. On non-terminal stdin (pipes, files, CI, non-TTY SSH), the
+prompt is refused with actionable environment guidance — a secret is never
+read from a pipe.
+
+Echo is disabled only for the duration of the read and is restored on every
+exit path, including Ctrl-C: cancelling the prompt re-enables echo immediately
+and leaves no reader attached to the terminal, so the next prompt receives
+input normally.
 
 A prompted key is placed only in the CLI process environment and cleared when
 the command exits. An environment-provided key is left unchanged. The CLI does
@@ -202,7 +214,13 @@ billed to the workspace.
 
 Unit and simulated tests cover plain/accessible prompting, hidden-input
 refusal on non-TTY input, cancellation, stage rendering, redaction and resume
-behavior. Browser/process harnesses use fake upstreams. They do not prove a
+behavior. The hidden-input path is additionally exercised against real
+pseudo-terminals (PTYs) on macOS and Linux: echo state during and after the
+read, echo restoration on cancellation, absence of a stale reader afterwards,
+the `TERM=dumb` and redirected-stdout prompt paths, and a masked interactive
+form round trip. Windows builds are cross-compiled and vetted in CI, but the
+Windows console read path has not been executed on a live Windows console.
+Browser/process harnesses use fake upstreams. They do not prove a
 real packaged TTY, SSH tunnel, Mistral permission set, deployment or review
 delivery. See [limits.md](limits.md) and [e2e.md](e2e.md) before relying on a
 live installation.
