@@ -21,12 +21,29 @@ permissions:
 
 jobs:
   go:
+    # Check name uses matrix.os (stable identifier) so the 6 required branch
+    # protection check names never change. The actual runner is matrix.runner.
+    #
+    # Why macOS is decoupled: `macos-latest` now points to the arm64 (Apple
+    # Silicon) image, and GitHub-hosted arm64 macOS runners have repeatedly
+    # failed to allocate ("You have exceeded your minimum seconds" / capacity
+    # errors, including on rerun). We pin the actual runner to `macos-26-intel`
+    # (standard GitHub-hosted Intel x64, macOS 26 Tahoe) which has normal
+    # capacity, while the check name stays `go (macos-latest)`.
+    # See: https://github.com/actions/runner-images (available labels table).
     name: go (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          - os: macos-latest
+            # Actual runner: macos-26-intel (Intel x64, standard hosted).
+            runner: macos-26-intel
+          - os: windows-latest
+            runner: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
@@ -41,12 +58,20 @@ jobs:
         run: go test -race ./...
 
   install-sh:
+    # Same decoupling as the go job: check name stays `install.sh (macos-latest)`
+    # (matrix.os) while the actual macOS runner is `macos-26-intel` (matrix.runner)
+    # to avoid arm64 hosted-runner capacity failures. See the go job comment.
     name: install.sh (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          - os: macos-latest
+            # Actual runner: macos-26-intel (Intel x64, standard hosted).
+            runner: macos-26-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Installer tests against local fixtures (syntax, shellcheck, checksum failures; no network, no real releases)
