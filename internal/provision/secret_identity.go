@@ -16,6 +16,51 @@ type automaticSecretActivity struct {
 	awaitingInitial bool
 }
 
+// workerRegistrationPendingError is a resumable stop, not a successful
+// secrets result. The bindings have already been read back when this error is
+// produced; only the external worker registration is still missing.
+type workerRegistrationPendingError struct {
+	deployment string
+}
+
+func (e *workerRegistrationPendingError) Error() string {
+	return fmt.Sprintf("secrets: deployment %q is pending worker registration; bindings are verified. Setup stops before webhook/trigger creation. After an authorized Studio start/restart, wait for an active registered worker and rerun `mistral-review setup`; the CLI never restarts it", e.deployment)
+}
+
+// requireActiveRegisteredWorker separates permission to perform initial
+// provisioning from permission to continue setup. A zero-worker deployment is
+// eligible for the former, but never for the latter. An active heartbeat is
+// accepted as registration evidence; explicit zero or contradictory counts
+// are rejected by assessAutomaticSecretActivity.
+func requireActiveRegisteredWorker(depName string, d mistralapi.DeploymentSummary) error {
+	activity, err := assessAutomaticSecretActivity(d)
+	if err != nil {
+		return err
+	}
+	if activity.awaitingInitial || !d.IsActive {
+		return &workerRegistrationPendingError{deployment: depName}
+	}
+	return nil
+}
+
+// verifyAutomaticSecretWorkerContinuation checks both sides of the fresh
+// list/detail pair. Either side reporting initial registration blocks
+// continuation, and concrete contradictions remain failures rather than being
+// resolved in favor of the more convenient response.
+func verifyAutomaticSecretWorkerContinuation(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary) error {
+	if dep == nil {
+		return fmt.Errorf("secrets: deployment detail is empty; active worker registration is unverified")
+	}
+	depName := summary.Name
+	if depName == "" {
+		depName = dep.Name
+	}
+	if err := requireActiveRegisteredWorker(depName, dep.DeploymentSummary); err != nil {
+		return err
+	}
+	return requireActiveRegisteredWorker(depName, summary)
+}
+
 // verifyAutomaticSecretTarget re-resolves the recorded deployment through
 // the documented deployments list. It never adopts a deployment by name:
 // the recorded stable ID, exact name, confirmed workspace and activity state
@@ -111,6 +156,40 @@ func (e *Engine) readAutomaticSecretDeployment(ctx context.Context, workspaceID 
 	return dep, summary, nil
 }
 
+// validateAutomaticSecretBindingCoherence rejects explicit contradictions
+// between the fresh list item and detail response. An omitted list field is
+// not evidence and retains the legacy detail-read path; once the list does
+// carry secrets, a null, absent, malformed, or different detail list cannot be
+// silently replaced. Canonical fingerprints include unknown binding fields.
+func validateAutomaticSecretBindingCoherence(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary) error {
+	listExplicit := summary.ManagedSecretsPresent || summary.ManagedSecretsNull
+	detailExplicit := dep.SecretsPresent || dep.SecretsNull
+	if summary.ManagedSecretsMalformed && detailExplicit {
+		return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: the fresh list is malformed but detail carries bindings", summary.Name)
+	}
+	if !listExplicit {
+		return nil
+	}
+	if !detailExplicit {
+		return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: the fresh list carries binding state but detail does not", summary.Name)
+	}
+	if summary.ManagedSecretsNull || dep.SecretsNull {
+		if summary.ManagedSecretsNull != dep.SecretsNull {
+			return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: list null=%t, detail null=%t; refusing a replacing PATCH", summary.Name, summary.ManagedSecretsNull, dep.SecretsNull)
+		}
+		return nil
+	}
+	listFP, listErr := bindingsSnapshotFingerprint(summary.ManagedSecrets)
+	detailFP, detailErr := bindingsSnapshotFingerprint(dep.Secrets)
+	if listErr != nil || detailErr != nil {
+		return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: cannot compare malformed binding lists (list: %v; detail: %v)", summary.Name, listErr, detailErr)
+	}
+	if listFP != detailFP {
+		return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: fresh list and detail contain different binding lists; refusing a replacing PATCH", summary.Name)
+	}
+	return nil
+}
+
 // validateAutomaticSecretDeploymentDetail cross-checks a detail response
 // against the fresh list identity. With requireFull=false, an older detail
 // response lacking identity fields can still be used for a best-effort
@@ -124,6 +203,9 @@ func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary
 	if dep == nil {
 		return fmt.Errorf("secrets: deployment detail response is empty; refusing automatic secret mutation")
 	}
+	if err := validateAutomaticSecretBindingCoherence(dep, summary); err != nil {
+		return err
+	}
 	if dep.Name != summary.Name {
 		return fmt.Errorf("secrets: deployment detail names %q but the fresh verified target is %q (an empty name is unverified); refusing incoherent target", dep.Name, summary.Name)
 	}
@@ -132,6 +214,12 @@ func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary
 	}
 	if requireFull && dep.ID == "" {
 		return fmt.Errorf("secrets: deployment detail has no stable ID; refusing automatic PATCH or verified claim")
+	}
+	if dep.IsActivePresent && summary.IsActivePresent && dep.IsActive != summary.IsActive {
+		return fmt.Errorf("secrets: deployment detail is_active=%t contradicts the fresh list is_active=%t for %q; refusing mutation on an uncertain worker state", dep.IsActive, summary.IsActive, summary.Name)
+	}
+	if dep.StoppedPresent && summary.StoppedPresent && dep.Stopped != summary.Stopped {
+		return fmt.Errorf("secrets: deployment detail managed.stopped=%t contradicts the fresh list managed.stopped=%t for %q; refusing mutation on an uncertain worker state", dep.Stopped, summary.Stopped, summary.Name)
 	}
 	hasActivityEvidence := dep.IsActivePresent || dep.ManagedPresent || dep.WorkerCountPresent || dep.ActiveWorkerCountPresent
 	if requireFull && !dep.IsActivePresent {
@@ -190,6 +278,10 @@ func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSec
 	}
 
 	if d.IsActive {
+		switch phase {
+		case "inactive", "failed", "error", "unhealthy", "terminated":
+			return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is_active=true but managed phase is %q; refusing contradictory worker activity", d.StatusPhase)
+		}
 		// A live heartbeat contradicts zero live/registered workers when
 		// those documented counts are explicitly supplied.
 		if d.ActiveWorkerCountPresent && d.ActiveWorkerCount == 0 {
@@ -209,6 +301,14 @@ func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSec
 	}
 	if !d.WorkerCountPresent || d.WorkerCount != 0 || !d.ActiveWorkerCountPresent || d.ActiveWorkerCount != 0 {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: inactive deployment has no coherent zero-worker registration evidence (worker_count and active_worker_count); refusing to risk a circular or unverified mutation")
+	}
+	switch phase {
+	case "", "provisioning", "pending", "created", "initializing", "starting":
+		// Empty/null phase is valid in the documented observed-state object;
+		// non-empty phases are accepted only when compatible with initial
+		// registration, while every other phase fails closed.
+	default:
+		return automaticSecretActivity{}, fmt.Errorf("secrets: zero-worker deployment reports phase %q, not an initial-provisioning phase; refusing to treat an inactive worker as new", d.StatusPhase)
 	}
 	// managed is present and not stopped (managed.stopped is false or
 	// absent — the documented default is false), and both documented counts

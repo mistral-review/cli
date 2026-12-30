@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/charmbracelet/huh"
@@ -23,7 +24,7 @@ func (u *UI) runForm(ctx context.Context, fields ...huh.Field) error {
 		WithWidth(u.width).
 		WithShowHelp(false).
 		WithShowErrors(true).
-		WithTheme(huh.ThemeCharm())
+		WithTheme(u.formTheme())
 	err := form.RunWithContext(ctx)
 	if errors.Is(err, huh.ErrUserAborted) {
 		if u.onCancel != nil {
@@ -32,6 +33,73 @@ func (u *UI) runForm(ctx context.Context, fields ...huh.Field) error {
 		return fmt.Errorf("prompt aborted: %w", context.Canceled)
 	}
 	return err
+}
+
+// formTheme keeps Huh's interaction model but replaces the default Charm
+// indigo/fuchsia palette and thick field frames with the Mistral Review warm
+// palette and a single quiet indent. No color is needed for the form to be
+// usable; New selects the ASCII Lip Gloss profile for NO_COLOR/CLICOLOR=0.
+func (u *UI) formTheme() *huh.Theme {
+	t := huh.ThemeBase()
+	t.Form.Base = lipgloss.NewStyle()
+	t.Group.Base = lipgloss.NewStyle()
+	t.FieldSeparator = lipgloss.NewStyle().SetString("\n")
+
+	t.Focused.Base = lipgloss.NewStyle().PaddingLeft(1)
+	t.Focused.Card = t.Focused.Base
+	t.Focused.Title = lipgloss.NewStyle().Bold(true)
+	t.Focused.Description = lipgloss.NewStyle()
+	t.Focused.ErrorIndicator = lipgloss.NewStyle().SetString(" *")
+	t.Focused.ErrorMessage = lipgloss.NewStyle().SetString(" *")
+	t.Focused.SelectSelector = lipgloss.NewStyle().SetString(u.symbol("> ", "> "))
+	t.Focused.NextIndicator = lipgloss.NewStyle().SetString(u.symbol("→", "->"))
+	t.Focused.PrevIndicator = lipgloss.NewStyle().SetString(u.symbol("←", "<-"))
+	t.Focused.MultiSelectSelector = lipgloss.NewStyle().SetString("> ")
+	t.Focused.SelectedPrefix = lipgloss.NewStyle().SetString(u.symbol("✓ ", "[x] "))
+	t.Focused.UnselectedPrefix = lipgloss.NewStyle().SetString(u.symbol("• ", "[ ] "))
+	t.Focused.FocusedButton = lipgloss.NewStyle().Padding(0, 2).MarginRight(1)
+	t.Focused.BlurredButton = lipgloss.NewStyle().Padding(0, 2).MarginRight(1)
+	t.Focused.TextInput.Placeholder = lipgloss.NewStyle()
+	t.Focused.TextInput.Cursor = lipgloss.NewStyle()
+	t.Focused.TextInput.Prompt = lipgloss.NewStyle()
+	t.Focused.TextInput.Text = lipgloss.NewStyle()
+	t.Focused.Option = lipgloss.NewStyle()
+	t.Focused.SelectedOption = lipgloss.NewStyle()
+	t.Focused.UnselectedOption = lipgloss.NewStyle()
+
+	if u.color {
+		t.Focused.Title = t.Focused.Title.Foreground(lipgloss.Color(colorAmber))
+		t.Focused.Description = t.Focused.Description.Foreground(lipgloss.Color(colorMuted))
+		t.Focused.ErrorIndicator = t.Focused.ErrorIndicator.Foreground(lipgloss.Color(colorError))
+		t.Focused.ErrorMessage = t.Focused.ErrorMessage.Foreground(lipgloss.Color(colorError))
+		t.Focused.SelectSelector = t.Focused.SelectSelector.Foreground(lipgloss.Color(colorOrange))
+		t.Focused.NextIndicator = t.Focused.NextIndicator.Foreground(lipgloss.Color(colorOrange))
+		t.Focused.PrevIndicator = t.Focused.PrevIndicator.Foreground(lipgloss.Color(colorOrange))
+		t.Focused.MultiSelectSelector = t.Focused.MultiSelectSelector.Foreground(lipgloss.Color(colorOrange))
+		t.Focused.SelectedPrefix = t.Focused.SelectedPrefix.Foreground(lipgloss.Color(colorOK))
+		t.Focused.UnselectedPrefix = t.Focused.UnselectedPrefix.Foreground(lipgloss.Color(colorMuted))
+		t.Focused.FocusedButton = t.Focused.FocusedButton.Foreground(lipgloss.Color(colorInk)).Background(lipgloss.Color(colorAmber))
+		t.Focused.BlurredButton = t.Focused.BlurredButton.Foreground(lipgloss.Color(colorMuted))
+		t.Focused.TextInput.Cursor = t.Focused.TextInput.Cursor.Foreground(lipgloss.Color(colorAmber))
+		t.Focused.TextInput.Prompt = t.Focused.TextInput.Prompt.Foreground(lipgloss.Color(colorOrange))
+		t.Focused.TextInput.Text = t.Focused.TextInput.Text.Foreground(lipgloss.Color(colorText))
+		t.Focused.Option = t.Focused.Option.Foreground(lipgloss.Color(colorText))
+		t.Focused.SelectedOption = t.Focused.SelectedOption.Foreground(lipgloss.Color(colorOK))
+		t.Focused.UnselectedOption = t.Focused.UnselectedOption.Foreground(lipgloss.Color(colorMuted))
+	}
+
+	// There is one field per form in this UI, but keep blurred styles quiet
+	// and frame-free as well so Huh never reintroduces a heavy card border.
+	t.Blurred = t.Focused
+	t.Blurred.Base = lipgloss.NewStyle().PaddingLeft(1)
+	t.Blurred.Card = t.Blurred.Base
+	t.Blurred.SelectSelector = lipgloss.NewStyle().SetString("  ")
+	t.Blurred.MultiSelectSelector = lipgloss.NewStyle().SetString("  ")
+	t.Blurred.NextIndicator = lipgloss.NewStyle()
+	t.Blurred.PrevIndicator = lipgloss.NewStyle()
+	t.Group.Title = t.Focused.Title
+	t.Group.Description = t.Focused.Description
+	return t
 }
 
 // confirmInteractive runs a Huh confirm. The zero value (No) is the
@@ -111,25 +179,51 @@ func (u *UI) hiddenInteractive(ctx context.Context, prompt string) (string, erro
 	return strings.TrimSpace(value), nil
 }
 
-// renderManualBlock prints a manual step. Plain mode keeps the historic
-// format; color modes render a styled block with the same information.
+var manualNumberPattern = regexp.MustCompile(`^\d+[.)]\s+`)
+
+// renderManualBlock prints a compact manual step. Every non-empty instruction
+// and every distinct link remains visible, including PEM and safety notes;
+// only separator blanks, duplicate lines, and heavy framing are removed.
 func (u *UI) renderManualBlock(step provision.ManualStep) {
-	if !u.color {
-		fmt.Fprintf(u.out, "\n=== MANUAL STEP: %s ===\n", step.Title)
-		for i, instruction := range step.Instructions {
-			fmt.Fprintf(u.out, "%d. %s\n", i+1, instruction)
-		}
-		for _, link := range step.Links {
-			fmt.Fprintf(u.out, "   %s: %s\n", link.Label, link.URL)
-		}
-		return
+	indent := u.stageIndent()
+	title := "Manual: " + step.Title
+	if u.decorative() {
+		title = "Manual · " + step.Title
 	}
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render("MANUAL STEP: " + step.Title)
-	fmt.Fprintf(u.out, "\n%s\n", title)
-	for i, instruction := range step.Instructions {
-		fmt.Fprintf(u.out, "  %d. %s\n", i+1, instruction)
+	u.writeText(title, indent, colorAmber, true)
+
+	seenInstructions := map[string]bool{}
+	number := 1
+	for _, raw := range step.Instructions {
+		instruction := strings.TrimSpace(raw)
+		if instruction == "" || seenInstructions[instruction] {
+			continue
+		}
+		seenInstructions[instruction] = true
+		switch {
+		case strings.HasPrefix(instruction, "- "):
+			bullet := "- "
+			if u.decorative() {
+				bullet = "• "
+			}
+			instruction = bullet + strings.TrimPrefix(instruction, "- ")
+		case manualNumberPattern.MatchString(instruction):
+			// Keep explicit engine numbering; never manufacture a number for
+			// an empty separator line.
+		default:
+			instruction = fmt.Sprintf("%d. %s", number, instruction)
+			number++
+		}
+		u.writeText(instruction, indent+"  ", u.messageColor(instruction), false)
 	}
+
+	seenLinks := map[string]bool{}
 	for _, link := range step.Links {
-		fmt.Fprintf(u.out, "     %s: %s\n", lipgloss.NewStyle().Bold(true).Render(link.Label), link.URL)
+		key := link.Label + "\x00" + link.URL
+		if seenLinks[key] {
+			continue
+		}
+		seenLinks[key] = true
+		u.writeText(link.Label+": "+link.URL, indent+"  ", colorMuted, false)
 	}
 }

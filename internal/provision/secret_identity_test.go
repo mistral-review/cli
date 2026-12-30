@@ -27,6 +27,16 @@ func requireIdentityRefusal(t *testing.T, h *secretsHarness, eng *Engine, want s
 	assertNoSecretMutations(t, h)
 }
 
+func requirePendingRegistration(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("pending worker registration was reported as successful provisioning")
+	}
+	if !strings.Contains(err.Error(), "pending") || !strings.Contains(err.Error(), "rerun") {
+		t.Fatalf("pending registration did not produce a concise resumable error: %v", err)
+	}
+}
+
 func TestAutomaticSecretTargetRefusesSameNameChangedID(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.deploymentID = "dep-recreated"
@@ -134,6 +144,21 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		eng := h.newEngine(t, defaultSecretsAnswers())
 		requireIdentityRefusal(t, h, eng, "inactive registered worker")
 	})
+	t.Run("zero worker explicitly inactive refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentActive = false
+		h.fs.deploymentWorkerCount = 0
+		h.fs.deploymentActiveWorkerCount = 0
+		h.fs.deploymentPhase = "inactive"
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "not an initial-provisioning phase")
+	})
+	t.Run("active flag with inactive phase refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentPhase = "inactive"
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "contradictory worker activity")
+	})
 	t.Run("explicitly stopped refuses even with zero workers", func(t *testing.T) {
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false
@@ -156,7 +181,7 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		eng := h.newEngine(t, defaultSecretsAnswers())
 		requireIdentityRefusal(t, h, eng, "managed")
 	})
-	t.Run("zero worker awaiting initial secrets proceeds", func(t *testing.T) {
+	t.Run("zero worker awaiting initial secrets writes then reports pending", func(t *testing.T) {
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false
 		h.fs.deploymentWorkerCount = 0
@@ -165,9 +190,8 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		h.fs.deploymentStopped = false
 		h.fs.deploymentPhase = "provisioning"
 		eng := h.newEngine(t, defaultSecretsAnswers())
-		if err := h.runSecretsStep(t, eng); err != nil {
-			t.Fatalf("initial zero-worker provisioning was blocked circularly: %v", err)
-		}
+		err := h.runSecretsStep(t, eng)
+		requirePendingRegistration(t, err)
 		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
 			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
 		}
@@ -176,8 +200,8 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		} else if !strings.Contains(record.Note, "no active worker") {
 			t.Fatalf("initial registration was reported as an active worker: %+v", record)
 		}
-		if strings.Contains(h.ui.allOutput(), "A running worker") {
-			t.Fatal("zero-worker initial provisioning was reported as a running worker")
+		if strings.Contains(h.ui.allOutput(), "A running worker") || strings.Contains(h.ui.allOutput(), "Workspace secrets provisioned") {
+			t.Fatal("zero-worker initial provisioning was reported as running or successful")
 		}
 	})
 	t.Run("zero worker without managed status refuses", func(t *testing.T) {
@@ -193,10 +217,10 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		eng := h.newEngine(t, defaultSecretsAnswers())
 		requireIdentityRefusal(t, h, eng, "managed status is absent")
 	})
-	t.Run("zero worker with empty managed status object proceeds", func(t *testing.T) {
+	t.Run("zero worker with empty managed status object writes then reports pending", func(t *testing.T) {
 		// phase is optional in DeploymentObservedState: an empty
-		// managed.status object {} is a valid observed state and must not
-		// block a zero-worker initial provisioning.
+		// managed.status object {} is valid for initial value/binding writes,
+		// but it is not evidence that a worker subsequently registered.
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false
 		h.fs.deploymentWorkerCount = 0
@@ -205,16 +229,15 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		h.fs.deploymentStatusEmpty = true
 		h.fs.deploymentStopped = false
 		eng := h.newEngine(t, defaultSecretsAnswers())
-		if err := h.runSecretsStep(t, eng); err != nil {
-			t.Fatalf("initial zero-worker provisioning with an empty managed.status was blocked: %v", err)
-		}
+		err := h.runSecretsStep(t, eng)
+		requirePendingRegistration(t, err)
 		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
 			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
 		}
 	})
-	t.Run("zero worker with null managed status phase proceeds", func(t *testing.T) {
+	t.Run("zero worker with null managed status phase writes then reports pending", func(t *testing.T) {
 		// phase is nullable in DeploymentObservedState: {"phase": null}
-		// is a valid observed state.
+		// is valid for initial writes, not proof of active registration.
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false
 		h.fs.deploymentWorkerCount = 0
@@ -223,9 +246,8 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		h.fs.deploymentStatusNullPhase = true
 		h.fs.deploymentStopped = false
 		eng := h.newEngine(t, defaultSecretsAnswers())
-		if err := h.runSecretsStep(t, eng); err != nil {
-			t.Fatalf("initial zero-worker provisioning with a null managed.status.phase was blocked: %v", err)
-		}
+		err := h.runSecretsStep(t, eng)
+		requirePendingRegistration(t, err)
 		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
 			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
 		}

@@ -240,6 +240,34 @@ export function assertAutomaticSecretProvisioning(stack, home, options = {}) {
   return expected;
 }
 
+// Verifies that a confirmation prompt communicates every expected workspace
+// secret name. The engine renders the compact form (common namespace prefix
+// printed once, then each suffix beside its env var) when all names share the
+// per-install prefix, and falls back to full names otherwise. Both forms let
+// the user reconstruct every exact name, so the assertion accepts either
+// without weakening the check.
+export function assertSecretNamesInPrompt(text, provisioning) {
+  const prefix = `mistral-review-${provisioning.namespace}-`;
+  const compact = provisioning.names.every((name) => name.startsWith(prefix) && name.length > prefix.length);
+  if (compact) {
+    if (!text.includes(prefix)) {
+      throw new Error(`prompt is missing the namespace prefix ${JSON.stringify(prefix)}; cannot reconstruct the exact secret names`);
+    }
+    for (const name of provisioning.names) {
+      const suffix = name.slice(prefix.length);
+      if (!text.includes(suffix)) {
+        throw new Error(`prompt is missing the suffix ${JSON.stringify(suffix)} for secret ${JSON.stringify(name)}`);
+      }
+    }
+    return;
+  }
+  for (const name of provisioning.names) {
+    if (!text.includes(name)) {
+      throw new Error(`prompt is missing the full secret name ${JSON.stringify(name)}`);
+    }
+  }
+}
+
 // Marks the request log so a later resume/update can prove it sent no new
 // secret PUT and no new replacing deployment PATCH (no duplicated writes).
 export function secretMutationMark(stack) {

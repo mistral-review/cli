@@ -8,8 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
-
 	"github.com/mistral-review/cli/internal/provision"
 )
 
@@ -37,29 +35,49 @@ var defaultStageNames = map[string]string{
 	provision.StepVerify:    "Verify",
 }
 
+// shortStageNames keeps the verbose resume inventory compact. The default
+// resume summary carries no per-stage names at all.
+var shortStageNames = map[string]string{
+	provision.StepPreflight: "Preflight",
+	provision.StepConfig:    "Config",
+	provision.StepRelease:   "Release",
+	provision.StepGitHubApp: "GitHub App",
+	provision.StepDeploy:    "Deploy",
+	provision.StepSecrets:   "Secrets",
+	provision.StepWebhook:   "Webhook",
+	provision.StepTrigger:   "Trigger",
+	provision.StepHookURL:   "Hook URL",
+	provision.StepInstall:   "Install",
+	provision.StepVerify:    "Verify",
+}
+
 // stepLogPattern matches the engine's progress log lines, e.g.
 // "step preflight: started (attempt 1)" or "step deploy: failed: boom".
-var stepLogPattern = regexp.MustCompile(`^step ([a-z_]+): (started|done|failed|interrupted|already done)\s*:?\s*(.*)$`)
+var stepLogPattern = regexp.MustCompile(`^step ([a-z_]+): (started|done|failed|interrupted|already done|skipped)\s*:?\s*(.*)$`)
 
-// stageTracker renders numbered stages with elapsed time. It is driven
-// either by UI.ReportStage (the optional engine integration) or by the
-// LogWriter bridge that watches provision.Deps.Log.
+// stageTracker renders numbered stages with elapsed time. Skipped stages are
+// buffered instead of printed individually: a resume therefore costs one
+// compact line, however many completed stages it encounters.
 type stageTracker struct {
 	u *UI
 
-	mu        sync.Mutex
-	steps     []string
-	names     map[string]string
-	activeID  string
-	startedAt map[string]time.Time
+	mu         sync.Mutex
+	steps      []string
+	names      map[string]string
+	activeID   string
+	startedAt  map[string]time.Time
+	skipped    []string
+	skippedSet map[string]bool
+	seenActive bool
 }
 
 func newStageTracker(u *UI) *stageTracker {
 	return &stageTracker{
-		u:         u,
-		steps:     append([]string(nil), provision.SetupSteps...),
-		names:     defaultStageNames,
-		startedAt: map[string]time.Time{},
+		u:          u,
+		steps:      append([]string(nil), provision.SetupSteps...),
+		names:      defaultStageNames,
+		startedAt:  map[string]time.Time{},
+		skippedSet: map[string]bool{},
 	}
 }
 
@@ -76,21 +94,43 @@ func (t *stageTracker) active() string {
 	return t.activeID
 }
 
+// flush emits a trailing aggregate skip line after the engine returns.
+func (t *stageTracker) flush() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.flushSkippedLocked("")
+}
+
 // report renders one stage transition.
 func (t *stageTracker) report(id, status, detail string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	name := t.names[id]
+	if name == "" {
+		name = humanize(id)
+	}
+	if status == StageSkipped {
+		if !t.skippedSet[id] {
+			t.skippedSet[id] = true
+			t.skipped = append(t.skipped, id)
+		}
+		return
+	}
+
+	// A new active stage is the natural boundary for the resume summary.
+	// The upcoming stage name lets the summary say where the run resumes.
+	upcoming := ""
+	if status == StageStarted {
+		upcoming = name
+	}
+	t.flushSkippedLocked(upcoming)
 	idx := -1
 	for i, s := range t.steps {
 		if s == id {
 			idx = i
 			break
 		}
-	}
-	name := t.names[id]
-	if name == "" {
-		name = humanize(id)
 	}
 	var header string
 	if idx >= 0 {
@@ -108,61 +148,104 @@ func (t *stageTracker) report(id, status, detail string) {
 
 	switch status {
 	case StageStarted:
+		t.seenActive = true
 		t.activeID = id
 		t.startedAt[id] = t.u.now()
 		fmt.Fprintf(t.u.out, "\n%s\n", t.renderHeader(header))
 	case StageDone:
 		t.activeID = ""
-		fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderOK("  OK  "), name, elapsed())
+		if t.u.decorative() {
+			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderOK("  ✓"), name, elapsed())
+		} else {
+			// Keep the historic plain marker for scripted transcripts.
+			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderOK("  OK  "), name, elapsed())
+		}
 	case StageFailed:
 		t.activeID = ""
-		// The engine's UI.Fail already printed the error line; the marker
-		// stays concise.
-		fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ERROR"), name, elapsed())
+		// UI.Fail has already printed the complete error. Only add detail
+		// here for direct ReportStage users in verbose mode.
+		if t.u.decorative() {
+			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ✗"), name, elapsed())
+		} else {
+			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ERROR"), name, elapsed())
+		}
+		if t.u.verbose && detail != "" {
+			t.u.writeText(detail, "  ", colorError, false)
+		}
 	case StageInterrupted:
 		t.activeID = ""
-		fmt.Fprintf(t.u.out, "%s %s%s — interrupted; rerun the command to resume\n", t.renderWarn("  STOP "), name, elapsed())
-	case StageSkipped:
-		fmt.Fprintf(t.u.out, "%s %s (already completed)\n", t.renderDim("  SKIP "), name)
+		separator := t.u.symbol("—", "-")
+		if t.u.decorative() {
+			fmt.Fprintf(t.u.out, "%s %s%s %s interrupted; rerun the command to resume\n", t.renderWarn("  STOP"), name, elapsed(), separator)
+		} else {
+			fmt.Fprintf(t.u.out, "%s %s%s %s interrupted; rerun the command to resume\n", t.renderWarn("  STOP "), name, elapsed(), separator)
+		}
 	}
+}
+
+// flushSkippedLocked writes at most one default line and clears the buffer.
+// The caller holds t.mu. upcoming is the display name of the stage about to
+// start, or "" once the engine has returned. The default line is one short
+// resume summary with no per-stage inventory; verbose mode appends the
+// completed stage names. fitLine protects narrow terminals from wrapping.
+func (t *stageTracker) flushSkippedLocked(upcoming string) {
+	if len(t.skipped) == 0 {
+		return
+	}
+	count := fmt.Sprintf("%d steps", len(t.skipped))
+	if len(t.skipped) == 1 {
+		count = "1 step"
+	}
+	separator := ": "
+	if t.u.decorative() {
+		separator = " · "
+	}
+	var line string
+	switch {
+	case upcoming != "" && !t.seenActive:
+		line = "Resuming at " + upcoming + separator + count + " complete"
+	case len(t.steps) > 0 && len(t.skipped) == len(t.steps):
+		line = "All " + count + " already complete"
+	default:
+		line = count + " already complete"
+	}
+	if t.u.verbose {
+		// Verbose users explicitly asked for detail: append the completed
+		// stage names and allow the line to wrap instead of truncating.
+		names := make([]string, 0, len(t.skipped))
+		for _, id := range t.skipped {
+			name := shortStageNames[id]
+			if name == "" {
+				name = humanize(id)
+			}
+			names = append(names, name)
+		}
+		line += " (" + strings.Join(names, ", ") + ")"
+		t.u.writeText(line, "", colorMuted, false)
+	} else {
+		fmt.Fprintln(t.u.out, t.u.paint(t.u.fitLine(line), colorMuted, false))
+	}
+	t.skipped = nil
+	t.skippedSet = map[string]bool{}
 }
 
 // The render helpers return the plain string when color is disabled: plain
-// mode must never emit ANSI sequences, whatever the process's global
-// Lip Gloss profile is.
+// mode must never emit ANSI sequences, whatever the process's global Lip Gloss
+// profile is.
 func (t *stageTracker) renderHeader(s string) string {
-	if !t.u.color {
-		return s
-	}
-	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("6")).Render(s)
+	return t.u.paint(t.u.symbol("→ ", "> ")+s, colorAmber, true)
 }
 
 func (t *stageTracker) renderOK(s string) string {
-	if !t.u.color {
-		return s
-	}
-	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")).Render(s)
+	return t.u.paint(s, colorOK, true)
 }
 
 func (t *stageTracker) renderErr(s string) string {
-	if !t.u.color {
-		return s
-	}
-	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render(s)
+	return t.u.paint(s, colorError, true)
 }
 
 func (t *stageTracker) renderWarn(s string) string {
-	if !t.u.color {
-		return s
-	}
-	return lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("3")).Render(s)
-}
-
-func (t *stageTracker) renderDim(s string) string {
-	if !t.u.color {
-		return s
-	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render(s)
+	return t.u.paint(s, colorAmber, true)
 }
 
 // logWriter returns an io.Writer that watches the engine's progress log and
@@ -205,6 +288,7 @@ func (w *stageLogWriter) handleLine(line string) {
 			"failed":       StageFailed,
 			"interrupted":  StageInterrupted,
 			"already done": StageSkipped,
+			"skipped":      StageSkipped,
 		}[word]
 		if status != "" {
 			w.t.report(id, status, detail)

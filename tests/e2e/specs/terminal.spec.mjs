@@ -8,8 +8,8 @@ import {
 } from '../helpers/terminal.mjs';
 import {
   assertAutomaticSecretProvisioning, assertCleanState, assertFinalReport, assertFreshDeploymentReadsBeforeMutations,
-  assertLocalSecurity, assertNoRemoteMutations, assertNoSecretMutationsSince, assertResourceCounts, readState,
-  secretMutationMark
+  assertLocalSecurity, assertNoRemoteMutations, assertNoSecretMutationsSince, assertResourceCounts, assertSecretNamesInPrompt,
+  readState, secretMutationMark
 } from '../helpers/assertions.mjs';
 import { assertNoSensitiveText } from '../helpers/process.mjs';
 
@@ -43,7 +43,7 @@ test('terminal clean setup, resume, update and read-only doctor preserve resourc
     expect(automatic?.answer).toBe('y');
     expect(setup.answers.find((answer) => answer.name === 'bind-secrets')?.answer).toBe('y');
     const provisioning = assertAutomaticSecretProvisioning(stack, stack.home);
-    for (const name of provisioning.names) expect(automatic.text).toContain(name);
+    assertSecretNamesInPrompt(automatic.text, provisioning);
     const deploymentID = readState(stack.home).resources.deploymentId;
     assertFinalReport(setup.output, '', stack);
     assertLocalSecurity(stack, stack.home, setup.output);

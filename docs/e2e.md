@@ -238,10 +238,10 @@ Limits are explicit rather than silently skipped:
 - No real GitHub/Mistral account, disposable cloud workspace, paid deployment,
   live release dispatch or publication is used. Live API schema and billing
   validation remain separate authorized release checks.
-- Success journeys fail loudly while the shared engine still uses the manual
-  Studio secret fallback: `assertAutomaticSecretProvisioning` requires
-  successful fake `PUT /v1/secrets/workspaces/...` writes and the exact
-  expected per-install name set, so a missing engine integration is a test
-  failure rather than a skipped check.
+- Success journeys fail loudly rather than silently taking a manual path:
+  `assertAutomaticSecretProvisioning` requires successful fake
+  `PUT /v1/secrets/workspaces/...` writes and the exact expected per-install
+  name set, so a missing engine integration is a test failure rather than a
+  skipped check.
 - Representative screenshots are produced by `tests/webui/browser-check.mjs`,
   not by this process suite.

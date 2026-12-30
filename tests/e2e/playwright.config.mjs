@@ -8,7 +8,7 @@ const projects = [
   },
   {
     name: 'terminal',
-    testMatch: '**/terminal.spec.mjs'
+    testMatch: ['**/terminal.spec.mjs', '**/resume-legacy.spec.mjs']
   },
   {
     name: 'release',

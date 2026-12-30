@@ -28,7 +28,7 @@ The terminal UI selects its display mode automatically:
 | --- | --- | --- |
 | `plain` | stdin or stdout is not a TTY, or `TERM=dumb` | Line-based prompts and output with no ANSI color sequences. |
 | `accessible` | TTY and `MISTRAL_REVIEW_ACCESSIBLE` is set | Line-based, screen-reader-friendly prompts on the TTY. |
-| `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and Lip Gloss styling; width is clamped to 40-100 columns. |
+| `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and warm Lip Gloss styling; width is clamped to 20-120 columns. |
 
 `NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default;
 confirmation defaults to **No**, and permissive or cost-incurring choices are
@@ -36,9 +36,36 @@ never implicit. Finite choices use selectors where the active UI supports
 them, with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
 current prompt through the setup context; rerun the same command to resume.
 
-`--verbose` forwards additional engine diagnostics to stderr. Use it only when
-the extra operational detail is appropriate; known credential values are
-redacted, but verbose output is not a place to paste or inspect secrets.
+The default transcript is intentionally compact. It shows the original pixel
+Mistral Review mark (warm amber/orange in interactive color mode, ASCII in
+plain/accessible/NO_COLOR modes) as four lines whose rows are padded to one
+visible width, so the product title and the command subtitle start in the same
+column. The subtitle states the interaction mode once, with its consequence
+(for example `Setup - terminal (browser only for GitHub/Studio)`); the briefing
+does not repeat it as a field. The key step then prints one short line naming
+the key source and its memory-only lifetime, and one billing line warns that
+workspace usage is billed with mention-only reviews by default and automatic
+pull-request reviews opt-in. Authentication and key-lifetime detail is
+verbose-only. Only known routine engine narration is omitted rather than
+repeated: messages are never suppressed because of their length or line count,
+so multi-line guidance and copyable registration URLs always remain visible.
+Explicit warnings, safety instructions, mandatory confirmations and recovery
+text remain visible; repeated rights/authentication/allowlist paragraphs
+collapse to one short reminder per topic.
+
+`--verbose` restores the full narration and key/authentication help and
+forwards additional engine diagnostics to stderr. Use it only when the extra
+operational detail is appropriate; known credential values are redacted, but
+verbose output is not a place to paste or inspect secrets. Ordinary prose wraps
+to the detected width. Copyable URLs, flags and commands are kept intact even
+when an unusually narrow terminal cannot fit the whole token on one line.
+
+Manual steps use a small `Manual` heading and compact lists, not a large framed
+wall. Blank separator instructions and duplicate lines/links are removed;
+every non-empty instruction, including PEM and safety notes, remains available.
+The confirmation label and abort path are always shown. Terminal mode does not
+print the internal loopback listener unless `--verbose` is requested; browser
+mode still prints its loopback URL.
 
 ## Stages and recovery
 
@@ -50,44 +77,46 @@ Webhook, Trigger, Hook URL, Install, Verify
 ```
 
 Update uses the subset `Preflight`, `Release`, `Deployment`, `Secrets`,
-`Verify`. Terminal stage markers are `OK`, `ERROR`, `STOP` (interrupted) and
-`SKIP` (already completed), with elapsed time when available.
+`Verify`. Terminal stage markers are `OK`, `ERROR` and `STOP` (interrupted),
+with elapsed time when available. Completed stages are buffered and rendered
+as one aggregate resume summary — for example `Resuming at Secrets: 5 steps
+complete`, or `All 11 steps already complete` when nothing remains — before
+the next active stage or at run end. The default summary names no completed
+stage individually; `--verbose` appends the completed stage names. The default
+transcript does not print one `SKIP` line per stage. Interactive
+mode uses warm amber current-stage headers and quiet green/red status markers;
+plain and accessible modes retain ASCII markers.
 
 These transcripts are synthetic examples, not promises about live output or
 timing:
 
 ```text
-Mistral Review - Setup
-======================
-Interaction mode: terminal (--ui terminal).
-Billing: the target workspace may be billed for Mistral runtime usage.
-Automatic pull-request reviews are opt-in and can increase cost.
+||##      Mistral Review
+||#####   Setup - terminal (browser only for GitHub/Studio)
+||######
+||
+Billing: workspace usage is billed; mention-only default, auto PR reviews opt-in
+Key:     MISTRAL_API_KEY is set; value never displayed; memory only
 
-[1/11] Preflight
-  Checking required tools and authenticated sessions (read-only).
-  Mistral target before any creation - Organization: Example Org | Workspace: Example Workspace.
-Confirm the deployment target: organization "Example Org", workspace "Example Workspace". [y/N] y
+> [1/11] Preflight
+  Confirm the deployment target: organization "Example Org", workspace "Example Workspace". [y/N]
   OK   Preflight (2.1s)
-
-[3/11] Release
-  Downloading worker release v0.1.0 and verifying its SHA256.
-  OK   Release (1.2s)
 ```
 
 ```text
-[5/11] Deployment
-  Running: mistral apps deploy --organization <org> --workspace <workspace> --from-disk ...
-ERROR: deploy failed; raw output withheld because it may contain secrets.
-Setup stopped. Rerun `mistral-review setup` to resume; ambiguous steps require reconciliation.
+> [5/11] Deployment
+  ERROR: deploy failed; raw output withheld because it may contain secrets.
+  ERROR Deployment (1.2s)
+Setup stopped
+Rerun `mistral-review setup` to resume; completed stages skip, ambiguous steps ask first.
 ```
 
 ```text
-[1/11] Preflight
-  Step "preflight" already completed - skipping.
-  SKIP  Preflight (already completed)
-[2/11] Configuration
-  Step "config" already completed - skipping.
-  SKIP  Configuration (already completed)
+Key:     MISTRAL_API_KEY is set; value never displayed; memory only
+Resuming at Secrets: 5 steps complete
+
+> [6/11] Secrets
+  Confirm the exact workspace secret names before any write. [y/N]
 ```
 
 An interruption before a remote call is normally safe to retry. An interruption
@@ -214,7 +243,13 @@ billed to the workspace.
 
 Unit and simulated tests cover plain/accessible prompting, hidden-input
 refusal on non-TTY input, cancellation, stage rendering, redaction and resume
-behavior. The hidden-input path is additionally exercised against real
+behavior. Terminal regressions also cover five-stage resume coalescing,
+trailing flushes, 80/120-column wrapping, copyable URL/flag preservation,
+manual blank/duplicate removal, warning and confirmation visibility, aligned
+brand title/subtitle columns in plain and colored rendering, visibility of
+multi-line and overlong actionable guidance, warm pixel-mark colors, and
+wrapped-error deduplication. The hidden-input path is additionally exercised
+against real
 pseudo-terminals (PTYs) on macOS and Linux: echo state during and after the
 read, echo restoration on cancellation, absence of a stale reader afterwards,
 the `TERM=dumb` and redirected-stdout prompt paths, and a masked interactive

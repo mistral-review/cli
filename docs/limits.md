@@ -44,10 +44,11 @@ fake credentials. Coverage includes:
   [distribution.md](distribution.md) and [e2e.md](e2e.md).
 
 The committed wiring tests also exercise the real `stepSecrets` entrypoint:
-automatic routing with a confirmed workspace ID, manual fallback with an empty
-ID, refusal on a deployment-workspace mismatch, and a rerun without duplicate
-PUTs or PATCHes. These are fake-upstream integration tests, not packaged
-end-to-end or live-workspace evidence.
+automatic routing with a confirmed workspace ID, read-only identity recovery
+with explicit confirmation when the ID is empty, refusal on a
+deployment-workspace mismatch and on ambiguous recovery, and a rerun without
+duplicate PUTs or PATCHes. These are fake-upstream integration tests, not
+packaged end-to-end or live-workspace evidence.
 
 These are simulated or local checks. In particular, a test of
 `provisionWorkspaceSecrets` or a secret helper does not by itself prove that
@@ -157,12 +158,13 @@ real release environment, and remain explicit release checks:
 - **These docs describe builds newer than the released v0.1.0.** The only
   published CLI release at the time of writing is v0.1.0. The hidden local key
   prompt, automatic namespaced workspace secrets, stable workspace/deployment
-  ID recording, and the workspace-secret inventory in `doctor`/`uninstall`
-  require a newer CLI (build from `main` or wait for the next release). On
-  v0.1.0: prefer `--ui terminal`, provide `MISTRAL_API_KEY` through safe shell
-  input (for example `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY`), and
-  expect the manual Studio secrets flow. See the version gates in
-  [provisioning.md](provisioning.md) and the README.
+  ID recording, resume identity recovery, and the workspace-secret inventory
+  in `doctor`/`uninstall` require a newer CLI (build from `main` or wait for
+  the next release). On the published v0.1.0: prefer `--ui terminal`, provide
+  `MISTRAL_API_KEY` through safe shell input (for example
+  `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY`), and expect the manual
+  Studio secrets flow — v0.1.0 has no identity recovery. See the version gates
+  in [provisioning.md](provisioning.md) and the README.
 - **Ambiguity cannot be eliminated.** Duplicate guards, intents and
   read-backs reduce risk; a crashed remote call can still have an unknown
   outcome. Follow reconciliation prompts and never retry billable/destructive

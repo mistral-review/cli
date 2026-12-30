@@ -94,6 +94,7 @@ type e2eServices struct {
 	relSrv            *httptest.Server
 	pemPEM            string
 	deploymentSecrets []json.RawMessage
+	deployed          bool
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
@@ -137,6 +138,18 @@ func newE2EServices(t *testing.T) *e2eServices {
 		count("triggers")
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	iMux.HandleFunc("/v1/secrets/workspaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		count("secret.put")
+		// Decode and discard the fake value. Never log or persist it.
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{}`)
+	})
 	// managedView returns the documented ManagedDeploymentResponse shape.
 	// PATCHed bindings are retained so a subsequent detail GET can verify the
 	// same read-back contract as the installed-process harness.
@@ -158,6 +171,31 @@ func newE2EServices(t *testing.T) *e2eServices {
 			"stopped":    false,
 		}
 	}
+	iMux.HandleFunc("/v1/workflows/deployments", func(w http.ResponseWriter, r *http.Request) {
+		count("deployment.list")
+		s.mu.Lock()
+		deployed := s.deployed
+		s.mu.Unlock()
+		deployments := []any{}
+		if deployed {
+			deployments = append(deployments, map[string]any{
+				"id":                  "dep-1",
+				"name":                "mistral-review-worker",
+				"created_at":          "2026-01-01T00:00:00Z",
+				"updated_at":          "2026-01-01T00:00:00Z",
+				"last_heartbeat":      "2026-01-01T00:00:00Z",
+				"is_active":           true,
+				"worker_count":        1,
+				"active_worker_count": 1,
+				"managed":             managedView(),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"deployments":  deployments,
+			"next_cursor":  nil,
+			"workspace_id": "ws-1",
+		})
+	})
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		count("deployment." + r.Method)
 		switch r.Method {
@@ -224,6 +262,12 @@ func (s *e2eServices) count(key string) int {
 	return s.counts[key]
 }
 
+func (s *e2eServices) markDeployed() {
+	s.mu.Lock()
+	s.deployed = true
+	s.mu.Unlock()
+}
+
 // writeE2EDeploymentBlock simulates the real deploy tool writing the
 // deployment target block into the extracted mistral.json.
 func writeE2EDeploymentBlock(t *testing.T, workDir string) {
@@ -264,6 +308,7 @@ func TestSetupEndToEnd(t *testing.T) {
 	deployFunc = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
 		deployCalls = append(deployCalls, org+"/"+workspace)
 		writeE2EDeploymentBlock(t, workDir)
+		services.markDeployed()
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
@@ -300,8 +345,7 @@ func TestSetupEndToEnd(t *testing.T) {
 		// github_app: no stdin; the test plays the browser over HTTP below
 		"y", // confirm derived bot login/keyword
 		"y", // confirm deploy
-		"y", // confirm the deploy created a NEW deployment
-		"",  // manual: secrets created in Studio
+		"y", // confirm automatic workspace secret writes
 		"y", // confirm bindings
 		"y", // confirm webhook creation
 		"y", // confirm trigger creation
@@ -412,6 +456,110 @@ func waitForRegisterURL(t *testing.T, stdout *syncBuffer) string {
 	return ""
 }
 
+// TestSetupResumeFullyCompletedRealStateMakesZeroExternalCalls drives a real
+// full setup through the CLI wiring, then reruns `setup` on the completed
+// installation: the resume is a pure no-op — every step skips, the secrets
+// continuation guard has no downstream work left to verify, and not a single
+// external call (not even a read-only reverification) may reach the fake
+// services, even though the persisted state is real.
+func TestSetupResumeFullyCompletedRealStateMakesZeroExternalCalls(t *testing.T) {
+	services := newE2EServices(t)
+
+	oldRunner, oldDeploy, oldBrowser := newRunner, deployFunc, openBrowserFunc
+	defer func() { newRunner, deployFunc, openBrowserFunc = oldRunner, oldDeploy, oldBrowser }()
+	newRunner = func() preflight.Runner { return fakeRunner{} }
+	var deployCalls []string
+	deployFunc = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
+		deployCalls = append(deployCalls, org+"/"+workspace)
+		writeE2EDeploymentBlock(t, workDir)
+		services.markDeployed()
+		return "mistral-review-worker", nil
+	}
+	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	args := []string{
+		"setup",
+		"--home", home,
+		"--release-base-url", services.relSrv.URL,
+		"--github-api-url", services.ghSrv.URL,
+		"--mistral-api-url", services.iSrv.URL,
+		"--ui", "terminal",
+		"--no-browser",
+	}
+
+	// First run: full provisioning, same scripted answers as TestSetupEndToEnd.
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+	stdin := strings.NewReader(strings.Join([]string{
+		"y", "", "octocat", "octocat/hello", "", "", "n", "octocat", "", "", "n",
+		"y", "y", "y", "y", "y", "y", "y", "", "n",
+	}, "\n"))
+	done := make(chan int, 1)
+	go func() { done <- Run(args, stdin, stdout, stderr) }()
+
+	// Play the browser: registration page, then the manifest callback.
+	registerURL := waitForRegisterURL(t, stdout)
+	resp, err := http.Get(registerURL)
+	if err != nil {
+		t.Fatalf("get registration page: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	m := regexp.MustCompile(`state=([A-Za-z0-9_-]+)`).FindSubmatch(body)
+	if m == nil {
+		t.Fatalf("no state in registration page:\n%s", body)
+	}
+	assistantURL := registerURL[:strings.Index(registerURL, "/github/")]
+	cbResp, err := http.Get(assistantURL + "/github/manifest/callback?code=e2e-code&state=" + string(m[1]))
+	if err != nil {
+		t.Fatalf("callback: %v", err)
+	}
+	cbResp.Body.Close()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("initial setup exit code = %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("initial setup did not finish\nstdout:\n%s\nstderr:\n%s", stdout.String(), stderr.String())
+	}
+	if len(deployCalls) != 1 {
+		t.Fatalf("initial setup deploy calls = %v, want exactly one", deployCalls)
+	}
+
+	// Snapshot every external counter after the completed run.
+	services.mu.Lock()
+	countsBefore := map[string]int{}
+	for k, v := range services.counts {
+		countsBefore[k] = v
+	}
+	services.mu.Unlock()
+
+	// Second run: resume on the fully completed installation. stdin is empty —
+	// any prompt would fail the run — and any external call would move a counter.
+	stdout2 := &syncBuffer{}
+	stderr2 := &syncBuffer{}
+	if code := Run(args, strings.NewReader(""), stdout2, stderr2); code != 0 {
+		t.Fatalf("resume exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout2.String(), stderr2.String())
+	}
+	if !strings.Contains(stdout2.String(), "Setup finished") {
+		t.Errorf("resume stdout missing the setup-finished report:\n%s", stdout2.String())
+	}
+	services.mu.Lock()
+	for k, v := range services.counts {
+		if countsBefore[k] != v {
+			t.Errorf("resume made an external call to %s: count %d -> %d", k, countsBefore[k], v)
+		}
+	}
+	services.mu.Unlock()
+	if len(deployCalls) != 1 {
+		t.Errorf("resume re-ran deploy: %v", deployCalls)
+	}
+}
+
 func TestVersionCommand(t *testing.T) {
 	var out bytes.Buffer
 	if code := Run([]string{"version"}, strings.NewReader(""), &out, &bytes.Buffer{}); code != 0 {
@@ -482,6 +630,7 @@ func TestStatusPageConcurrentWithEngine(t *testing.T) {
 	newRunner = func() preflight.Runner { return fakeRunner{} }
 	deployFunc = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
 		writeE2EDeploymentBlock(t, workDir)
+		services.markDeployed()
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
@@ -492,7 +641,7 @@ func TestStatusPageConcurrentWithEngine(t *testing.T) {
 	stderr := &syncBuffer{}
 	stdin := strings.NewReader(strings.Join([]string{
 		"y", "", "octocat", "octocat/hello", "", "", "n", "octocat", "", "", "n",
-		"y", "y", "y", "", "y", "y", "y", "y", "", "n",
+		"y", "y", "y", "y", "y", "y", "y", "", "n",
 	}, "\n"))
 
 	done := make(chan int, 1)

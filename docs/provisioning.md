@@ -31,7 +31,8 @@ create resources to work around a refusal.
    - **Resume an interrupted setup:** rerun the same `mistral-review setup`
      command with the same `--home`/`MISTRAL_REVIEW_HOME`. Completed steps are
      skipped and ambiguous steps require reconciliation. Do not start a fresh
-     installation or manually create resources to "help".
+     installation, delete the state directory, recreate the GitHub App or
+     manually create resources to "help".
    - **Diagnose an existing installation:** run `mistral-review doctor`; it is
      read-only and never displays secret values.
 3. **Check release availability - CLI and worker independently.** A present
@@ -94,7 +95,9 @@ create resources to work around a refusal.
 9. **Resume safely.** Rerun the same command and home after interruption.
    Duplicate guards and per-operation intents reduce risk but cannot prove
    that a crashed remote call had no effect. Follow the reconciliation prompt
-   instead of retrying a billable or destructive action automatically.
+   instead of retrying a billable or destructive action automatically, and
+   never delete the state directory or recreate the GitHub App/deployment to
+   work around a refusal.
 10. **Verify and report.** Run `mistral-review doctor` for read-only
     diagnostics. The end-to-end chain is proven only by checking that a real
     `@<bot> review` or `@<bot> security` mention produced a review comment on
@@ -299,23 +302,36 @@ validation are documented in [deployment-identity.md](deployment-identity.md).
 ### 6. `secrets` - workspace secrets and bindings
 
 > **Version gate — automatic secrets (CLI > v0.1.0):** the automatic
-> namespaced flow below requires a CLI newer than the published **v0.1.0**
-> (which only has the manual Studio flow) AND a confirmed stable workspace ID
-> recorded at run time. On v0.1.0 — or on any CLI without a confirmed stable
-> workspace ID — the secrets step is the manual Studio flow: the CLI prints
-> the exact secret names and you create them in Secrets Manager yourself.
+> namespaced flow and the resume identity recovery below require a CLI newer
+> than the published **v0.1.0**. On the published v0.1.0 the secrets step is
+> the manual Studio flow only: the CLI prints the exact secret names and you
+> create them in Secrets Manager yourself.
 
-The integrated path and the legacy path are deliberately different:
+The secrets step always resolves and verifies the target identity itself
+before any write:
 
-- **Confirmed stable workspace:** when `state.WorkspaceID` is present,
-  `stepSecrets` calls the automatic `provisionWorkspaceSecrets` flow. A
+- **Confirmed stable workspace:** when `state.WorkspaceID` is present, the
   recorded deployment-workspace ID must agree; a conflict stops before any
-  write, while an empty ID remains unverified and is never invented. If no
-  stable deployment ID was recorded, the CLI warns that exact-name read-back
-  is being used instead of full stable-ID verification.
-- **No confirmed stable workspace:** legacy or degraded installations retain
-  the manual Studio secrets flow. The CLI does not guess a workspace ID or
-  silently migrate fixed-prefix resources.
+  write. The fresh key-scoped deployments list and detail read re-verify the
+  recorded deployment ID and exact name.
+- **Missing stable IDs (legacy name-only state):** the step recovers the
+  stable target with read-only calls — the API key's cursor-paginated
+  deployment list (envelope `workspace_id`), a fresh managed deployment
+  detail and, when available, the Mistral CLI context. Every saved workspace
+  identifier is checked as evidence; a contradiction stops before any
+  candidate is shown. A single unambiguous match is displayed for explicit
+  confirmation and persisted only after consent — no redeploy and no GitHub
+  App creation are performed. An adopted already-existing remote deployment
+  is recorded as pre-existing, and both sides are re-read before any PUT or
+  PATCH.
+- **Refusal when ambiguous:** duplicate deployment names, a saved deployment
+  ID absent from the fresh list, an ID without its recorded name,
+  contradictory saved workspace IDs or a CLI-context/API-key workspace
+  mismatch all stop the run with a remediation message. The CLI never guesses
+  a workspace ID, silently switches workspaces or adopts a same-name
+  replacement. If you already created resources manually in Studio, reconcile
+  the exact names, bindings and state there first; exact-match namespaced
+  bindings without an ownership record are refused for silent adoption.
 
 The automatic flow:
 

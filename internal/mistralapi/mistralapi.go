@@ -114,6 +114,13 @@ type Deployment struct {
 	DeploymentSummary
 	Secrets        []json.RawMessage
 	SecretsPresent bool
+	// SecretsNull distinguishes an explicit managed.spec.secrets null from an
+	// absent or malformed list. The distinction lets callers detect contradictory
+	// list/detail responses without ever treating null as permission for a
+	// blind replacing PATCH.
+	SecretsNull      bool
+	SecretsAbsent    bool
+	SecretsMalformed bool
 }
 
 // TriggerEvent is one delivery in a trigger's event history
@@ -206,51 +213,67 @@ func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, e
 	dep := &Deployment{DeploymentSummary: parseDeploymentSummary(identity)}
 	// Bindings live at managed.spec.secrets
 	// (ManagedDeploymentResponse.spec = DeploymentWorkerSpecResponse).
-	// Any deviation — absent, null or malformed managed, spec or secrets —
-	// means the current bindings are UNKNOWN.
+	// Keep explicit null distinct from absent and malformed shapes so the
+	// provisioning layer can detect contradictions and retain the unknown-list
+	// refusal instead of blindly replacing bindings.
 	managedRaw, ok := raw["managed"]
 	if !ok {
-		return dep, nil // no managed object: bindings unknown
+		dep.SecretsAbsent = true
+		return dep, nil
 	}
 	if string(bytes.TrimSpace(managedRaw)) == "null" {
-		return dep, nil // explicit null managed: bindings unknown
+		dep.SecretsAbsent = true
+		return dep, nil
 	}
 	var managed map[string]json.RawMessage
-	if err := json.Unmarshal(managedRaw, &managed); err != nil {
-		return dep, nil // malformed managed: bindings unknown
+	if err := json.Unmarshal(managedRaw, &managed); err != nil || managed == nil {
+		dep.SecretsMalformed = true
+		return dep, nil
 	}
 	specRaw, ok := managed["spec"]
 	if !ok {
-		return dep, nil // no spec: bindings unknown
+		dep.SecretsAbsent = true
+		return dep, nil
+	}
+	if string(bytes.TrimSpace(specRaw)) == "null" {
+		dep.SecretsMalformed = true
+		return dep, nil
 	}
 	var spec map[string]json.RawMessage
-	if err := json.Unmarshal(specRaw, &spec); err != nil {
-		return dep, nil // malformed spec: bindings unknown
+	if err := json.Unmarshal(specRaw, &spec); err != nil || spec == nil {
+		dep.SecretsMalformed = true
+		return dep, nil
 	}
 	secretsRaw, ok := spec["secrets"]
 	if !ok {
-		return dep, nil // absent list: bindings unknown
+		dep.SecretsAbsent = true
+		return dep, nil
 	}
 	if string(bytes.TrimSpace(secretsRaw)) == "null" {
-		return dep, nil // explicit null: bindings unknown
+		dep.SecretsNull = true
+		return dep, nil
 	}
 	var items []json.RawMessage
-	if err := json.Unmarshal(secretsRaw, &items); err != nil {
-		return dep, nil // not an array: bindings unknown
+	if err := json.Unmarshal(secretsRaw, &items); err != nil || items == nil {
+		dep.SecretsMalformed = true
+		return dep, nil
 	}
 	// Every entry must be an object with a string env_var_name and a string
 	// reference (DeploymentSecretBinding requires both); anything else means
 	// the list cannot be merged safely.
 	for _, item := range items {
 		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(item, &obj); err != nil {
+		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
+			dep.SecretsMalformed = true
 			return dep, nil
 		}
 		var envVar, ref string
 		if err := json.Unmarshal(obj["env_var_name"], &envVar); err != nil || envVar == "" {
+			dep.SecretsMalformed = true
 			return dep, nil
 		}
 		if err := json.Unmarshal(obj["reference"], &ref); err != nil || ref == "" {
+			dep.SecretsMalformed = true
 			return dep, nil
 		}
 	}

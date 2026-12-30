@@ -148,9 +148,13 @@ can read an old state file. Reading the file does not mean every old
 resource can be migrated automatically:
 
 - Old state may have display names but no stable `WorkspaceID`, `DeploymentID`
-  or `DeploymentWorkspaceID`. A newer `setup` records IDs only after live
-  verification and preserves completed steps where possible. A mismatch stops
-  for explicit target re-confirmation; no workspace is silently substituted.
+  or `DeploymentWorkspaceID`. On resume with the same `--home`, a newer
+  `setup` recovers the stable target in the secrets step from the API key's
+  deployment list and the CLI context, shows it for explicit confirmation and
+  persists it only after consent; completed steps are preserved and nothing is
+  recreated. An ambiguous or contradictory match stops for explicit
+  reconciliation; no workspace is silently substituted. The published v0.1.0
+  binary itself has no recovery and keeps the manual Studio secrets flow.
 - Old installations may use manual fixed-prefix `mistral-review-*` secrets and
   bindings. Namespaced automatic provisioning refuses silent adoption or
   overwrite of those resources. Reconcile the exact names, bindings and state

@@ -33,19 +33,20 @@ type fakeMistralSecrets struct {
 	mu  sync.Mutex
 	srv *httptest.Server
 
-	putCalls        []putCall
-	putStatus       map[string]int // per secret name; default putDefaultStatus
-	putDefault      int
-	putEchoLeak     bool         // echo the value in error bodies (redaction test)
-	beforePut       func(string) // observes persisted intent before the request
-	getCount        int
-	getStatus       int         // default 200
-	getStatusByCall map[int]int // optional per-call override, including post-PATCH
-	getBody         string      // override GET body ("" = default/applied)
-	patchCalls      []map[string]any
-	patchStatus     int               // default 200
-	applied         []json.RawMessage // server-side bindings after a PATCH
-	dropOnReadBack  bool              // post-PATCH GET omits one required binding
+	putCalls           []putCall
+	putStatus          map[string]int // per secret name; default putDefaultStatus
+	putDefault         int
+	putEchoLeak        bool         // echo the value in error bodies (redaction test)
+	beforePut          func(string) // observes persisted intent before the request
+	getCount           int
+	getStatus          int         // default 200
+	getStatusByCall    map[int]int // optional per-call override, including post-PATCH
+	getBody            string      // override GET body ("" = default/applied)
+	patchCalls         []map[string]any
+	patchStatus        int               // default 200
+	applied            []json.RawMessage // server-side bindings after a PATCH
+	dropOnReadBack     bool              // post-PATCH GET omits one required binding
+	initialNullSecrets bool              // serve explicit null until the first PATCH applies a list
 
 	listCount                   int
 	listStatus                  int
@@ -139,7 +140,7 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 				return
 			}
 			items := f.applied
-			if items == nil {
+			if items == nil && !f.initialNullSecrets {
 				items = defaultDeploymentBindings()
 			}
 			if f.dropOnReadBack {
@@ -156,7 +157,11 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 			// back on GET live at managed.spec.secrets.
 			if managed, ok := response["managed"].(map[string]any); ok {
 				if spec, ok := managed["spec"].(map[string]any); ok {
-					spec["secrets"] = items
+					if items == nil {
+						spec["secrets"] = nil
+					} else {
+						spec["secrets"] = items
+					}
 				}
 			}
 			response["workers"] = []any{}
@@ -263,10 +268,14 @@ func (f *fakeMistralSecrets) deploymentViewLocked() map[string]any {
 	if f.deploymentManagedAbsent {
 		return view
 	}
+	spec := map[string]any{"type": "workflows_worker"}
+	if f.initialNullSecrets && f.applied == nil {
+		spec["secrets"] = nil
+	}
 	managed := map[string]any{
 		"service_id": "svc-1",
 		"name":       testDeployment,
-		"spec":       map[string]any{"type": "workflows_worker"},
+		"spec":       spec,
 		"stopped":    f.deploymentStopped,
 	}
 	if f.deploymentStatusObject {
@@ -918,11 +927,13 @@ func TestProvisionWorkspaceSecretsNoPatchWhenGetFails(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.getStatus = http.StatusInternalServerError
 	eng := h.newEngine(t, defaultSecretsAnswers())
-	if err := h.runSecretsStep(t, eng); err != nil {
-		t.Fatalf("provision: %v", err)
+	err := h.runSecretsStep(t, eng)
+	if err == nil || !strings.Contains(err.Error(), "could not be verified") {
+		t.Fatalf("provision passed without fresh manual binding verification: %v", err)
 	}
 	// Values are workspace-scoped and were provisioned; only the binding is
-	// blocked, so it falls back to the manual Studio checklist.
+	// blocked, so it falls back to the manual Studio checklist and then fails
+	// closed while that resource remains unreadable.
 	if len(h.fs.puts()) != 6 {
 		t.Errorf("expected the 6 value writes, got %d", len(h.fs.puts()))
 	}

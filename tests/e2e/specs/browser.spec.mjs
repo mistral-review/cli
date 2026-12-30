@@ -8,7 +8,7 @@ import {
 } from '../helpers/browser.mjs';
 import {
   assertAutomaticSecretProvisioning, assertCleanState, assertFinalReport, assertLocalSecurity,
-  assertResourceCounts, readState
+  assertResourceCounts, assertSecretNamesInPrompt, readState
 } from '../helpers/assertions.mjs';
 
 async function startWeb(stack) {
@@ -46,7 +46,7 @@ test('clean installation journey uses native forms and contains credentials', as
     const secretWrites = result.prompts.find((prompt) => prompt.text.toLowerCase().includes('automatic provisioning will write'));
     expect(secretWrites?.answer.confirm).toBe(true);
     const provisioning = assertAutomaticSecretProvisioning(stack, stack.home);
-    for (const name of provisioning.names) expect(secretWrites.text).toContain(name);
+    assertSecretNamesInPrompt(secretWrites.text, provisioning);
     assertCleanState(stack, stack.home);
     assertResourceCounts(stack);
     // The browser saw the final outcome page before it was dismissed.
