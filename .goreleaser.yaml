@@ -1,0 +1,66 @@
+# Binary releases for mistral-review/cli.
+#
+# Publication happens only through the manual workflow in
+# .github/workflows/release.yaml (workflow_dispatch from main + double-entry
+# confirmation), from a stable tag vX.Y.Z contained in main.
+# See docs/distribution.md for the full process and docs/release-contract.md
+# for the artifact contract.
+#
+# GoReleaser only BUILDS here: the release workflow's read-only build job runs
+# `goreleaser release --skip=publish`, and the release pipe is disabled below
+# (release.disable). The isolated publish job — which performs no checkout
+# and executes no repository code — publishes the very same dist/ files with
+# `gh release create --verify-tag` and ORAS to ghcr.io. No binary is ever
+# rebuilt for a second target.
+version: 2
+
+project_name: mistral-review
+
+builds:
+  - id: mistral-review
+    main: ./cmd/mistral-review
+    binary: mistral-review
+    env:
+      - CGO_ENABLED=0
+    ldflags:
+      - -s -w -X github.com/mistral-review/cli/internal/cli.Version={{ .Version }}
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "mistral-review_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      # Exact name: the release FAILS if LICENSE is missing (Apache-2.0
+      # requires shipping the license text with the binary).
+      - LICENSE
+      # Glob: included when a NOTICE file exists (Apache-2.0 §4(d) attribution
+      # notices), silently ignored otherwise — GoReleaser only fails on
+      # unmatched exact names, not on unmatched globs.
+      - NOTICE*
+      - README.md
+      - docs/*
+      - skill/SKILL.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+release:
+  # Disabled on purpose: GoReleaser never publishes anything, even if someone
+  # runs `goreleaser release` without --skip=publish. Publication is the
+  # isolated publish job's only job (gh release create --verify-tag + ORAS),
+  # gated by the manual workflow in .github/workflows/release.yaml.
+  disable: true
+
+changelog:
+  disable: true

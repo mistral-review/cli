@@ -5,8 +5,10 @@
 Security fixes land on the `main` branch and ship in the next release. CLI
 binary publication is manual and explicitly confirmed from `main` using an
 existing stable `vX.Y.Z` tag contained in `main`; pushing a tag never
-publishes automatically. Build from source until a release is available
-(see [CONTRIBUTING.md](CONTRIBUTING.md)).
+publishes automatically. Install a published release (the installers verify
+the archive's SHA256 against `checksums.txt` — see
+[docs/distribution.md](docs/distribution.md)) or build from source (see
+[CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Reporting a vulnerability
 

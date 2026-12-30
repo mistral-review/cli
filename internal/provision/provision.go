@@ -1,0 +1,1411 @@
+// Package provision implements the provisioning state machine shared by the
+// setup and update commands. Every step is resumable: progress is persisted
+// after each step, completed steps are skipped on rerun, and resource
+// creation is guarded against duplicates. All persisted details and log lines
+// are redacted against known credential values.
+//
+// The provisioning order follows the procedure documented in
+// docs/provisioning.md (validated prototype order):
+//
+//	preflight -> config -> release -> github_app -> deploy -> secrets
+//	-> webhook -> trigger -> hook_url -> install -> verify
+package provision
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/mistral-review/cli/internal/config"
+	"github.com/mistral-review/cli/internal/github"
+	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/preflight"
+	"github.com/mistral-review/cli/internal/release"
+	"github.com/mistral-review/cli/internal/state"
+)
+
+// Step identifiers, in execution order.
+const (
+	StepPreflight = "preflight"
+	StepConfig    = "config"
+	StepRelease   = "release"
+	StepGitHubApp = "github_app"
+	StepDeploy    = "deploy"
+	StepSecrets   = "secrets"
+	StepWebhook   = "webhook"
+	StepTrigger   = "trigger"
+	StepHookURL   = "hook_url"
+	StepInstall   = "install"
+	StepVerify    = "verify"
+)
+
+// SetupSteps is the full setup order.
+var SetupSteps = []string{
+	StepPreflight, StepConfig, StepRelease, StepGitHubApp, StepDeploy,
+	StepSecrets, StepWebhook, StepTrigger, StepHookURL, StepInstall, StepVerify,
+}
+
+// DefaultReleaseVersion is the first planned worker release.
+const DefaultReleaseVersion = "0.1.0"
+
+// Link is a labeled URL shown to the user.
+type Link struct {
+	Label string
+	URL   string
+}
+
+// ManualStep describes a step that cannot be automated (browser or Studio
+// confirmation). The UI displays it and waits for an explicit confirmation.
+type ManualStep struct {
+	Title        string
+	Instructions []string
+	Links        []Link
+	ConfirmLabel string
+}
+
+// UI is the interaction surface of the engine. The embedded loopback web
+// assistant and the terminal fallback both implement it.
+type UI interface {
+	Confirm(ctx context.Context, message string) (bool, error)
+	Ask(ctx context.Context, prompt, defaultValue string) (string, error)
+	Show(ctx context.Context, message string)
+	Manual(ctx context.Context, step ManualStep) error
+	Fail(ctx context.Context, err error)
+}
+
+// Browser abstracts the loopback web assistant features the GitHub manifest
+// flow needs.
+type Browser interface {
+	Open(url string) error
+	CallbackURL() string
+	RegisterManifestState(state string, expiresAt time.Time) error
+	WaitForManifestCode(ctx context.Context, state string) (string, error)
+	RegistrationURL(manifest github.Manifest, state, creationURL string) (string, error)
+}
+
+// DeployFunc runs the worker deployment in workDir and returns the real
+// deployment name. It wraps `mistral apps deploy`.
+type DeployFunc func(ctx context.Context, workDir, organization, workspace string, fromDisk bool, log io.Writer) (string, error)
+
+// Deps groups every external dependency of the engine.
+type Deps struct {
+	Store   *state.Store
+	Runner  preflight.Runner
+	Release release.Fetcher
+	GitHub  *github.Client
+	Mistral *mistralapi.Client
+	Deploy  DeployFunc
+	UI      UI
+	Browser Browser
+	Now     func() time.Time
+	Log     io.Writer // redacted progress log (terminal)
+}
+
+// SetupOptions configures a setup run.
+type SetupOptions struct {
+	ReleaseVersion string
+	FromDisk       bool // deploy the extracted archive with --from-disk (experimental)
+	AssumeYes      bool // skip optional confirmations (never skips target confirmation)
+}
+
+// UpdateOptions configures an update run.
+type UpdateOptions struct {
+	ReleaseVersion string
+	FromDisk       bool
+}
+
+// Engine drives the provisioning steps.
+type Engine struct {
+	deps         Deps
+	st           *state.State
+	creds        *state.Credentials
+	answersCache *config.Answers
+	// prev records the status and remote-call marker a step had before
+	// runStep marked it in_progress, so steps can detect a retry after an
+	// ambiguous failure or crash.
+	prev map[string]prevAttempt
+	// updateRun is true while Update drives the engine: the fetched release
+	// is staged and only becomes the active one after a successful deploy.
+	updateRun      bool
+	pendingRelease *release.Artifact
+	// pollInterval is the wait between two trigger-event polls in
+	// stepVerify (10s in production; overridden in tests).
+	pollInterval time.Duration
+}
+
+// prevAttempt captures what a step looked like before the current attempt.
+type prevAttempt struct {
+	status       string
+	remoteCalled bool
+}
+
+// New loads the persisted state (or starts a fresh one) and the stored
+// credentials when present.
+func New(deps Deps) (*Engine, error) {
+	if deps.Now == nil {
+		deps.Now = time.Now
+	}
+	st, err := deps.Store.LoadOrNew()
+	if err != nil {
+		return nil, err
+	}
+	e := &Engine{deps: deps, st: st, pollInterval: 10 * time.Second}
+	if deps.Store.HasCredentials() {
+		creds, err := deps.Store.LoadCredentials()
+		if err != nil {
+			return nil, err
+		}
+		e.creds = creds
+	}
+	return e, nil
+}
+
+// State returns the current persisted state (read-only use).
+func (e *Engine) State() *state.State { return e.st }
+
+// redact replaces every known credential value with a placeholder.
+func (e *Engine) redact(s string) string {
+	secrets := e.creds.SecretValues()
+	if key := e.deps.Mistral.APIKey; key != "" {
+		secrets = append(secrets, key)
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
+}
+
+func (e *Engine) log(format string, args ...any) {
+	if e.deps.Log == nil {
+		return
+	}
+	fmt.Fprintf(e.deps.Log, format+"\n", args...)
+}
+
+// save persists the state. A save error MUST stop the run: resource
+// identifiers that exist only in memory are lost on the next start, and
+// replaying a creation step then risks duplicates.
+func (e *Engine) save() error {
+	if err := e.deps.Store.Save(e.st); err != nil {
+		e.log("error: could not persist state: %v", err)
+		return fmt.Errorf("could not persist state: %w", err)
+	}
+	return nil
+}
+
+// markRemoteCall records that the step is about to perform a remote side
+// effect, and persists the marker immediately. After this point, an
+// interruption or a crash leaves the outcome ambiguous and the step's
+// duplicate guard must fire on resume. A persistence failure stops the step
+// BEFORE the remote call happens.
+func (e *Engine) markRemoteCall(id string) error {
+	rec := e.deps.Store.Step(e.st, id)
+	if rec.RemoteCalled {
+		return nil
+	}
+	rec.RemoteCalled = true
+	if err := e.deps.Store.Save(e.st); err != nil {
+		rec.RemoteCalled = false
+		return fmt.Errorf("step %s: cannot persist the remote-call marker, refusing to call remotely: %w", id, err)
+	}
+	return nil
+}
+
+// ambiguous reports whether a previous attempt of the step may have produced
+// a remote side effect the installer cannot detect: a failed attempt, or an
+// attempt that had reached its remote calls (failed, interrupted, or crashed
+// while in_progress).
+func (e *Engine) ambiguous(id string) bool {
+	p, ok := e.prev[id]
+	if !ok {
+		return false
+	}
+	return p.status == state.StatusFailed || p.remoteCalled
+}
+
+// runStep executes fn unless the step is already done. Interruption before
+// any remote call leaves the step pending for a clean resume; interruption
+// AFTER the step reached its remote calls marks it failed so the duplicate
+// guard fires on resume (the remote resource may exist). Save errors stop
+// the run. Persisted details are redacted.
+func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Context) error) error {
+	rec := e.deps.Store.Step(e.st, id)
+	if rec.Status == state.StatusDone {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Step %q already completed — skipping.", id))
+		e.log("step %s: already done, skipping", id)
+		return nil
+	}
+	if e.prev == nil {
+		e.prev = map[string]prevAttempt{}
+	}
+	// Capture the previous attempt BEFORE MarkStep clears its marker.
+	e.prev[id] = prevAttempt{status: rec.Status, remoteCalled: rec.RemoteCalled}
+	if err := e.deps.Store.MarkStep(e.st, id, state.StatusInProgress, ""); err != nil {
+		return fmt.Errorf("step %s: cannot persist its start, stopping before any action: %w", id, err)
+	}
+	e.log("step %s: started (attempt %d)", id, rec.Attempts)
+	err := fn(ctx)
+	if err == nil {
+		if mErr := e.deps.Store.MarkStep(e.st, id, state.StatusDone, ""); mErr != nil {
+			// The step succeeded (possibly remotely) but its completion was
+			// not persisted: a rerun would replay it. Stop and demand
+			// reconciliation instead of silently continuing.
+			return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — rerun will treat the step as ambiguous; reconcile the remote state before retrying", id, mErr)
+		}
+		e.log("step %s: done", id)
+		return nil
+	}
+	if ctx.Err() != nil {
+		if rec.RemoteCalled {
+			// Interrupted after remote calls: the outcome is ambiguous.
+			mErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, "interrupted after remote calls: outcome ambiguous")
+			if mErr != nil {
+				return fmt.Errorf("step %s interrupted after remote calls (outcome ambiguous) and the failure could not be persisted: %v — reconcile the remote state before retrying", id, mErr)
+			}
+			e.deps.UI.Fail(ctx, errors.New(e.redact(fmt.Sprintf("step %s interrupted after remote calls; outcome ambiguous — reconcile before retrying", id))))
+			e.log("step %s: interrupted after remote calls (ambiguous)", id)
+			return fmt.Errorf("step %s interrupted after remote calls (outcome ambiguous — reconcile before retrying): %w", id, ctx.Err())
+		}
+		// Interrupted before any remote call: safe to retry cleanly.
+		_ = e.deps.Store.MarkStep(e.st, id, state.StatusPending, "interrupted")
+		e.log("step %s: interrupted", id)
+		return fmt.Errorf("step %s interrupted: %w", id, ctx.Err())
+	}
+	mErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, e.redact(err.Error()))
+	if mErr != nil {
+		return fmt.Errorf("step %s failed (%s) and persisting the failure also failed: %v — reconcile the remote state before retrying", id, e.redact(err.Error()), mErr)
+	}
+	e.deps.UI.Fail(ctx, errors.New(e.redact(err.Error())))
+	e.log("step %s: failed: %s", id, e.redact(err.Error()))
+	// The returned error is redacted as well: it reaches the terminal.
+	return fmt.Errorf("step %s: %s", id, e.redact(err.Error()))
+}
+
+// Setup runs the full provisioning sequence, resuming from persisted state.
+func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
+	if opts.ReleaseVersion == "" {
+		opts.ReleaseVersion = DefaultReleaseVersion
+	}
+	steps := map[string]func(ctx context.Context) error{
+		StepPreflight: e.stepPreflight,
+		StepConfig:    e.stepConfig,
+		StepRelease:   func(ctx context.Context) error { return e.stepRelease(ctx, opts) },
+		StepGitHubApp: e.stepGitHubApp,
+		StepDeploy:    func(ctx context.Context) error { return e.stepDeploy(ctx, opts) },
+		StepSecrets:   e.stepSecrets,
+		StepWebhook:   e.stepWebhook,
+		StepTrigger:   e.stepTrigger,
+		StepHookURL:   e.stepHookURL,
+		StepInstall:   e.stepInstall,
+		StepVerify:    e.stepVerify,
+	}
+	for _, id := range SetupSteps {
+		if err := e.runStep(ctx, id, steps[id]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Update downloads a new worker release and redeploys it on the same target.
+// It preserves the GitHub App, configuration, secrets, webhook and trigger.
+// The fetched release is STAGED: the recorded active release only changes
+// after a successful deploy, so a failed update leaves the previous active
+// state untouched.
+func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
+	if e.st.Resources.GitHubAppID == 0 {
+		return fmt.Errorf("update: no existing installation found (run setup first)")
+	}
+	if opts.ReleaseVersion == "" {
+		return fmt.Errorf("update: a target release version is required (e.g. --release-version 0.1.1)")
+	}
+	if e.st.Resources.DeploymentName == "" {
+		return fmt.Errorf("update: no deployment name recorded; refusing to guess the target — rerun setup or redeploy manually")
+	}
+	if len(e.st.Resources.DeploymentBlock) == 0 {
+		return fmt.Errorf("update: no deployment target block recorded from the previous deploy; refusing to guess it — redeploy manually or rerun setup")
+	}
+	if err := release.ValidateDeploymentBlock(e.st.Resources.DeploymentBlock); err != nil {
+		return fmt.Errorf("update: the recorded deployment target is incoherent (%v); refusing to guess — redeploy manually or rerun setup", err)
+	}
+	e.updateRun = true
+	e.deps.UI.Show(ctx, "Update preserves the GitHub App, configuration, secrets, webhook and trigger. Only the worker release is replaced.")
+	steps := []struct {
+		id    string
+		reset bool // re-run even if a previous run completed the step
+		fn    func(ctx context.Context) error
+	}{
+		{StepPreflight, false, e.stepPreflightLight},
+		{StepRelease, true, func(ctx context.Context) error {
+			return e.stepRelease(ctx, SetupOptions{ReleaseVersion: opts.ReleaseVersion, FromDisk: opts.FromDisk})
+		}},
+		{StepDeploy, true, func(ctx context.Context) error {
+			return e.stepDeploy(ctx, SetupOptions{FromDisk: opts.FromDisk, AssumeYes: true})
+		}},
+		{StepSecrets, true, func(ctx context.Context) error {
+			// Re-applying the same binding list is idempotent and keeps secrets.
+			return e.stepSecrets(ctx)
+		}},
+		{StepVerify, true, func(ctx context.Context) error {
+			return e.stepVerify(ctx)
+		}},
+	}
+	for _, s := range steps {
+		if s.reset {
+			// Reset BEFORE runStep evaluates the done-status.
+			e.st.Steps[s.id] = &state.StepRecord{Status: state.StatusPending, UpdatedAt: e.deps.Now()}
+		}
+		if err := e.runStep(ctx, s.id, s.fn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------
+
+func (e *Engine) stepPreflight(ctx context.Context) error {
+	e.deps.UI.Show(ctx, "Checking required tools and authenticated sessions (read-only).")
+	missing := false
+	for _, check := range preflight.Tools(e.deps.Runner) {
+		if check.OK {
+			e.deps.UI.Show(ctx, fmt.Sprintf("tool %s: OK (%s)", check.Name, check.Detail))
+		} else {
+			missing = true
+			e.deps.UI.Show(ctx, fmt.Sprintf("tool %s: MISSING — %s", check.Name, check.Hint))
+		}
+	}
+	if missing {
+		return fmt.Errorf("required tools are missing; install them and rerun setup")
+	}
+	// GitHub steps (manifest flow, App settings, installation) run in the
+	// user's browser and the API calls use the App JWT: no gh session is
+	// required by the installer.
+	e.deps.UI.Show(ctx, "GitHub interaction runs in your browser (manifest flow, App settings); the installer itself only needs the Mistral CLI and MISTRAL_API_KEY.")
+
+	mCheck, whoami := preflight.MistralAuth(e.deps.Runner)
+	if !mCheck.OK {
+		e.deps.UI.Show(ctx, "Mistral authentication: "+mCheck.Hint)
+		return fmt.Errorf("mistral CLI is not authenticated")
+	}
+	e.deps.UI.Show(ctx, "Mistral authentication: OK ("+mCheck.Detail+")")
+	if whoami != nil && !whoami.APIKeySet && !preflight.MistralAPIKeyPresent() {
+		e.deps.UI.Show(ctx, "MISTRAL_API_KEY is not set. The documented Mistral API calls (webhook, trigger, secret bindings) need it as a Bearer token; a `mistral login` session alone may not provide it. Create a key in Mistral Console and export MISTRAL_API_KEY, then rerun setup.")
+		return fmt.Errorf("MISTRAL_API_KEY is required for the Mistral API calls")
+	}
+
+	org, workspace, err := preflight.MistralContext(e.deps.Runner)
+	if err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Mistral target before any creation — Organization: %s | Workspace: %s (this workspace will be billed).", org, workspace))
+	for _, line := range preflight.MissingRights() {
+		e.deps.UI.Show(ctx, "Rights note: "+line)
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Confirm the deployment target: organization %q, workspace %q.", org, workspace))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("target refused by user; no resource was created")
+	}
+	e.answers().Organization = org
+	e.answers().Workspace = workspace
+	return e.saveConfig()
+}
+
+// stepPreflightLight is the read-only preflight used by update.
+func (e *Engine) stepPreflightLight(ctx context.Context) error {
+	for _, check := range preflight.Tools(e.deps.Runner) {
+		if !check.OK {
+			return fmt.Errorf("required tool %s is missing: %s", check.Name, check.Hint)
+		}
+	}
+	if check, _ := preflight.MistralAuth(e.deps.Runner); !check.OK {
+		return fmt.Errorf("mistral CLI is not authenticated: %s", check.Hint)
+	}
+	if !preflight.MistralAPIKeyPresent() {
+		return fmt.Errorf("MISTRAL_API_KEY is not set")
+	}
+	return nil
+}
+
+func (e *Engine) stepConfig(ctx context.Context) error {
+	a := e.answers()
+	if a.OwnerLogin != "" && a.Organization != "" {
+		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Previous answers found (owner %s, app %s, model %s). Keep them?", a.OwnerLogin, a.AppName, a.Model))
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+	}
+
+	def := config.DefaultAnswers()
+	ownerType, err := e.deps.UI.Ask(ctx, "GitHub owner type (user or org)", def.OwnerType)
+	if err != nil {
+		return err
+	}
+	a.OwnerType = strings.TrimSpace(ownerType)
+	ownerLogin, err := e.deps.UI.Ask(ctx, "GitHub owner login (user or organization name)", a.OwnerLogin)
+	if err != nil {
+		return err
+	}
+	a.OwnerLogin = strings.TrimSpace(ownerLogin)
+	repos, err := e.deps.UI.Ask(ctx, "Repositories to review, comma-separated owner/repo (these become the explicit ALLOWED_REPOSITORIES list; the worker refuses every event while it is empty)", strings.Join(a.Repositories, ","))
+	if err != nil {
+		return err
+	}
+	a.Repositories = splitList(repos)
+	if len(a.Repositories) == 0 {
+		allowAllRepos, err := e.deps.UI.Confirm(ctx, "No repository selected. Allow ALL repositories where the App is installed (ALLOWED_REPOSITORIES='*')? Global authorization covers installed repositories only — the App cannot see others.")
+		if err != nil {
+			return err
+		}
+		a.AllowAllRepositories = allowAllRepos
+	}
+	appName, err := e.deps.UI.Ask(ctx, "GitHub App name", def.AppName)
+	if err != nil {
+		return err
+	}
+	a.AppName = strings.TrimSpace(appName)
+	appURL, err := e.deps.UI.Ask(ctx, "GitHub App home page URL", "https://github.com/"+a.OwnerLogin)
+	if err != nil {
+		return err
+	}
+	a.AppURL = strings.TrimSpace(appURL)
+
+	e.deps.UI.Show(ctx, "Trigger configuration. Default: reviews only happen when an authorized author mentions the bot in a pull request comment (issue_comment created). The worker fails closed: empty repository/author allowlists refuse every event, so the installer always transmits explicit lists (or '*' only via an explicit global-authorization choice).")
+	auto, err := e.deps.UI.Confirm(ctx, "Enable automatic reviews on pull request opened/reopened/synchronize? "+config.CostWarning())
+	if err != nil {
+		return err
+	}
+	if auto {
+		a.PullRequestAutoReviewAck = true
+		a.TriggerEvents = []string{config.EventIssueComment, config.EventPullRequest}
+		actionChoice, err := e.deps.UI.Ask(ctx, "Which pull_request actions? 'opened', 'opened,reopened' or 'opened,reopened,synchronize' (synchronize reviews EVERY push and costs the most)", config.ActionOpened)
+		if err != nil {
+			return err
+		}
+		var prActions []string
+		for _, act := range splitList(actionChoice) {
+			switch act {
+			case config.ActionOpened, config.ActionReopened, config.ActionSynchronize:
+				prActions = append(prActions, act)
+			default:
+				return fmt.Errorf("unsupported pull_request action %q (allowed: opened, reopened, synchronize)", act)
+			}
+		}
+		if len(prActions) == 0 {
+			return fmt.Errorf("at least one pull_request action is required when automatic reviews are enabled")
+		}
+		a.TriggerActions = append([]string{config.ActionCreated}, prActions...)
+	} else {
+		a.PullRequestAutoReviewAck = false
+		a.TriggerEvents = []string{config.EventIssueComment}
+		a.TriggerActions = []string{config.ActionCreated}
+	}
+
+	authors, err := e.deps.UI.Ask(ctx, "Allowed trigger authors, comma-separated GitHub logins (default: you; the worker refuses every event while ALLOWED_TRIGGER_AUTHORS is empty)", strings.Join(a.AllowedTriggerAuthors, ","))
+	if err != nil {
+		return err
+	}
+	a.AllowedTriggerAuthors = splitList(authors)
+	if len(a.AllowedTriggerAuthors) == 0 {
+		allowAll, err := e.deps.UI.Confirm(ctx, "No author allowlist. Allow ALL authors (ALLOWED_TRIGGER_AUTHORS='*')? Any GitHub user who mentions the bot could then trigger paid model calls.")
+		if err != nil {
+			return err
+		}
+		a.AllowAllAuthors = allowAll
+	}
+
+	model, err := e.deps.UI.Ask(ctx, "Mistral model", def.Model)
+	if err != nil {
+		return err
+	}
+	a.Model = strings.TrimSpace(model)
+	effort, err := e.deps.UI.Ask(ctx, "Reasoning effort (none|minimal|low|medium|high|xhigh|max) — higher effort increases latency and cost", def.ReasoningEffort)
+	if err != nil {
+		return err
+	}
+	a.ReasoningEffort = strings.TrimSpace(effort)
+
+	advanced, err := e.deps.UI.Confirm(ctx, "Customize review budgets (max changed files, context files, file chars, diff chars, findings)? Defaults match the worker code.")
+	if err != nil {
+		return err
+	}
+	if advanced {
+		if err := e.askBudgets(ctx, a, def); err != nil {
+			return err
+		}
+	}
+
+	a.Normalize()
+	if problems := a.Validate(); len(problems) > 0 {
+		for _, p := range problems {
+			e.deps.UI.Show(ctx, "Configuration problem: "+p)
+		}
+		return fmt.Errorf("invalid configuration (%d problems); rerun setup to fix them", len(problems))
+	}
+	if err := e.saveConfig(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Configuration saved: events=%s actions=%s authors=%q repos=%q model=%s effort=%s",
+		strings.Join(a.TriggerEvents, ","), strings.Join(a.TriggerActions, ","),
+		envSummary(a.AllowedTriggerAuthors, a.AllowAllAuthors), envSummary(a.AllowedRepositories, a.AllowAllRepositories), a.Model, a.ReasoningEffort))
+	e.deps.UI.Show(ctx, "The allowlists above are transmitted to the worker as mandatory bindings: the worker refuses every event while ALLOWED_REPOSITORIES or ALLOWED_TRIGGER_AUTHORS is empty. '*' means global authorization (repositories: installed repositories only) and is only used when you explicitly chose it.")
+	return nil
+}
+
+// envSummary renders an allowlist for display: the explicit list or "*".
+func envSummary(list []string, allowAll bool) string {
+	if allowAll {
+		return config.Wildcard
+	}
+	return strings.Join(list, ",")
+}
+
+func (e *Engine) askBudgets(ctx context.Context, a *config.Answers, def config.Answers) error {
+	askInt := func(prompt string, current int) (int, error) {
+		raw, err := e.deps.UI.Ask(ctx, prompt, fmt.Sprint(current))
+		if err != nil {
+			return 0, err
+		}
+		var v int
+		if _, err := fmt.Sscanf(strings.TrimSpace(raw), "%d", &v); err != nil {
+			return 0, fmt.Errorf("invalid number %q for %s", raw, prompt)
+		}
+		return v, nil
+	}
+	var err error
+	if a.MaxChangedFiles, err = askInt("MAX_CHANGED_FILES (1-300)", def.MaxChangedFiles); err != nil {
+		return err
+	}
+	if a.MaxContextFiles, err = askInt("MAX_CONTEXT_FILES (0-100)", def.MaxContextFiles); err != nil {
+		return err
+	}
+	if a.MaxFileChars, err = askInt("MAX_FILE_CHARS (1000-200000)", def.MaxFileChars); err != nil {
+		return err
+	}
+	if a.MaxDiffChars, err = askInt("MAX_DIFF_CHARS (4000-1000000)", def.MaxDiffChars); err != nil {
+		return err
+	}
+	if a.MaxFindings, err = askInt("MAX_FINDINGS (1-100)", def.MaxFindings); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
+	version := opts.ReleaseVersion
+	if version == "" {
+		version = DefaultReleaseVersion
+	}
+	if e.updateRun {
+		// Update mode: stage the fetched release. The recorded active
+		// release is only replaced after a successful deploy, so a failed
+		// update leaves the previous active state untouched.
+		if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
+			e.pendingRelease = &release.Artifact{
+				Version:     e.st.Resources.ReleaseVersion,
+				Tag:         release.Tag(version),
+				AssetName:   release.AssetName(version),
+				ArchivePath: e.st.Resources.ArchivePath,
+				SHA256:      e.st.Resources.ReleaseSHA256,
+				WorkDir:     e.st.Resources.WorkDir,
+			}
+			e.deps.UI.Show(ctx, fmt.Sprintf("Release %s is already the recorded active release; redeploying it.", version))
+			return nil
+		}
+		e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
+		artifact, err := e.deps.Release.Fetch(ctx, version, e.deps.Store.Dir()+"/releases")
+		if err != nil {
+			return err
+		}
+		e.pendingRelease = artifact
+		e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s verified (SHA256 %s...). Staged for deploy; the active release changes only after a successful deploy.", artifact.Version, artifact.SHA256[:12]))
+		return nil
+	}
+	if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Release %s already downloaded and verified.", version))
+		return nil
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
+	artifact, err := e.deps.Release.Fetch(ctx, version, e.deps.Store.Dir()+"/releases")
+	if err != nil {
+		return err
+	}
+	e.st.Resources.ReleaseVersion = artifact.Version
+	e.st.Resources.ReleaseSHA256 = artifact.SHA256
+	e.st.Resources.ArchivePath = artifact.ArchivePath
+	e.st.Resources.WorkDir = artifact.WorkDir
+	if err := e.save(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s verified (SHA256 %s...). Extracted to %s", artifact.Version, artifact.SHA256[:12], artifact.WorkDir))
+	e.deps.UI.Show(ctx, "The directory sent to Mistral is isolated: credentials live in "+e.deps.Store.Dir()+" and are never copied into the release directory.")
+	return nil
+}
+
+func (e *Engine) stepGitHubApp(ctx context.Context) error {
+	if e.creds != nil && e.creds.GitHubAppID != 0 {
+		e.st.Resources.GitHubAppID = e.creds.GitHubAppID
+		e.st.Resources.GitHubAppSlug = e.creds.GitHubAppSlug
+		e.st.Resources.BotLogin = config.BotLogin(e.creds.GitHubAppSlug)
+		e.st.Resources.TriggerKeyword = config.TriggerKeyword(e.creds.GitHubAppSlug)
+		if err := e.save(); err != nil {
+			return err
+		}
+		e.deps.UI.Show(ctx, fmt.Sprintf("Reusing existing GitHub App %q (id %d) from local credentials — no new App is created.", e.creds.GitHubAppSlug, e.creds.GitHubAppID))
+		return nil
+	}
+	a := e.answers()
+	// Duplicate awareness on retry: a previous attempt may already have
+	// created an App on GitHub that the installer cannot detect. This fires
+	// on failed attempts AND on attempts that had reached the manifest flow
+	// (interrupted or crashed) — the browser creation is not observable.
+	if e.ambiguous(StepGitHubApp) {
+		ok, err := e.deps.UI.Confirm(ctx, "A previous GitHub App creation attempt ended ambiguously. If it reached GitHub, an App may already exist that the installer cannot detect. Starting a new manifest flow would create a SECOND App. Do you want to start a new manifest flow anyway? (Answer no to stop and clean up or reuse the existing App manually.)")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("github_app: stopped to avoid a duplicate App; reuse or delete the existing App manually, then rerun setup")
+		}
+	}
+	manifest := github.BuildManifest(a.AppName, a.AppURL, github.TemporaryHookURL, e.deps.Browser.CallbackURL(), a.TriggerEvents)
+	callbackState, err := randomState()
+	if err != nil {
+		return err
+	}
+	expiresAt := e.deps.Now().Add(time.Hour)
+	if err := e.deps.Browser.RegisterManifestState(callbackState, expiresAt); err != nil {
+		return err
+	}
+	creationURL, err := e.deps.GitHub.AppCreationURL(a.OwnerType, a.OwnerLogin)
+	if err != nil {
+		return err
+	}
+	registerURL, err := e.deps.Browser.RegistrationURL(manifest, callbackState, creationURL)
+	if err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, "The GitHub App is created through GitHub's manifest flow in your browser. The App starts with a temporary webhook URL and is NOT installed yet; the installer updates the webhook URL later.")
+	e.deps.UI.Show(ctx, "Instructions:\n  1. Open the registration page: "+registerURL+"\n  2. Review the manifest (private App; permissions contents:read, issues:write, pull_requests:write) and click \"Create GitHub App\". GitHub asks for a browser confirmation — this cannot be automated.\n  3. GitHub redirects back to the loopback callback with a single-use state; the installer validates it and exchanges the code within one hour.\n  4. To refuse, use the Abort button on the assistant page or Ctrl-C: the step stays resumable and a fresh single-use state is generated on rerun.")
+	// The App is created by the user's browser action from this point on;
+	// the installer cannot observe it. Mark the remote call so an
+	// interruption or crash afterwards is treated as ambiguous on resume.
+	if err := e.markRemoteCall(StepGitHubApp); err != nil {
+		return err
+	}
+	if err := e.deps.Browser.Open(registerURL); err != nil {
+		e.log("could not open browser automatically: %v", err)
+	}
+	code, err := e.deps.Browser.WaitForManifestCode(ctx, callbackState)
+	if err != nil {
+		return fmt.Errorf("manifest callback: %w", err)
+	}
+	creds, err := e.deps.GitHub.ConvertManifestCode(ctx, code)
+	if err != nil {
+		return err
+	}
+	if err := e.deps.Store.SaveCredentials(&state.Credentials{
+		GitHubAppID:   creds.ID,
+		GitHubAppSlug: creds.Slug,
+		ClientID:      creds.ClientID,
+		ClientSecret:  creds.ClientSecret,
+		WebhookSecret: creds.WebhookSecret,
+		PEM:           creds.PEM,
+	}); err != nil {
+		return err
+	}
+	e.creds = &state.Credentials{
+		GitHubAppID:   creds.ID,
+		GitHubAppSlug: creds.Slug,
+		ClientID:      creds.ClientID,
+		ClientSecret:  creds.ClientSecret,
+		WebhookSecret: creds.WebhookSecret,
+		PEM:           creds.PEM,
+	}
+	botLogin := config.BotLogin(creds.Slug)
+	keyword := config.TriggerKeyword(creds.Slug)
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("derived bot login/keyword refused; rerun setup to adjust")
+	}
+	e.st.Resources.GitHubAppID = creds.ID
+	e.st.Resources.GitHubAppSlug = creds.Slug
+	e.st.Resources.BotLogin = botLogin
+	e.st.Resources.TriggerKeyword = keyword
+	e.st.Resources.GitHubAppPreexisting = false
+	if err := e.save(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with 0600 permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	return nil
+}
+
+func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
+	a := e.answers()
+	if a.Organization == "" || a.Workspace == "" {
+		return fmt.Errorf("deployment target is not configured")
+	}
+	workDir := e.st.Resources.WorkDir
+	if e.updateRun {
+		if e.pendingRelease == nil {
+			return fmt.Errorf("deploy: no staged release (run the release step first)")
+		}
+		workDir = e.pendingRelease.WorkDir
+		// Reinject exclusively the persisted deployment block into the
+		// clean, verified extraction, so the redeploy targets the SAME
+		// deployment instead of creating a new one.
+		if err := release.ReinjectDeploymentBlock(workDir, e.st.Resources.DeploymentBlock); err != nil {
+			return fmt.Errorf("deploy: refusing to redeploy: %w", err)
+		}
+		e.deps.UI.Show(ctx, "The recorded deployment target block was reinjected into the clean extraction; the redeploy updates the same deployment.")
+	}
+	if workDir == "" {
+		return fmt.Errorf("deploy: no release work directory available")
+	}
+	// Duplicate guard: a previous deploy attempt that ended ambiguously may
+	// already have created a deployment remotely.
+	if e.ambiguous(StepDeploy) && e.st.Resources.DeploymentName == "" {
+		ok, err := e.deps.UI.Confirm(ctx, "A previous deploy attempt ended ambiguously: a worker deployment may already exist in Studio > Deployments. Redeploying could create a SECOND deployment. Do you confirm that no worker deployment exists yet and that you want to deploy now?")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("deploy: stopped to avoid a duplicate deployment; record the existing deployment name or remove it in Studio, then rerun")
+		}
+	}
+	if e.st.Resources.DeploymentName != "" {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Deployment %q already exists from a previous run.", e.st.Resources.DeploymentName))
+	}
+	fromDisk := opts.FromDisk
+	if fromDisk {
+		e.deps.UI.Show(ctx, "Deploy mode: --from-disk (the extracted release has no git remote). This flag is EXPERIMENTAL in the Mistral CLI; if it fails, push the extracted release to your own repository and deploy from the pushed commit instead (see docs/provisioning.md).")
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Deploy the worker to organization %q / workspace %q? The workspace will be billed.", a.Organization, a.Workspace))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("deployment refused by user")
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Running: mistral apps deploy --organization %s --workspace %s%s (this can take up to 15 minutes)...", a.Organization, a.Workspace, map[bool]string{true: " --from-disk", false: ""}[fromDisk]))
+	if err := e.markRemoteCall(StepDeploy); err != nil {
+		return err
+	}
+	name, err := e.deps.Deploy(ctx, workDir, a.Organization, a.Workspace, fromDisk, e.deps.Log)
+	if err != nil {
+		return fmt.Errorf("deploy: %w", err)
+	}
+	// Never guess the deployment name: take it from the deploy output, or
+	// ask the user for the real name from Studio.
+	firstDeploy := e.st.Resources.DeploymentName == ""
+	if name == "" {
+		if !firstDeploy {
+			// Redeploy: the recorded name remains the target.
+			name = e.st.Resources.DeploymentName
+		} else {
+			answer, askErr := e.deps.UI.Ask(ctx, "The deploy output did not include a deployment name. Paste the real deployment name from Mistral Studio > Deployments (it is never guessed):", "")
+			if askErr != nil {
+				return askErr
+			}
+			name = strings.TrimSpace(answer)
+			if name == "" {
+				return fmt.Errorf("deploy: no deployment name available; refusing to guess one")
+			}
+		}
+	} else if !firstDeploy && name != e.st.Resources.DeploymentName {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Warning: the deploy output reports name %q but the recorded deployment is %q; keeping the recorded name for further API calls — verify the target in Studio.", name, e.st.Resources.DeploymentName))
+		name = e.st.Resources.DeploymentName
+	}
+	if firstDeploy {
+		// A pre-existing deployment must never be recorded as created by
+		// the installer: ask which case this deploy was.
+		created, confirmErr := e.deps.UI.Confirm(ctx, fmt.Sprintf("Did this deploy CREATE a new deployment %q, or did it update one that already existed in Studio? (Yes = created new; No = pre-existing, preserved at uninstall.)", name))
+		if confirmErr != nil {
+			return confirmErr
+		}
+		e.st.Resources.DeploymentName = name
+		e.st.Resources.DeploymentPreexisting = !created
+	} else {
+		// Redeploy: preserve the recorded name and origin flag.
+		e.st.Resources.DeploymentName = name
+	}
+	// Persist the complete real deployment block written by the deploy tool
+	// into mistral.json — here in the state store, outside the work
+	// directory that a future update replaces.
+	block, blockErr := release.ReadDeploymentBlock(workDir)
+	switch {
+	case blockErr != nil:
+		e.deps.UI.Show(ctx, "Warning: could not read back the deployment block from mistral.json: "+blockErr.Error())
+	case len(block) == 0:
+		e.deps.UI.Show(ctx, "Warning: the deploy did not write a deployment block into mistral.json. A future update will REFUSE to guess the target; note the deployment name and target manually.")
+	case release.ValidateDeploymentBlock(block) != nil:
+		e.deps.UI.Show(ctx, "Warning: the deployment block written by the deploy tool is incoherent; it was not persisted. A future update will refuse to guess the target.")
+	default:
+		e.st.Resources.DeploymentBlock = block
+	}
+	// Commit the staged release as the active one — only now, after a
+	// successful deploy. A failed update never changes the active state.
+	if e.updateRun && e.pendingRelease != nil {
+		e.st.Resources.ReleaseVersion = e.pendingRelease.Version
+		e.st.Resources.ReleaseSHA256 = e.pendingRelease.SHA256
+		e.st.Resources.ArchivePath = e.pendingRelease.ArchivePath
+		e.st.Resources.WorkDir = e.pendingRelease.WorkDir
+		e.pendingRelease = nil
+	}
+	if err := e.save(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Worker deployed as %q.", name))
+	return nil
+}
+
+func (e *Engine) stepSecrets(ctx context.Context) error {
+	a := e.answers()
+	botLogin := e.st.Resources.BotLogin
+	keyword := e.st.Resources.TriggerKeyword
+	if botLogin == "" && e.creds != nil {
+		botLogin = config.BotLogin(e.creds.GitHubAppSlug)
+		keyword = config.TriggerKeyword(e.creds.GitHubAppSlug)
+	}
+	bindings := a.RequiredBindings(botLogin, keyword)
+	env := a.WorkerEnv(botLogin, keyword)
+
+	instructions := []string{
+		"Open Mistral Studio > Secrets Manager and create one workspace secret per line below.",
+		"Paste each value directly into Studio. Never paste secrets into a chat, a web form of this assistant, or a ticket.",
+		"",
+	}
+	for _, b := range bindings {
+		switch b.EnvVar {
+		case config.EnvGitHubAppPrivateKey:
+			instructions = append(instructions, fmt.Sprintf("- %s = the PEM private key. Read it locally from %s (field \"pem\"); the installer never displays it.", b.SecretName, e.deps.Store.Dir()+"/"+state.CredentialsFile))
+		case config.EnvGitHubAppID:
+			instructions = append(instructions, fmt.Sprintf("- %s = %d (the GitHub App ID).", b.SecretName, e.st.Resources.GitHubAppID))
+		default:
+			instructions = append(instructions, fmt.Sprintf("- %s = %q (non-sensitive setting).", b.SecretName, env[b.EnvVar]))
+		}
+	}
+	instructions = append(instructions,
+		"",
+		"The webhook signing secret is NOT bound to the worker: it is used only by GitHub and the Mistral webhook.",
+		"ALLOWED_REPOSITORIES and ALLOWED_TRIGGER_AUTHORS are mandatory: the worker refuses every event while either is empty. Their values above are the explicit lists you chose, or '*' only if you explicitly allowed all (repositories: installed repositories only).",
+	)
+	err := e.deps.UI.Manual(ctx, ManualStep{
+		Title:        "Create the workspace secrets in Mistral Studio",
+		Instructions: instructions,
+		ConfirmLabel: "I created all the secrets listed above in Secrets Manager",
+	})
+	if err != nil {
+		return err
+	}
+
+	// The PATCH replaces the WHOLE spec.secrets list. It is sent only when
+	// the current list was read back reliably and the target is confirmed;
+	// in every other case the step falls back to a manual Studio path and
+	// never overwrites anything.
+	depName := e.st.Resources.DeploymentName
+	if depName == "" {
+		return fmt.Errorf("secrets: no deployment name recorded; refusing to guess the PATCH target")
+	}
+	dep, err := e.deps.Mistral.GetDeployment(ctx, depName)
+	if err != nil {
+		e.deps.UI.Show(ctx, "Could not read the current deployment bindings automatically (this GET endpoint is not part of the verified contract).")
+		return e.manualSecrets(ctx, depName, bindings, "the existing bindings could not be read")
+	}
+	if dep.Name != "" && dep.Name != depName {
+		return fmt.Errorf("secrets: the GET response names deployment %q but the recorded target is %q; refusing to PATCH an incoherent target — verify the deployment in Studio", dep.Name, depName)
+	}
+	if !dep.SecretsPresent {
+		e.deps.UI.Show(ctx, "The deployment response did not include a well-formed spec.secrets list; the existing bindings are unknown.")
+		return e.manualSecrets(ctx, depName, bindings, "the existing bindings list is absent or unreadable")
+	}
+
+	merged := mergeBindings(dep.Secrets, bindings)
+	names := make([]string, 0, len(merged))
+	for _, b := range merged {
+		names = append(names, mistralapi.BindingEnvVar(b))
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Bind these environment variables on deployment %q: %s. The list replaces all existing bindings; unrelated bindings are preserved unchanged (unknown fields included). Confirm the target deployment %q?", depName, strings.Join(names, ", "), depName))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("secret binding refused by user")
+	}
+	if err := e.markRemoteCall(StepSecrets); err != nil {
+		return err
+	}
+	if err := e.deps.Mistral.PatchDeploymentSecrets(ctx, depName, merged); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, "Secret bindings applied. If a secret value is rotated later, restart the deployment so the worker reads the new version.")
+	return nil
+}
+
+// manualSecrets falls back to a manual Studio step. No PATCH is sent when
+// the existing bindings cannot be read reliably: the PATCH replaces the
+// whole list and would erase unrelated bindings.
+func (e *Engine) manualSecrets(ctx context.Context, depName string, bindings []config.Binding, reason string) error {
+	lines := []string{
+		"Automatic binding was NOT attempted: " + reason + ".",
+		"A replacing PATCH could erase unrelated bindings, so this step falls back to Mistral Studio:",
+		"",
+		"1. Open Mistral Studio > Deployments > " + depName + " and confirm this is the right deployment.",
+		"2. Open its environment/secret bindings and compare them with the required list below.",
+		"3. Add only the missing bindings manually; keep every existing binding untouched.",
+		"",
+		"Required bindings:",
+	}
+	for _, b := range bindings {
+		lines = append(lines, fmt.Sprintf("- %s = %s", b.EnvVar, b.Reference()))
+	}
+	lines = append(lines, "", "Confirm only after verifying the target deployment name in Studio.")
+	return e.deps.UI.Manual(ctx, ManualStep{
+		Title:        "Bind the workspace secrets manually in Mistral Studio",
+		Instructions: lines,
+		ConfirmLabel: "I verified the deployment target and bound the missing secrets manually in Studio",
+	})
+}
+
+func (e *Engine) stepWebhook(ctx context.Context) error {
+	if e.st.Resources.WebhookID != "" {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Webhook %q already created (id %s) — skipping creation.", e.st.Resources.WebhookURL, e.st.Resources.WebhookID))
+		return nil
+	}
+	if e.creds == nil || e.creds.WebhookSecret == "" {
+		return fmt.Errorf("no GitHub App credentials available for the webhook secret")
+	}
+	// Duplicate guard on retry after an ambiguous attempt (failed, or
+	// interrupted/crashed after the creation POST may have succeeded).
+	if e.ambiguous(StepWebhook) {
+		existing, err := e.deps.UI.Ask(ctx, "A previous webhook creation attempt ended ambiguously. If Studio > Webhooks already shows a webhook with this name, paste its ID here to reuse it; leave empty to create a new one.", "")
+		if err != nil {
+			return err
+		}
+		if id := strings.TrimSpace(existing); id != "" {
+			webhookURL, err := e.deps.UI.Ask(ctx, "Paste the URL of that existing webhook (Studio > Webhooks); the hook_url step needs it", "")
+			if err != nil {
+				return err
+			}
+			e.st.Resources.WebhookID = id
+			e.st.Resources.WebhookURL = strings.TrimSpace(webhookURL)
+			e.st.Resources.WebhookPreexisting = true
+			if err := e.save(); err != nil {
+				return err
+			}
+			e.deps.UI.Show(ctx, "Reusing the existing webhook id "+id+". Verify its URL and secret in Studio: the secret must match the GitHub App webhook secret.")
+			return nil
+		}
+	}
+	a := e.answers()
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("webhook creation refused by user")
+	}
+	if err := e.markRemoteCall(StepWebhook); err != nil {
+		return err
+	}
+	wh, err := e.deps.Mistral.CreateWebhook(ctx, a.WebhookName, e.creds.WebhookSecret)
+	if err != nil {
+		return err
+	}
+	e.st.Resources.WebhookID = wh.ID
+	e.st.Resources.WebhookURL = wh.URL
+	e.st.Resources.WebhookPreexisting = false
+	if err := e.save(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Mistral webhook created: id %s, url %s", wh.ID, wh.URL))
+	if wh.URL == "" {
+		e.deps.UI.Show(ctx, "Warning: the creation response did not include a URL (unverified response schema). Copy the webhook URL from Studio > Webhooks; the next step needs it.")
+		raw, askErr := e.deps.UI.Ask(ctx, "Paste the Mistral webhook URL from Studio > Webhooks", "")
+		if askErr != nil {
+			return askErr
+		}
+		e.st.Resources.WebhookURL = strings.TrimSpace(raw)
+		if err := e.save(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Engine) stepTrigger(ctx context.Context) error {
+	if e.st.Resources.TriggerID != "" {
+		e.deps.UI.Show(ctx, fmt.Sprintf("Trigger already created (id %s) — skipping creation.", e.st.Resources.TriggerID))
+		return nil
+	}
+	if e.st.Resources.WebhookID == "" {
+		return fmt.Errorf("no webhook id available; run the webhook step first")
+	}
+	if e.ambiguous(StepTrigger) {
+		existing, err := e.deps.UI.Ask(ctx, "A previous trigger creation attempt ended ambiguously. If Studio > Triggers already shows this trigger, paste its ID here to reuse it; leave empty to create a new one.", "")
+		if err != nil {
+			return err
+		}
+		if id := strings.TrimSpace(existing); id != "" {
+			e.st.Resources.TriggerID = id
+			e.st.Resources.TriggerPreexisting = true
+			if err := e.save(); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+	a := e.answers()
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("trigger creation refused by user")
+	}
+	if err := e.markRemoteCall(StepTrigger); err != nil {
+		return err
+	}
+	tr, err := e.deps.Mistral.CreateTrigger(ctx, a.TriggerTitle, e.st.Resources.WebhookID, a.WorkflowName)
+	if err != nil {
+		return err
+	}
+	e.st.Resources.TriggerID = tr.ID
+	e.st.Resources.TriggerPreexisting = false
+	if err := e.save(); err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("Trigger created: id %s. Event filtering stays in the worker activity (allowlists, anti-loop); no Mistral-side filters were added.", tr.ID))
+	return nil
+}
+
+func (e *Engine) stepHookURL(ctx context.Context) error {
+	if e.st.Resources.WebhookURL == "" {
+		return fmt.Errorf("no Mistral webhook URL available")
+	}
+	if e.creds == nil {
+		return fmt.Errorf("no GitHub App credentials available")
+	}
+	jwt, err := github.SignAppJWT([]byte(e.creds.PEM), e.creds.GitHubAppID, e.deps.Now())
+	if err != nil {
+		return err
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return e.manualHookURL(ctx, "Webhook URL update refused; falling back to the manual path.")
+	}
+	if err := e.markRemoteCall(StepHookURL); err != nil {
+		return err
+	}
+	err = e.deps.GitHub.UpdateHookConfig(ctx, jwt, github.HookConfig{
+		URL:         e.st.Resources.WebhookURL,
+		ContentType: "json",
+		Secret:      e.creds.WebhookSecret,
+		InsecureSSL: "0",
+	})
+	if err != nil {
+		e.deps.UI.Show(ctx, "API update failed: "+e.redact(err.Error()))
+		return e.manualHookURL(ctx, "Falling back to the manual path.")
+	}
+	e.deps.UI.Show(ctx, "GitHub App webhook now points to the Mistral webhook URL.")
+	return nil
+}
+
+func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
+	e.deps.UI.Show(ctx, reason)
+	return e.deps.UI.Manual(ctx, ManualStep{
+		Title: "Update the GitHub App webhook URL manually",
+		Instructions: []string{
+			"Open the GitHub App settings page linked below.",
+			"Set the webhook URL to the Mistral webhook URL shown in the setup summary.",
+			"Keep the content type JSON and exactly the same secret.",
+			"Warning: if this App previously sent its only webhook to another worker, that worker stops receiving events when the URL changes.",
+		},
+		Links:        []Link{{Label: "Open GitHub App settings", URL: e.deps.GitHub.AppSettingsURL(e.st.Resources.GitHubAppSlug)}},
+		ConfirmLabel: "I updated the webhook URL in the GitHub App settings",
+	})
+}
+
+func (e *Engine) stepInstall(ctx context.Context) error {
+	if e.st.Resources.InstallationID != 0 {
+		e.deps.UI.Show(ctx, fmt.Sprintf("App installation already recorded (id %d).", e.st.Resources.InstallationID))
+		return nil
+	}
+	slug := e.st.Resources.GitHubAppSlug
+	installURL := e.deps.GitHub.InstallURL(slug)
+	err := e.deps.UI.Manual(ctx, ManualStep{
+		Title: "Install the GitHub App on your repositories",
+		Instructions: []string{
+			"Open the installation page linked below (the installer also tried to open it).",
+			"Choose the account and select ONLY the repositories you want to review.",
+			"Confirm the installation in the browser — this cannot be automated.",
+			"The installer then verifies the installation via GET /app/installations with the App JWT; a query-string installation_id is never trusted as proof.",
+		},
+		Links:        []Link{{Label: "Install the GitHub App", URL: installURL}},
+		ConfirmLabel: "I installed the App on the selected repositories",
+	})
+	if err != nil {
+		return err
+	}
+	if err := e.deps.Browser.Open(installURL); err != nil {
+		e.log("could not open browser automatically: %v", err)
+	}
+	jwt, err := github.SignAppJWT([]byte(e.creds.PEM), e.creds.GitHubAppID, e.deps.Now())
+	if err != nil {
+		return err
+	}
+	installations, err := e.deps.GitHub.ListInstallations(ctx, jwt)
+	if err != nil {
+		e.deps.UI.Show(ctx, "Could not list installations automatically: "+e.redact(err.Error()))
+		return e.deps.UI.Manual(ctx, ManualStep{
+			Title:        "Verify the installation manually",
+			Instructions: []string{"Open GitHub > Settings > Applications > GitHub Apps and confirm the App is installed on the selected repositories."},
+			Links:        []Link{{Label: "Open GitHub installations", URL: e.deps.GitHub.InstallationsURL()}},
+			ConfirmLabel: "I verified the installation in GitHub",
+		})
+	}
+	owner := e.answers().OwnerLogin
+	for _, inst := range installations {
+		if strings.EqualFold(inst.Account.Login, owner) {
+			e.st.Resources.InstallationID = inst.ID
+			if err := e.save(); err != nil {
+				return err
+			}
+			e.deps.UI.Show(ctx, fmt.Sprintf("Installation verified: id %d on account %s (%s).", inst.ID, inst.Account.Login, inst.RepositorySelection))
+			return nil
+		}
+	}
+	e.deps.UI.Show(ctx, fmt.Sprintf("No installation found for account %q yet. It can take a moment to propagate.", owner))
+	ok, err := e.deps.UI.Confirm(ctx, "Do you confirm the installation is visible in GitHub (Settings > Applications)?")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("installation not confirmed; rerun setup to retry this step")
+	}
+	return nil
+}
+
+func (e *Engine) stepVerify(ctx context.Context) error {
+	slug := e.st.Resources.GitHubAppSlug
+	keyword := e.st.Resources.TriggerKeyword
+	if keyword == "" && slug != "" {
+		keyword = config.TriggerKeyword(slug)
+	}
+	var b strings.Builder
+	b.WriteString("Setup summary\n")
+	b.WriteString("=============\n")
+	for _, id := range SetupSteps {
+		rec := e.deps.Store.Step(e.st, id)
+		b.WriteString(fmt.Sprintf("- %s: %s\n", id, rec.Status))
+	}
+	b.WriteString("\nLinks\n")
+	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(slug)))
+	b.WriteString(fmt.Sprintf("- GitHub App installation: %s\n", e.deps.GitHub.InstallURL(slug)))
+	b.WriteString("- Mistral Studio: open the Webhooks, Triggers, Secrets Manager and deployment pages of your workspace (section names, not deep links).\n")
+	b.WriteString(fmt.Sprintf("- Worker release: mistral-review/workflow %s (SHA256 %s)\n", e.st.Resources.ReleaseVersion, e.st.Resources.ReleaseSHA256))
+	b.WriteString("\nMentions\n")
+	b.WriteString(fmt.Sprintf("- Normal review: comment `%s review` on a pull request.\n", keyword))
+	b.WriteString(fmt.Sprintf("- Security review: comment `%s security` on a pull request.\n", keyword))
+	b.WriteString(fmt.Sprintf("- Bot login: %s\n", e.st.Resources.BotLogin))
+	e.deps.UI.Show(ctx, b.String())
+
+	// Baseline BEFORE the user triggers anything: only events that appear
+	// AFTER this point can count as evidence of a first review. An old
+	// event — or one that cannot be tied to this test — proves nothing.
+	baselineIDs := map[string]bool{}
+	baselineCount := 0
+	baselineOK := false
+	if e.st.Resources.TriggerID != "" {
+		if events, err := e.deps.Mistral.TriggerEvents(ctx, e.st.Resources.TriggerID); err == nil {
+			baselineOK = true
+			baselineCount = len(events)
+			for _, ev := range events {
+				if ev.ID != "" {
+					baselineIDs[ev.ID] = true
+				}
+			}
+		}
+	}
+	tested, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Test a first review now? Comment `%s review` on a test pull request, then confirm here. The installer will read the trigger event history (GET /v1/triggers/<id>/events) and only count events that appear AFTER this test started.", keyword))
+	if err != nil {
+		return err
+	}
+	if !tested {
+		e.st.Resources.FirstReviewTested = false
+		e.st.Resources.FirstReviewDetail = "not tested"
+		if err := e.save(); err != nil {
+			return err
+		}
+		e.deps.UI.Show(ctx, "First review NOT tested. Do not consider the chain proven until a mention produces a review comment. The machine can be turned off once the test passes: the worker runs on Mistral.")
+		return nil
+	}
+	if e.st.Resources.TriggerID == "" {
+		return fmt.Errorf("no trigger id available to check events")
+	}
+	prURL, err := e.deps.UI.Ask(ctx, "URL of the test pull request where you commented", "")
+	if err != nil {
+		return err
+	}
+	e.deps.UI.Show(ctx, "Waiting for a NEW delivery to appear in the trigger event history (pre-existing events do not count)...")
+	// isNew reports whether an event postdates the baseline.
+	isNew := func(ev mistralapi.TriggerEvent, index int) bool {
+		if ev.ID != "" {
+			return !baselineIDs[ev.ID]
+		}
+		// No usable ID: fall back to the append-only history position.
+		return index >= baselineCount
+	}
+	var newEvents []mistralapi.TriggerEvent
+	for i := 0; i < 6; i++ {
+		events, err := e.deps.Mistral.TriggerEvents(ctx, e.st.Resources.TriggerID)
+		if err != nil {
+			e.deps.UI.Show(ctx, "Could not read trigger events: "+e.redact(err.Error()))
+			break
+		}
+		newEvents = newEvents[:0]
+		for idx, ev := range events {
+			if isNew(ev, idx) {
+				newEvents = append(newEvents, ev)
+			}
+		}
+		if len(newEvents) > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(e.pollInterval):
+		}
+	}
+	switch {
+	case !baselineOK:
+		// Without a baseline, an observed event cannot be distinguished
+		// from an old one: never declare the review tested.
+		e.st.Resources.FirstReviewTested = false
+		e.st.Resources.FirstReviewDetail = "no baseline: the event history could not be read before the test; old events cannot be excluded — verify the review manually on the pull request"
+	case len(newEvents) == 0:
+		e.st.Resources.FirstReviewTested = false
+		e.st.Resources.FirstReviewDetail = "no NEW trigger event since the test started (pre-existing events do not count)"
+	default:
+		last := newEvents[len(newEvents)-1]
+		e.st.Resources.FirstReviewTested = true
+		// The event cannot be tied to the pull request URL (unverified
+		// schema): say so instead of claiming the review happened there.
+		e.st.Resources.FirstReviewDetail = fmt.Sprintf("%d new trigger event(s) since the test started; latest status: %s (%s). This does NOT prove a review comment appeared on %s — check the pull request.", len(newEvents), last.Status, last.CreatedAt, prURL)
+	}
+	if err := e.save(); err != nil {
+		return err
+	}
+	if !e.st.Resources.FirstReviewTested {
+		e.deps.UI.Show(ctx, fmt.Sprintf("First review NOT proven: %s. Check Studio > Triggers > event history and the worker logs (mistral apps logs worker). The setup is NOT proven end-to-end.", e.st.Resources.FirstReviewDetail))
+	} else {
+		e.deps.UI.Show(ctx, "Trigger event history: "+e.st.Resources.FirstReviewDetail)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+// answers returns the persisted configuration answers, decoded once from
+// state and cached so mutations made by steps are preserved until saveConfig.
+func (e *Engine) answers() *config.Answers {
+	if e.answersCache != nil {
+		return e.answersCache
+	}
+	a := config.DefaultAnswers()
+	raw, ok := e.st.Config["answers"]
+	if ok {
+		if data, err := json.Marshal(raw); err == nil {
+			var decoded config.Answers
+			if err := json.Unmarshal(data, &decoded); err == nil {
+				a = decoded
+			}
+		}
+	}
+	e.answersCache = &a
+	return e.answersCache
+}
+
+func (e *Engine) saveConfig() error {
+	e.st.Config["answers"] = e.answers()
+	return e.save()
+}
+
+func randomState() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("provision: generate state: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+// mergeBindings overlays the required bindings on the existing raw list,
+// preserving unrelated existing bindings byte-faithfully (unknown fields
+// included). Required bindings win on conflict.
+func mergeBindings(existing []json.RawMessage, required []config.Binding) []json.RawMessage {
+	merged := map[string]json.RawMessage{}
+	order := []string{}
+	for i, b := range existing {
+		key := mistralapi.BindingEnvVar(b)
+		if key == "" {
+			// Defensive: GetDeployment validated the list, so this should
+			// not happen. Keep the entry untouched rather than dropping it.
+			key = fmt.Sprintf("\x00unparsed-%d", i)
+		}
+		if _, seen := merged[key]; !seen {
+			order = append(order, key)
+		}
+		merged[key] = b
+	}
+	for _, b := range required {
+		if _, seen := merged[b.EnvVar]; !seen {
+			order = append(order, b.EnvVar)
+		}
+		merged[b.EnvVar] = mistralapi.NewBinding(b.EnvVar, b.Reference())
+	}
+	out := make([]json.RawMessage, 0, len(order))
+	for _, name := range order {
+		out = append(out, merged[name])
+	}
+	return out
+}
+
+// IsInterrupt reports whether err wraps a context cancellation.
+func IsInterrupt(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}

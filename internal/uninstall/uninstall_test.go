@@ -1,0 +1,226 @@
+package uninstall
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mistral-review/cli/internal/github"
+	"github.com/mistral-review/cli/internal/state"
+)
+
+type fakeUI struct {
+	askAnswer     string
+	confirmAnswer bool
+	shown         []string
+}
+
+func (f *fakeUI) Confirm(ctx context.Context, message string) (bool, error) {
+	return f.confirmAnswer, nil
+}
+func (f *fakeUI) Ask(ctx context.Context, prompt, defaultValue string) (string, error) {
+	return f.askAnswer, nil
+}
+func (f *fakeUI) Show(ctx context.Context, message string) {
+	f.shown = append(f.shown, message)
+}
+
+func setupStore(t *testing.T) *state.Store {
+	t.Helper()
+	store := state.NewStore(filepath.Join(t.TempDir(), "home"))
+	st := state.NewState(time.Now())
+	st.Resources = state.Resources{
+		GitHubAppID:    42,
+		GitHubAppSlug:  "my-app",
+		InstallationID: 7,
+		DeploymentName: "mistral-review-worker",
+		WebhookID:      "wh-1",
+		WebhookURL:     "https://hooks.example/wh-1",
+		TriggerID:      "tr-1",
+		// A pre-existing webhook must be preserved.
+		WebhookPreexisting: true,
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentials(&state.Credentials{
+		GitHubAppID:   42,
+		GitHubAppSlug: "my-app",
+		ClientSecret:  "client-secret-value",
+		WebhookSecret: "webhook-secret-value",
+		PEM:           "pem-value",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return store
+}
+
+func TestUninstallNoInstallation(t *testing.T) {
+	store := state.NewStore(t.TempDir())
+	err := Run(context.Background(), Deps{Store: store, GitHub: github.NewClient(), UI: &fakeUI{}}, Options{}, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "no local installation") {
+		t.Fatalf("expected no-installation error, got %v", err)
+	}
+}
+
+func TestUninstallRequiresConfirmation(t *testing.T) {
+	store := setupStore(t)
+	ui := &fakeUI{askAnswer: "wrong-slug", confirmAnswer: true}
+	var out bytes.Buffer
+	err := Run(context.Background(), Deps{Store: store, GitHub: github.NewClient(), UI: ui}, Options{}, &out)
+	if err == nil {
+		t.Fatal("expected abort on confirmation mismatch")
+	}
+	if !store.Exists() {
+		t.Error("state must survive an aborted uninstall")
+	}
+	if !strings.Contains(out.String(), "Nothing was changed") {
+		t.Errorf("output should state nothing changed:\n%s", out.String())
+	}
+}
+
+func TestUninstallRefusedCleanup(t *testing.T) {
+	store := setupStore(t)
+	ui := &fakeUI{askAnswer: "my-app", confirmAnswer: false}
+	var out bytes.Buffer
+	err := Run(context.Background(), Deps{Store: store, GitHub: github.NewClient(), UI: ui}, Options{}, &out)
+	if err == nil {
+		t.Fatal("expected abort on refused cleanup")
+	}
+	if !store.Exists() {
+		t.Error("state must survive a refused cleanup")
+	}
+}
+
+func TestUninstallHappyPath(t *testing.T) {
+	store := setupStore(t)
+
+	// A recording server proves uninstall makes zero remote calls.
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		fmt.Fprint(w, `{}`)
+	}))
+	defer srv.Close()
+	ghClient := github.NewClient()
+	ghClient.APIBase = srv.URL
+	ghClient.WebBase = srv.URL
+	ghClient.HTTP = srv.Client()
+
+	ui := &fakeUI{askAnswer: "my-app", confirmAnswer: true}
+	var out bytes.Buffer
+	err := Run(context.Background(), Deps{Store: store, GitHub: ghClient, UI: ui}, Options{}, &out)
+	if err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+
+	// Local state wiped.
+	if store.Exists() {
+		t.Error("state directory should be removed")
+	}
+	if _, err := os.Stat(store.Dir()); !os.IsNotExist(err) {
+		t.Error("store directory should be gone")
+	}
+
+	// Zero remote calls.
+	mu.Lock()
+	n := len(requests)
+	mu.Unlock()
+	if n != 0 {
+		t.Errorf("uninstall made %d remote calls: %v", n, requests)
+	}
+
+	// Inventory + manual checklist printed, pre-existing preserved.
+	text := out.String()
+	for _, want := range []string{
+		"Uninstall inventory",
+		"GitHub App",
+		"my-app",
+		"Mistral webhook",
+		"pre-existing (preserved)",
+		"PRESERVED",
+		"manual:",
+		"Secrets Manager",
+		"Local state directory removed",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output missing %q:\n%s", want, text)
+		}
+	}
+	// No secret values in the output.
+	for _, secret := range []string{"client-secret-value", "webhook-secret-value", "pem-value"} {
+		if strings.Contains(text, secret) {
+			t.Errorf("output leaks %q", secret)
+		}
+	}
+}
+
+func TestUninstallYesFlagSkipsTyping(t *testing.T) {
+	store := setupStore(t)
+	ui := &fakeUI{askAnswer: "", confirmAnswer: false} // would abort if asked
+	var out bytes.Buffer
+	err := Run(context.Background(), Deps{Store: store, GitHub: github.NewClient(), UI: ui}, Options{Yes: true}, &out)
+	if err != nil {
+		t.Fatalf("uninstall --yes: %v", err)
+	}
+	if store.Exists() {
+		t.Error("state should be removed with --yes")
+	}
+}
+
+func TestUninstallKeepLocal(t *testing.T) {
+	store := setupStore(t)
+	ui := &fakeUI{askAnswer: "my-app", confirmAnswer: true}
+	var out bytes.Buffer
+	err := Run(context.Background(), Deps{Store: store, GitHub: github.NewClient(), UI: ui}, Options{KeepLocal: true}, &out)
+	if err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	if !store.Exists() {
+		t.Error("state should be kept with --keep-local")
+	}
+	if !strings.Contains(out.String(), "--keep-local") {
+		t.Errorf("output should mention --keep-local:\n%s", out.String())
+	}
+}
+
+func TestInventoryMarksPreexisting(t *testing.T) {
+	store := setupStore(t)
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inv := Inventory(st, github.NewClient())
+	var webhook *Resource
+	for i := range inv {
+		if inv[i].Name == "Mistral webhook" {
+			webhook = &inv[i]
+		}
+	}
+	if webhook == nil {
+		t.Fatal("webhook missing from inventory")
+	}
+	if webhook.Origin != "pre-existing (preserved)" {
+		t.Errorf("webhook origin = %q", webhook.Origin)
+	}
+	var app *Resource
+	for i := range inv {
+		if inv[i].Name == "GitHub App" {
+			app = &inv[i]
+		}
+	}
+	if app == nil || app.Origin != "created by installer" {
+		t.Errorf("app origin = %+v", app)
+	}
+}

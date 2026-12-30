@@ -1,0 +1,307 @@
+# tests/install/run.ps1 — install.ps1 test suite against LOCAL fixtures.
+#
+# No network and no real releases are involved: this script builds fake
+# release archives + checksums.txt in a temp directory, serves them on
+# 127.0.0.1 with tests/install/fixture_server.py, and runs install.ps1 in
+# child pwsh processes against them through the MISTRAL_REVIEW_* override
+# hooks. It covers the happy paths (pinned version, stable resolution,
+# native architecture detection) and the failure modes — checksum mismatch,
+# missing checksum entry, missing checksums.txt, invalid version,
+# unsupported platform — asserting that a failed install never replaces an
+# existing binary. On real Windows it also verifies the user PATH update.
+#
+# Runs on windows-latest (CI) and on any OS with pwsh + python installed:
+#   pwsh -NoProfile -File tests/install/run.ps1
+#
+# Note: keep this file ASCII-only (Windows PowerShell 5.1 ANSI reading).
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$InstallScript = Join-Path $RepoRoot "install.ps1"
+$FixtureServer = Join-Path $PSScriptRoot "fixture_server.py"
+
+$Python = $null
+foreach ($candidate in @("python3", "python")) {
+    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
+    if ($cmd) { $Python = $cmd.Source; break }
+}
+if (-not $Python) { throw "run.ps1: python is required (fixture server)" }
+
+$PwshExe = (Get-Process -Id $PID).Path
+$IsRealWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or ($IsWindows -eq $true)
+
+$NativeArch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+    "X64"   { "amd64" }
+    "Arm64" { "arm64" }
+    default { throw "run.ps1: unsupported test host architecture: $_" }
+}
+
+$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("mistral-review-install-test-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $Tmp | Out-Null
+$serverProcess = $null
+
+$script:Pass = 0
+$script:Fail = 0
+
+function Assert([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Test-Case([string]$Name, [scriptblock]$Body) {
+    Write-Host "--- $Name"
+    try {
+        & $Body
+        $script:Pass++
+        Write-Host "ok   - $Name"
+    } catch {
+        $script:Fail++
+        Write-Host "FAIL - $Name`: $($_.Exception.Message)" -ForegroundColor Red
+    }
+}
+
+function New-FixtureArchive([string]$Version, [string]$Platform, [string]$DestDir) {
+    $stage = Join-Path $Tmp "stage-$Version-$Platform"
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Path $stage, $DestDir -Force | Out-Null
+    $content = "@echo off`nrem mistral-review fixture $Version $Platform`n"
+    [IO.File]::WriteAllText((Join-Path $stage "mistral-review.exe"), $content)
+    $zip = Join-Path $DestDir "mistral-review_${Version}_${Platform}.zip"
+    Compress-Archive -Path (Join-Path $stage "mistral-review.exe") -DestinationPath $zip -Force
+}
+
+function Write-FixtureChecksums([string]$Dir) {
+    $lines = @()
+    foreach ($f in (Get-ChildItem -Path $Dir -Filter "*.zip")) {
+        $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $lines += "$hash  $($f.Name)"
+    }
+    Assert ($lines.Count -gt 0) "no archives to checksum in $Dir"
+    [IO.File]::WriteAllLines((Join-Path $Dir "checksums.txt"), [string[]]$lines)
+}
+
+function Invoke-Installer([string]$CaseDir, [hashtable]$Env) {
+    # Runs install.ps1 in a child pwsh so its exit code is observable and its
+    # `exit` cannot kill this runner. MISTRAL_REVIEW_* variables are set for
+    # the child only, then restored.
+    New-Item -ItemType Directory -Path (Join-Path $CaseDir "home") -Force | Out-Null
+    $keys = @("MISTRAL_REVIEW_VERSION", "MISTRAL_REVIEW_INSTALL_DIR", "MISTRAL_REVIEW_BASE_URL",
+              "MISTRAL_REVIEW_API_URL", "MISTRAL_REVIEW_OS", "MISTRAL_REVIEW_ARCH")
+    $saved = @{}
+    foreach ($k in $keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k)
+        [Environment]::SetEnvironmentVariable($k, $null)
+    }
+    foreach ($k in $Env.Keys) { [Environment]::SetEnvironmentVariable($k, [string]$Env[$k]) }
+    try {
+        $stdout = Join-Path $CaseDir "stdout.log"
+        $stderr = Join-Path $CaseDir "stderr.log"
+        $p = Start-Process -FilePath $PwshExe `
+            -ArgumentList @("-NoProfile", "-File", "`"$InstallScript`"") `
+            -Wait -PassThru -NoNewWindow `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $output = ""
+        if (Test-Path $stdout) { $output += Get-Content $stdout -Raw }
+        if (Test-Path $stderr) { $output += Get-Content $stderr -Raw }
+        [IO.File]::WriteAllText((Join-Path $CaseDir "output.log"), $output)
+        return @{ ExitCode = $p.ExitCode; Output = $output }
+    } finally {
+        foreach ($k in $keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+    }
+}
+
+try {
+    # ---- fixture generation ----------------------------------------------------
+    $Fix = Join-Path $Tmp "fixtures"
+    foreach ($v in @("1.2.3", "1.2.4")) {
+        foreach ($p in @("windows_amd64", "windows_arm64")) {
+            New-FixtureArchive $v $p (Join-Path $Fix "ok/v$v")
+        }
+        Write-FixtureChecksums (Join-Path $Fix "ok/v$v")
+    }
+    [IO.File]::WriteAllText((Join-Path $Fix "latest.txt"), "1.2.4")
+
+    # tampered: original checksums.txt, but the windows_amd64 archive was
+    # modified afterwards — any install of that asset must fail SHA256.
+    Copy-Item -Recurse (Join-Path $Fix "ok/v1.2.3") (Join-Path $Fix "tampered/v1.2.3")
+    [IO.File]::AppendAllText((Join-Path $Fix "tampered/v1.2.3/mistral-review_1.2.3_windows_amd64.zip"), "tampered")
+
+    # noentry: checksums.txt that only lists the windows_arm64 asset.
+    Copy-Item -Recurse (Join-Path $Fix "ok/v1.2.3") (Join-Path $Fix "noentry/v1.2.3")
+    $noEntryPath = Join-Path $Fix "noentry/v1.2.3/checksums.txt"
+    $kept = @(Get-Content $noEntryPath | Where-Object { $_ -match "windows_arm64" })
+    [IO.File]::WriteAllLines($noEntryPath, [string[]]$kept)
+
+    # nochecksums: archives without any checksums.txt (404 on download).
+    Copy-Item -Recurse (Join-Path $Fix "ok/v1.2.3") (Join-Path $Fix "nochecksums/v1.2.3")
+    Remove-Item (Join-Path $Fix "nochecksums/v1.2.3/checksums.txt")
+
+    # ---- fixture server ----------------------------------------------------------
+    $portFile = Join-Path $Tmp "port"
+    $serverProcess = Start-Process -FilePath $Python `
+        -ArgumentList @("`"$FixtureServer`"", "--root", "`"$Fix`"", "--port-file", "`"$portFile`"") `
+        -PassThru -NoNewWindow
+    $port = $null
+    for ($i = 0; $i -lt 100; $i++) {
+        if (Test-Path $portFile) { $port = (Get-Content $portFile -Raw).Trim(); break }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $port) { throw "run.ps1: fixture server did not start" }
+    $Base = "http://127.0.0.1:$port"
+    $Api = "$Base/api/repos/mistral-review/cli"
+
+    # ---- tests ---------------------------------------------------------------------
+    # MISTRAL_REVIEW_OS=windows is always set: on real Windows it is a no-op,
+    # on other hosts it exercises the documented test hook.
+
+    Test-Case "happy path: pinned version, native architecture detection" {
+        $T = Join-Path $Tmp "t-happy-pinned"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "windows"
+        }
+        Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
+        $installed = Join-Path $T "bin/mistral-review.exe"
+        Assert (Test-Path $installed) "binary was not installed"
+        $expected = "@echo off`nrem mistral-review fixture 1.2.3 windows_$NativeArch`n"
+        Assert (([IO.File]::ReadAllText($installed)) -eq $expected) "installed binary differs from the windows_$NativeArch fixture"
+    }
+
+    Test-Case "happy path: stable resolves the latest release" {
+        $T = Join-Path $Tmp "t-stable"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_OS          = "windows"
+        }
+        Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
+        $installed = Join-Path $T "bin/mistral-review.exe"
+        Assert (Test-Path $installed) "binary was not installed"
+        $expected = "@echo off`nrem mistral-review fixture 1.2.4 windows_$NativeArch`n"
+        Assert (([IO.File]::ReadAllText($installed)) -eq $expected) "stable resolution did not install the latest fixture (1.2.4)"
+    }
+
+    Test-Case "checksum mismatch refuses and keeps the existing install" {
+        $T = Join-Path $Tmp "t-tampered"
+        New-Item -ItemType Directory -Path (Join-Path $T "bin") -Force | Out-Null
+        $existing = Join-Path $T "bin/mistral-review.exe"
+        [IO.File]::WriteAllText($existing, "OLD-BINARY")
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/tampered/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "windows"
+            MISTRAL_REVIEW_ARCH        = "amd64"
+        }
+        Assert ($r.ExitCode -ne 0) "installer succeeded on a tampered archive"
+        Assert ($r.Output -match "SHA256 mismatch") "no checksum error in the output: $($r.Output)"
+        Assert (([IO.File]::ReadAllText($existing)) -eq "OLD-BINARY") "the existing installation was replaced on failure"
+    }
+
+    Test-Case "missing checksum entry refuses" {
+        $T = Join-Path $Tmp "t-noentry"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/noentry/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "windows"
+            MISTRAL_REVIEW_ARCH        = "amd64"
+        }
+        Assert ($r.ExitCode -ne 0) "installer succeeded without a checksum entry"
+        Assert ($r.Output -match "no entry") "no 'no entry' error in the output: $($r.Output)"
+        Assert (-not (Test-Path (Join-Path $T "bin/mistral-review.exe"))) "a binary was installed despite the failure"
+    }
+
+    Test-Case "missing checksums.txt refuses" {
+        $T = Join-Path $Tmp "t-nochecksums"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/nochecksums/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "windows"
+            MISTRAL_REVIEW_ARCH        = "amd64"
+        }
+        Assert ($r.ExitCode -ne 0) "installer succeeded without checksums.txt"
+        Assert ($r.Output -match "checksums.txt") "no checksums.txt error in the output: $($r.Output)"
+        Assert (-not (Test-Path (Join-Path $T "bin/mistral-review.exe"))) "a binary was installed despite the failure"
+    }
+
+    Test-Case "invalid versions are refused" {
+        foreach ($bad in @("1.2", "1.2.3-rc1", "v1.2.3", "latest")) {
+            $T = Join-Path $Tmp "t-invalid-$bad"
+            $r = Invoke-Installer $T @{
+                MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+                MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+                MISTRAL_REVIEW_API_URL     = $Api
+                MISTRAL_REVIEW_VERSION     = $bad
+                MISTRAL_REVIEW_OS          = "windows"
+            }
+            Assert ($r.ExitCode -ne 0) "version '$bad' was accepted"
+            Assert ($r.Output -match "invalid version") "no 'invalid version' error for '$bad': $($r.Output)"
+        }
+    }
+
+    Test-Case "unsupported architecture is refused" {
+        $T = Join-Path $Tmp "t-badarch"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "windows"
+            MISTRAL_REVIEW_ARCH        = "riscv64"
+        }
+        Assert ($r.ExitCode -ne 0) "unsupported architecture was accepted"
+        Assert ($r.Output -match "unsupported architecture") "no architecture error in the output: $($r.Output)"
+    }
+
+    Test-Case "non-windows OS is refused" {
+        $T = Join-Path $Tmp "t-bados"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.2.3"
+            MISTRAL_REVIEW_OS          = "freebsd"
+        }
+        Assert ($r.ExitCode -ne 0) "non-windows OS was accepted"
+        Assert ($r.Output -match "only installs windows archives") "no OS error in the output: $($r.Output)"
+    }
+
+    if ($IsRealWindows) {
+        Test-Case "user PATH is updated without admin rights" {
+            $T = Join-Path $Tmp "t-path"
+            $dir = Join-Path $T "bin"
+            $r = Invoke-Installer $T @{
+                MISTRAL_REVIEW_INSTALL_DIR = $dir
+                MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+                MISTRAL_REVIEW_API_URL     = $Api
+                MISTRAL_REVIEW_VERSION     = "1.2.3"
+                MISTRAL_REVIEW_OS          = "windows"
+            }
+            Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
+            $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+            Assert (($userPath -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir.TrimEnd('\') })) "install dir was not added to the user PATH"
+            # cleanup: remove the entry again so the runner stays tidy
+            $kept = @($userPath -split ';' | Where-Object { -not ($_.TrimEnd('\') -ieq $dir.TrimEnd('\')) })
+            [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
+        }
+    } else {
+        Write-Host "--- user PATH update test skipped (not running on Windows)"
+    }
+
+    Write-Host ""
+    Write-Host "install.ps1 tests: passed $script:Pass, failed $script:Fail"
+    if ($script:Fail -gt 0) { exit 1 }
+    exit 0
+} finally {
+    if ($serverProcess) { Stop-Process -Id $serverProcess.Id -Force -ErrorAction SilentlyContinue }
+    Remove-Item -Recurse -Force -Path $Tmp -ErrorAction SilentlyContinue
+}

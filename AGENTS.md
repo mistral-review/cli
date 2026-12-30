@@ -12,6 +12,10 @@ installer only.
   release workflow runs before any release; run it before calling a change
   done.
 - `go vet ./...`: static checks.
+- `sh tests/install/run.sh`: install.sh tests against local fixtures
+  (Linux/macOS, no network).
+- `pwsh -NoProfile -File tests/install/run.ps1`: install.ps1 tests against
+  local fixtures (any OS with pwsh; the user-PATH test runs on Windows only).
 
 ## Repository layout
 
@@ -26,8 +30,13 @@ installer only.
 - `internal/terminalui/`: terminal UI helpers.
 - Tests live next to the code as `*_test.go` files.
 - `docs/`: `security.md` (security model of the local web assistant),
-  `release-contract.md` (release assets), `provisioning.md`, `limits.md`.
+  `release-contract.md` (release assets), `distribution.md` (binary
+  distribution and release process), `provisioning.md`, `limits.md`.
 - `skill/SKILL.md`: user-facing skill distributed with the binary.
+- `install.sh` / `install.ps1`: user-space installers (macOS/Linux,
+  Windows); `tests/install/`: their fixture-based test suites. Keep
+  `install.ps1` ASCII-only (Windows PowerShell 5.1 reads scripts without a
+  BOM as ANSI).
 - `.goreleaser.yaml` and `.github/workflows/release.yaml`: manual release
   plumbing only. A maintainer must explicitly confirm publication from
   `main` for an existing stable `vX.Y.Z` tag contained in `main`; pushing a

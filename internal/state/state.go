@@ -1,0 +1,402 @@
+// Package state persists the local provisioning state of the mistral-review
+// installer. Two files live under the store directory:
+//
+//   - state.json: non-sensitive progress, answers and resource identifiers.
+//   - credentials.json: GitHub App credentials (PEM, secrets). Never logged,
+//     never written into the release directory, never committed.
+//
+// Both are written atomically with 0600 permissions inside a 0700 directory.
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// FormatVersion is the on-disk format version of state.json.
+	FormatVersion = 1
+
+	// StateFile is the name of the non-sensitive state file.
+	StateFile = "state.json"
+	// CredentialsFile is the name of the sensitive credentials file.
+	CredentialsFile = "credentials.json"
+)
+
+// Step status values.
+const (
+	StatusPending       = "pending"
+	StatusInProgress    = "in_progress"
+	StatusDone          = "done"
+	StatusFailed        = "failed"
+	StatusWaitingManual = "waiting_manual"
+	StatusSkipped       = "skipped"
+)
+
+// StepRecord describes the progress of a single provisioning step.
+type StepRecord struct {
+	Status   string `json:"status"`
+	Detail   string `json:"detail,omitempty"` // non-sensitive, redacted by the caller
+	Attempts int    `json:"attempts"`
+	// RemoteCalled records that this attempt reached (or was about to reach)
+	// a remote side effect. It is persisted BEFORE the call so that a crash
+	// or an interruption afterwards is treated as ambiguous on resume: the
+	// remote resource may exist even though the installer never recorded it.
+	RemoteCalled bool      `json:"remoteCalled,omitempty"`
+	UpdatedAt    time.Time `json:"updatedAt"`
+}
+
+// Resources holds the identifiers of every remote resource the installer
+// created or reused. Identifiers are not secrets, but they are kept out of
+// Git: this file lives only in the local store directory.
+type Resources struct {
+	ReleaseVersion string `json:"releaseVersion,omitempty"`
+	ReleaseSHA256  string `json:"releaseSha256,omitempty"`
+	ArchivePath    string `json:"archivePath,omitempty"`
+	WorkDir        string `json:"workDir,omitempty"`
+
+	GitHubAppID          int64  `json:"githubAppId,omitempty"`
+	GitHubAppSlug        string `json:"githubAppSlug,omitempty"`
+	GitHubAppPreexisting bool   `json:"githubAppPreexisting,omitempty"`
+	BotLogin             string `json:"botLogin,omitempty"`
+	TriggerKeyword       string `json:"triggerKeyword,omitempty"`
+	InstallationID       int64  `json:"installationId,omitempty"`
+
+	DeploymentName        string `json:"deploymentName,omitempty"`
+	DeploymentPreexisting bool   `json:"deploymentPreexisting,omitempty"`
+	// DeploymentBlock is the complete, real `deployment` block read back from
+	// the deployed mistral.json after a successful deploy. It is persisted
+	// here — outside the release work directory, which a future update
+	// replaces — and reinjected exclusively into a clean extraction on
+	// update. It carries target identifiers only, never credential values.
+	DeploymentBlock json.RawMessage `json:"deploymentBlock,omitempty"`
+
+	WebhookID          string `json:"webhookId,omitempty"`
+	WebhookURL         string `json:"webhookUrl,omitempty"`
+	WebhookPreexisting bool   `json:"webhookPreexisting,omitempty"`
+
+	TriggerID          string `json:"triggerId,omitempty"`
+	TriggerPreexisting bool   `json:"triggerPreexisting,omitempty"`
+
+	FirstReviewTested bool   `json:"firstReviewTested,omitempty"`
+	FirstReviewDetail string `json:"firstReviewDetail,omitempty"`
+}
+
+// State is the root of state.json. It must never contain credential values.
+type State struct {
+	FormatVersion int                    `json:"formatVersion"`
+	CreatedAt     time.Time              `json:"createdAt"`
+	UpdatedAt     time.Time              `json:"updatedAt"`
+	Steps         map[string]*StepRecord `json:"steps"`
+	// Config holds the non-sensitive setup answers (owner, triggers, model,
+	// budgets, Mistral target names). Credential values never appear here.
+	Config    map[string]any `json:"config,omitempty"`
+	Resources Resources      `json:"resources"`
+}
+
+// Credentials holds the GitHub App credentials returned by the manifest code
+// conversion. The Mistral API key is deliberately NOT stored here: it is read
+// from the MISTRAL_API_KEY environment variable at call time.
+type Credentials struct {
+	GitHubAppID   int64  `json:"githubAppId"`
+	GitHubAppSlug string `json:"githubAppSlug"`
+	ClientID      string `json:"clientId"`
+	ClientSecret  string `json:"clientSecret"`
+	WebhookSecret string `json:"webhookSecret"`
+	PEM           string `json:"pem"`
+}
+
+// SecretValues returns every credential value, for redaction purposes.
+func (c *Credentials) SecretValues() []string {
+	if c == nil {
+		return nil
+	}
+	return []string{c.ClientSecret, c.WebhookSecret, c.PEM}
+}
+
+// Store reads and writes the local state directory.
+type Store struct {
+	dir string
+	now func() time.Time
+}
+
+// NewStore returns a Store rooted at dir.
+func NewStore(dir string) *Store {
+	return &Store{dir: dir, now: time.Now}
+}
+
+// DefaultDir returns $MISTRAL_REVIEW_HOME when set, otherwise ~/.mistral-review.
+func DefaultDir() (string, error) {
+	if dir := os.Getenv("MISTRAL_REVIEW_HOME"); dir != "" {
+		return dir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("state: cannot resolve home directory: %w", err)
+	}
+	return filepath.Join(home, ".mistral-review"), nil
+}
+
+// Dir returns the store directory.
+func (s *Store) Dir() string { return s.dir }
+
+// SetNow overrides the clock (used by tests).
+func (s *Store) SetNow(now func() time.Time) { s.now = now }
+
+// Exists reports whether a state file is present.
+func (s *Store) Exists() bool {
+	_, err := os.Stat(filepath.Join(s.dir, StateFile))
+	return err == nil
+}
+
+// HasCredentials reports whether a credentials file is present.
+func (s *Store) HasCredentials() bool {
+	_, err := os.Stat(filepath.Join(s.dir, CredentialsFile))
+	return err == nil
+}
+
+// NewState returns a fresh, empty State.
+func NewState(now time.Time) *State {
+	return &State{
+		FormatVersion: FormatVersion,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Steps:         map[string]*StepRecord{},
+		Config:        map[string]any{},
+	}
+}
+
+// Load reads state.json. It returns os.ErrNotExist (wrapped) when absent.
+func (s *Store) Load() (*State, error) {
+	path := filepath.Join(s.dir, StateFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("state: read %s: %w", path, err)
+	}
+	var st State
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("state: parse %s: %w", path, err)
+	}
+	if st.FormatVersion != FormatVersion {
+		return nil, fmt.Errorf("state: unsupported format version %d (expected %d)", st.FormatVersion, FormatVersion)
+	}
+	if st.Steps == nil {
+		st.Steps = map[string]*StepRecord{}
+	}
+	if st.Config == nil {
+		st.Config = map[string]any{}
+	}
+	return &st, nil
+}
+
+// LoadOrNew returns the persisted state, or a fresh one when none exists.
+func (s *Store) LoadOrNew() (*State, error) {
+	st, err := s.Load()
+	if err == nil {
+		return st, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return NewState(s.now()), nil
+	}
+	return nil, err
+}
+
+// Save writes state.json atomically with 0600 permissions.
+func (s *Store) Save(st *State) error {
+	st.UpdatedAt = s.now()
+	return s.writeJSON(StateFile, st)
+}
+
+// LoadCredentials reads credentials.json. It returns os.ErrNotExist (wrapped)
+// when absent.
+func (s *Store) LoadCredentials() (*Credentials, error) {
+	path := filepath.Join(s.dir, CredentialsFile)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("state: read %s: %w", path, err)
+	}
+	var c Credentials
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("state: parse %s: %w", path, err)
+	}
+	return &c, nil
+}
+
+// SaveCredentials writes credentials.json atomically with 0600 permissions.
+func (s *Store) SaveCredentials(c *Credentials) error {
+	return s.writeJSON(CredentialsFile, c)
+}
+
+// Step returns the record for id, creating a pending one when absent.
+func (s *Store) Step(st *State, id string) *StepRecord {
+	rec, ok := st.Steps[id]
+	if !ok {
+		rec = &StepRecord{Status: StatusPending, UpdatedAt: s.now()}
+		st.Steps[id] = rec
+	}
+	return rec
+}
+
+// MarkStep updates a step record and persists the state. Marking a step
+// in_progress starts a new attempt: the remote-call marker of the previous
+// attempt is cleared (the engine captures it beforehand for its duplicate
+// guards).
+func (s *Store) MarkStep(st *State, id, status, detail string) error {
+	rec := s.Step(st, id)
+	rec.Status = status
+	rec.Detail = detail
+	rec.UpdatedAt = s.now()
+	if status == StatusInProgress {
+		rec.Attempts++
+		rec.RemoteCalled = false
+	}
+	return s.Save(st)
+}
+
+// archiveGlob matches the downloaded worker archives inside
+// releases/archives (mirrors release.AssetPrefix + "_<version>.tar.gz";
+// kept local so the state package stays dependency-free).
+const archiveGlob = "mistral-review-workflow_*.tar.gz"
+
+// versionDirPattern matches the extraction directory names under
+// releases/work (mirrors release.VersionPattern).
+var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// Wipe removes only the files that belong to the installation and preserves
+// every third-party file, including behind symlinks: a symlinked entry is
+// removed as a link, never through its target. Dangerous store directories
+// (filesystem root, the user's home directory, an empty path) are refused.
+//
+// Removed when present: state.json, credentials.json, .tmp-* temp files,
+// releases/archives/mistral-review-workflow_*.tar.gz and the version-shaped
+// releases/work/<X.Y.Z> extraction directories. The directories themselves
+// are removed only when they end up empty (os.Remove, never RemoveAll on the
+// store root), so a store directory holding third-party files survives.
+func (s *Store) Wipe() error {
+	if err := refuseDangerousDir(s.dir); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(s.dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil // nothing to wipe
+		}
+		return fmt.Errorf("state: wipe %s: %w", s.dir, err)
+	}
+	var errs []string
+	removeFile := func(path string) {
+		// os.Remove deletes a symlink itself, never its target.
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Sprintf("%s: %v", path, err))
+		}
+	}
+	removeFile(filepath.Join(s.dir, StateFile))
+	removeFile(filepath.Join(s.dir, CredentialsFile))
+	if matches, err := filepath.Glob(filepath.Join(s.dir, ".tmp-*")); err == nil {
+		for _, m := range matches {
+			removeFile(m)
+		}
+	}
+	archivesDir := filepath.Join(s.dir, "releases", "archives")
+	if matches, err := filepath.Glob(filepath.Join(archivesDir, archiveGlob)); err == nil {
+		for _, m := range matches {
+			removeFile(m)
+		}
+	}
+	workRoot := filepath.Join(s.dir, "releases", "work")
+	if entries, err := os.ReadDir(workRoot); err == nil {
+		for _, e := range entries {
+			if !versionDirPattern.MatchString(e.Name()) {
+				continue // third-party entry: preserved
+			}
+			path := filepath.Join(workRoot, e.Name())
+			// Lstat: a symlinked work dir is removed as a link, never followed.
+			if info, lerr := os.Lstat(path); lerr == nil && info.IsDir() {
+				if rerr := os.RemoveAll(path); rerr != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", path, rerr))
+				}
+			} else {
+				removeFile(path)
+			}
+		}
+	}
+	// Remove the directories only when empty; a non-empty directory holds
+	// third-party content and is preserved. os.Remove fails on non-empty
+	// directories, which is exactly the desired behavior.
+	for _, dir := range []string{archivesDir, workRoot, filepath.Join(s.dir, "releases"), s.dir} {
+		_ = os.Remove(dir)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("state: wipe %s: %s", s.dir, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// refuseDangerousDir refuses store directories whose recursive removal would
+// be catastrophic or ambiguous: the empty path, the filesystem root and the
+// user's home directory (also after resolving symlinks).
+func refuseDangerousDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("state: refusing to wipe an empty store directory path")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("state: resolve store directory %q: %w", dir, err)
+	}
+	candidates := []string{abs}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		candidates = append(candidates, resolved)
+	}
+	home, _ := os.UserHomeDir()
+	homeAbs := ""
+	if home != "" {
+		homeAbs, _ = filepath.Abs(home)
+	}
+	for _, c := range candidates {
+		vol := filepath.VolumeName(c)
+		if c == string(filepath.Separator) || c == vol+string(filepath.Separator) {
+			return fmt.Errorf("state: refusing to wipe the filesystem root %q", c)
+		}
+		if homeAbs != "" && c == homeAbs {
+			return fmt.Errorf("state: refusing to wipe the home directory %q; point --home at a dedicated subdirectory", c)
+		}
+	}
+	return nil
+}
+
+func (s *Store) writeJSON(name string, v any) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return fmt.Errorf("state: create dir %s: %w", s.dir, err)
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("state: marshal %s: %w", name, err)
+	}
+	data = append(data, '\n')
+	tmp, err := os.CreateTemp(s.dir, ".tmp-"+name+"-*")
+	if err != nil {
+		return fmt.Errorf("state: create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("state: chmod temp file: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("state: write temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("state: close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, filepath.Join(s.dir, name)); err != nil {
+		return fmt.Errorf("state: rename into %s: %w", name, err)
+	}
+	return nil
+}

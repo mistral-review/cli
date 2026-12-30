@@ -1,0 +1,388 @@
+# Release workflow for mistral-review/cli binaries.
+#
+# PRERELEASE: nothing has been published yet. This workflow is intentionally
+# MANUAL ONLY (workflow_dispatch) — it never runs on push or on pull_request.
+#
+# workflow_dispatch can be launched from ANY branch in the Actions UI, and
+# the workflow file that runs is the one carried by the dispatched ref — it
+# does NOT implicitly come from main. The validate job therefore refuses any
+# dispatch ref other than refs/heads/main, loudly.
+#
+# Publication requires ALL of the following (see docs/distribution.md):
+#   1. dispatch from refs/heads/main only, with `version` (X.Y.Z) and
+#      `confirm` (the same version re-typed) — the manual double entry;
+#   2. the validate job (contents: read) proves confirm == version, that the
+#      version is a strict stable X.Y.Z, that the tag vX.Y.Z exists, resolves
+#      it to an exact commit SHA (annotated tags peeled) and proves that
+#      commit is contained in origin/main;
+#   3. the build job (contents: read — read-only) checks out that exact SHA
+#      (never a tag or branch name, which could be ambiguous), runs build,
+#      vet and the race-enabled tests, then runs GoReleaser ONCE with
+#      --skip=publish (the release pipe is also disabled in .goreleaser.yaml)
+#      to produce the six archives + checksums.txt, verifies the asset names,
+#      the LICENSE/README.md/skill/SKILL.md entries and the checksums, and
+#      hands the seven files to the publish job as a workflow artifact;
+#   4. the publish job (environment `release`, contents: write + packages:
+#      write) performs NO checkout and executes NO repository code: it
+#      re-validates tag -> SHA through the GitHub API (annotated tags
+#      included) and the commit's containment in main, refuses to replace an
+#      existing GitHub Release or OCI tag, re-verifies the checksums, then
+#      publishes the exact same bytes via `gh release create --verify-tag`
+#      and ORAS to ghcr.io/mistral-review/mistral-review:X.Y.Z.
+#
+# The `release` environment applies whatever protection rules the repository
+# configures. As of writing NONE are configured (no required reviewers), so
+# it is not an approval gate today; if the "Prevent self-review" rule is
+# enabled, the maintainer who dispatched the workflow can never approve it
+# themselves. This workflow never depends on an approval happening.
+#
+# Artifacts: GoReleaser builds the archives ONCE (build job); the same bytes
+# go to the GitHub Release and, via ORAS, to the OCI mirror. No binary is
+# ever rebuilt for a second target. Contract: docs/release-contract.md.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable version to publish, X.Y.Z (tag vX.Y.Z must already exist on main)"
+        required: true
+        type: string
+      confirm:
+        description: "Explicit manual validation: re-type the exact same version to confirm publication"
+        required: true
+        type: string
+
+# No ambient permissions: each job declares the minimum it needs.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate dispatch ref, inputs and tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      # workflow_dispatch is NOT implicitly main: the Actions UI lets the
+      # dispatcher pick any branch, and that branch's workflow file runs.
+      # Refuse anything but main before anything else happens.
+      - name: Enforce dispatch from main only
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$DISPATCH_REF" != "refs/heads/main" ]; then
+            echo "::error::Release must be dispatched from refs/heads/main, got '$DISPATCH_REF'. Re-run the workflow with the branch selector set to main."
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # All branches and tags are needed to resolve the tag and to prove
+          # containment in origin/main.
+          fetch-depth: 0
+      - id: check
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+
+          # 1. Explicit manual double entry: the confirmation must match.
+          if [ "$INPUT_CONFIRM" != "$INPUT_VERSION" ]; then
+            echo "::error::Confirmation '$INPUT_CONFIRM' does not match version '$INPUT_VERSION'. Aborting."
+            exit 1
+          fi
+
+          # 2. Strict stable semver only: X.Y.Z, no leading zeros, no
+          #    prerelease or build suffix.
+          if [[ ! "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Version '$INPUT_VERSION' is not a strict stable X.Y.Z version."
+            exit 1
+          fi
+
+          # 3. The tag must exist...
+          if ! git rev-parse -q --verify "refs/tags/v$INPUT_VERSION" >/dev/null; then
+            echo "::error::Tag v$INPUT_VERSION does not exist. Tag the release commit on main and push the tag first."
+            exit 1
+          fi
+          # ... and resolve to an exact commit SHA. ^{commit} peels annotated
+          # tag objects and fails if the tag does not point at a commit.
+          # Resolving to a SHA (instead of checking out the tag name later)
+          # removes any tag/branch name ambiguity.
+          if ! SHA=$(git rev-parse "refs/tags/v$INPUT_VERSION^{commit}"); then
+            echo "::error::Tag v$INPUT_VERSION does not resolve to a commit."
+            exit 1
+          fi
+
+          # 4. The tagged commit must be contained in origin/main (a stable
+          #    tag validated on main, not on a side branch).
+          if ! git merge-base --is-ancestor "$SHA" origin/main; then
+            echo "::error::Tag v$INPUT_VERSION (commit $SHA) is not contained in origin/main."
+            exit 1
+          fi
+
+          echo "Validated tag v$INPUT_VERSION -> commit $SHA, contained in origin/main."
+          echo "version=$INPUT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Test and build the six archives once (read-only, no publish)
+    needs: validate
+    runs-on: ubuntu-latest
+    # Read-only: this job gets no write privilege on anything. All tests and
+    # the single GoReleaser build run HERE, never in the publish job.
+    permissions:
+      contents: read
+    outputs:
+      checksums_sha256: ${{ steps.verify.outputs.checksums_sha256 }}
+    steps:
+      # Check out the exact commit SHA resolved by the validate job — never a
+      # tag or branch name (a branch and a tag can share the name vX.Y.Z).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          # Tags must be present locally so GoReleaser detects vX.Y.Z.
+          fetch-depth: 0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Verify before packaging (build, vet, race tests)
+        run: |
+          go build ./...
+          go vet ./...
+          go test -race ./...
+      - name: Build the six archives once with GoReleaser (publish skipped)
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+        with:
+          distribution: goreleaser
+          version: "2.20.7"
+          args: release --clean --skip=publish
+        # No GITHUB_TOKEN is passed: --skip=publish (and release.disable in
+        # .goreleaser.yaml) means GoReleaser only writes dist/ and never
+        # talks to the GitHub Releases API.
+      - id: verify
+        name: Verify asset names, LICENSE entries and checksums
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+
+          # The six contracted archives plus checksums.txt must exist.
+          for name in \
+            "mistral-review_${VERSION}_darwin_amd64.tar.gz" \
+            "mistral-review_${VERSION}_darwin_arm64.tar.gz" \
+            "mistral-review_${VERSION}_linux_amd64.tar.gz" \
+            "mistral-review_${VERSION}_linux_arm64.tar.gz" \
+            "mistral-review_${VERSION}_windows_amd64.zip" \
+            "mistral-review_${VERSION}_windows_arm64.zip" \
+            "checksums.txt"; do
+            if [ ! -f "$name" ]; then
+              echo "::error::Expected asset dist/$name is missing."
+              exit 1
+            fi
+          done
+
+          # checksums.txt must verify against every archive.
+          sha256sum -c --strict checksums.txt
+
+          # Every archive must carry the exact-name LICENSE at its root
+          # (Apache-2.0), plus README.md and skill/SKILL.md.
+          for f in ./*.tar.gz; do
+            listing=$(tar tzf "$f")
+            for entry in LICENSE README.md skill/SKILL.md; do
+              if ! grep -qx "$entry" <<<"$listing"; then
+                echo "::error::$f has no root entry '$entry'."
+                exit 1
+              fi
+            done
+          done
+          for f in ./*.zip; do
+            listing=$(unzip -Z1 "$f")
+            for entry in LICENSE README.md skill/SKILL.md; do
+              if ! grep -qx "$entry" <<<"$listing"; then
+                echo "::error::$f has no root entry '$entry'."
+                exit 1
+              fi
+            done
+          done
+
+          # Record the hash of checksums.txt itself so the publish job can
+          # detect any tampering with the artifact transfer.
+          echo "checksums_sha256=$(sha256sum checksums.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Hand the exact release assets to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mistral-review-dist
+          # The least common ancestor of these search paths is dist/: the
+          # seven files land at the artifact root — no build directories, no
+          # metadata.json. Same-run artifact transfer uses the Actions
+          # runtime token, not GITHUB_TOKEN scopes (actions/upload-artifact#197).
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release + OCI mirror (no repo code executed)
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    # The environment applies whatever protection rules the repository
+    # configures (required reviewers, wait timer). As of writing none are
+    # configured, so it is not an approval gate; with "Prevent self-review"
+    # enabled the dispatcher can never approve their own run. Nothing here
+    # depends on an approval happening.
+    environment: release
+    permissions:
+      contents: write # create the GitHub Release and upload assets
+      packages: write # push the OCI artifact to ghcr.io
+    steps:
+      # NO actions/checkout and NO repository code in this job: only the
+      # dist files produced by the read-only build job are handled here.
+      # Same-run artifact download uses the Actions runtime token; if a
+      # future platform change ever required an extra GITHUB_TOKEN scope,
+      # this step fails closed before anything is published.
+      - name: Download the exact assets built by the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mistral-review-dist
+          path: dist
+      - name: Revalidate tag -> SHA (annotated tags included) via the API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          EXPECTED_SHA: ${{ needs.validate.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Resolve refs/tags/vX.Y.Z through the API (no local checkout):
+          # lightweight tags point straight at a commit, annotated tags point
+          # at a tag object that must be peeled one more level.
+          ref_json=$(gh api "repos/$REPO/git/ref/tags/v$VERSION")
+          obj_type=$(jq -r '.object.type' <<<"$ref_json")
+          obj_sha=$(jq -r '.object.sha' <<<"$ref_json")
+          case "$obj_type" in
+            commit) commit_sha="$obj_sha" ;;
+            tag)    commit_sha=$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha') ;;
+            *)
+              echo "::error::Tag v$VERSION points at a $obj_type, not a commit."
+              exit 1
+              ;;
+          esac
+
+          if [ "$commit_sha" != "$EXPECTED_SHA" ]; then
+            echo "::error::Tag v$VERSION now resolves to $commit_sha; the validated commit was $EXPECTED_SHA. Aborting."
+            exit 1
+          fi
+
+          # The commit must still be contained in main. The compare API
+          # reports the head (main) relative to the base (the commit):
+          # "ahead" or "identical" means main contains the commit.
+          status=$(gh api "repos/$REPO/compare/$commit_sha...main" --jq '.status')
+          case "$status" in
+            ahead|identical) ;;
+            *)
+              echo "::error::Commit $commit_sha is not contained in main (compare status: $status)."
+              exit 1
+              ;;
+          esac
+
+          echo "Tag v$VERSION revalidated: $commit_sha, contained in main."
+      - name: Refuse to replace an existing GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Fail closed: a 404 means the release is absent (fine to proceed);
+          # anything else — including auth or network errors — aborts.
+          if out=$(gh api "repos/$REPO/releases/tags/v$VERSION" 2>&1); then
+            echo "::error::GitHub Release v$VERSION already exists. This workflow never replaces an existing version."
+            exit 1
+          fi
+          if ! grep -q "HTTP 404" <<<"$out"; then
+            echo "::error::Could not verify that release v$VERSION is absent: $out"
+            exit 1
+          fi
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+        with:
+          version: "1.5.0"
+      - name: Log in to ghcr.io
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
+        run: echo "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
+      - name: Refuse to replace an existing OCI tag
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The repository may not exist yet (first release): an empty tag
+          # list is fine, an existing tag with our version is not.
+          tags=$(oras repo tags ghcr.io/mistral-review/mistral-review 2>/dev/null || true)
+          if grep -qx "$VERSION" <<<"$tags"; then
+            echo "::error::OCI tag $VERSION already exists on ghcr.io/mistral-review/mistral-review. Refusing to replace it."
+            exit 1
+          fi
+      - name: Verify the downloaded asset set and checksums
+        env:
+          EXPECTED_CHECKSUMS_SHA256: ${{ needs.build.outputs.checksums_sha256 }}
+        run: |
+          set -euo pipefail
+          cd dist
+          files=( ./* )
+          if [ "${#files[@]}" -ne 7 ]; then
+            echo "::error::Expected exactly 7 asset files (6 archives + checksums.txt), found ${#files[@]}:"
+            ls -1
+            exit 1
+          fi
+          # checksums.txt itself must match the hash recorded by the
+          # read-only build job (detects tampering with the transfer)...
+          echo "$EXPECTED_CHECKSUMS_SHA256  checksums.txt" | sha256sum -c --strict -
+          # ...and it must verify against every archive.
+          sha256sum -c --strict checksums.txt
+      - name: Create the GitHub Release with the exact same assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          # --verify-tag: gh aborts if the tag does not exist on the remote.
+          # The files are the exact bytes built by the read-only build job —
+          # nothing is rebuilt or re-packaged here.
+          gh release create "v$VERSION" ./*.tar.gz ./*.zip ./checksums.txt \
+            --repo "$REPO" \
+            --verify-tag \
+            --title "mistral-review v$VERSION" \
+            --notes "mistral-review CLI v$VERSION. Verify downloads against checksums.txt before use (see docs/distribution.md)."
+      - name: Push the SAME dist files to ghcr.io as an OCI artifact (no rebuild)
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          REVISION: ${{ needs.validate.outputs.sha }}
+        run: |
+          set -euo pipefail
+          cd dist
+          oras push "ghcr.io/mistral-review/mistral-review:${VERSION}" \
+            --artifact-type "application/vnd.mistral-review.dist.v1" \
+            --annotation "org.opencontainers.image.title=mistral-review" \
+            --annotation "org.opencontainers.image.version=${VERSION}" \
+            --annotation "org.opencontainers.image.revision=${REVISION}" \
+            --annotation "org.opencontainers.image.source=https://github.com/mistral-review/cli" \
+            ./*.tar.gz ./*.zip ./checksums.txt
+      - name: Show the pushed OCI manifest (annotations included)
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: oras manifest fetch "ghcr.io/mistral-review/mistral-review:${VERSION}"
