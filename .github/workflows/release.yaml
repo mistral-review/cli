@@ -315,7 +315,7 @@ jobs:
             echo "::error::Could not verify that release v$VERSION is absent: $out"
             exit 1
           fi
-      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1.2.4
+      - uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
         with:
           version: "1.5.0"
       - name: Log in to ghcr.io
@@ -328,12 +328,24 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          # The repository may not exist yet (first release): an empty tag
-          # list is fine, an existing tag with our version is not.
-          tags=$(oras repo tags ghcr.io/mistral-review/mistral-review 2>/dev/null || true)
-          if grep -qx "$VERSION" <<<"$tags"; then
-            echo "::error::OCI tag $VERSION already exists on ghcr.io/mistral-review/mistral-review. Refusing to replace it."
-            exit 1
+          # The repository may not exist yet (first release): a "not found"
+          # error from the registry is fine. Any other error — auth, network,
+          # rate limit — aborts (fail closed). An existing tag with our
+          # version is never acceptable.
+          if tags=$(oras repo tags ghcr.io/mistral-review/mistral-review 2>&1); then
+            # Repository exists: refuse if our version tag is already there.
+            if grep -qx "$VERSION" <<<"$tags"; then
+              echo "::error::OCI tag $VERSION already exists on ghcr.io/mistral-review/mistral-review. Refusing to replace it."
+              exit 1
+            fi
+          else
+            # Repository lookup failed: only "not found" (first release) is
+            # acceptable. Anything else aborts before anything is published.
+            if ! grep -qiE 'not.?found|404|NAME_UNKNOWN|MANIFEST_UNKNOWN' <<<"$tags"; then
+              echo "::error::Could not verify OCI tags on ghcr.io/mistral-review/mistral-review: $tags"
+              exit 1
+            fi
+            echo "OCI repository ghcr.io/mistral-review/mistral-review does not exist yet (first release). Proceeding."
           fi
       - name: Verify the downloaded asset set and checksums
         env:

@@ -248,7 +248,7 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
   | `actions/upload-artifact` | v4.6.2 | `ea165f8d65b6e75b540449e92b4886f43607fa02` |
   | `actions/download-artifact` | v4.3.0 | `d3f86a106a0bac45b974a628896c90dbdf5c8093` |
   | `goreleaser/goreleaser-action` | v6.4.0 | `e435ccd777264be153ace6237001ef4d979d3a7a` |
-  | `oras-project/setup-oras` | v1.2.4 | `22ce207df3b08e061f537244349aac6ae1d214f6` |
+  | `oras-project/setup-oras` | v2.0.5 | `7aaaa39a92a58d993bf61fb110ec1fe52ce4b965` |
 
   Tool versions are pinned too: GoReleaser `2.20.7`, ORAS `1.5.0`.
 - **Minimal privileges.** Top-level `permissions: {}` in the release
@@ -267,8 +267,10 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
   anything) if the tag moved, if the commit left `main`, if the release or
   OCI tag already exists, if the artifact set is not exactly seven files, or
   if any checksum — including the recorded hash of `checksums.txt` itself —
-  does not match. `gh release create --verify-tag` additionally refuses to
-  create a release for a tag absent from the remote.
+  does not match. The OCI tag preflight distinguishes a missing repository
+  (first release — proceeds) from any other registry error (auth, network,
+  rate limit — aborts). `gh release create --verify-tag` additionally refuses
+  to create a release for a tag absent from the remote.
 - **GoReleaser cannot publish.** `.goreleaser.yaml` sets `release.disable:
   true`, so even a local `goreleaser release` without `--skip=publish`
   skips the release pipe (verified locally).
