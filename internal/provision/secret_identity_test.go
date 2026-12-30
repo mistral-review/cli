@@ -134,6 +134,21 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		eng := h.newEngine(t, defaultSecretsAnswers())
 		requireIdentityRefusal(t, h, eng, "inactive registered worker")
 	})
+	t.Run("zero worker explicitly inactive refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentActive = false
+		h.fs.deploymentWorkerCount = 0
+		h.fs.deploymentActiveWorkerCount = 0
+		h.fs.deploymentPhase = "inactive"
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "not an initial-provisioning phase")
+	})
+	t.Run("active flag with inactive phase refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentPhase = "inactive"
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "contradictory worker activity")
+	})
 	t.Run("explicitly stopped refuses even with zero workers", func(t *testing.T) {
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false

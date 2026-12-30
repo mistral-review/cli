@@ -796,9 +796,16 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if getErr != nil || !bindingsKnown {
 		reason := "the existing bindings could not be read"
 		if getErr == nil {
-			reason = "the existing bindings list is absent or unreadable"
+			switch {
+			case dep.SecretsNull:
+				reason = "the existing bindings list is explicitly null and cannot be replaced safely"
+			case dep.SecretsMalformed:
+				reason = "the existing bindings list is malformed"
+			default:
+				reason = "the existing bindings list is absent"
+			}
 		}
-		e.deps.UI.Show(ctx, "Secret values were provisioned automatically; the current binding state falls back to Studio because "+reason+". No current binding state is claimed as verified.")
+		e.deps.UI.Show(ctx, "Secret values were provisioned automatically; only the blocked binding resource falls back to Studio because "+reason+". No current binding state is claimed as verified.")
 		return e.manualSecrets(ctx, depName, required, reason)
 	}
 	if bindingCurrent {

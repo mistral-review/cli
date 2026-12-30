@@ -611,35 +611,41 @@ func TestStepSecretsRoutesToAutomaticProvisioningWhenWorkspaceIDConfirmed(t *tes
 	h.assertNoSecretLeaks(t, testSecretsPEM, "cs-secret", "wh-secret", testSecretsAPIKey)
 }
 
-func TestStepSecretsFallsBackToManualWhenWorkspaceIDEmpty(t *testing.T) {
+func TestStepSecretsRecoversWhenWorkspaceIDEmpty(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	eng := h.newEngine(t, defaultSecretsAnswers())
-	// WorkspaceID deliberately left empty: legacy name-only install.
+	// WorkspaceID deliberately left empty: legacy name-only install. The
+	// recovery confirmation is explicit in the fake UI (defaultConfirm=true).
 	clearStableIdentity(t, h, eng)
 
 	if err := runStepSecrets(t, h, eng); err != nil {
-		t.Fatalf("stepSecrets legacy fallback: %v", err)
+		t.Fatalf("stepSecrets legacy recovery: %v", err)
 	}
-
-	// No automatic PUT may have been sent: the workspace is unverified.
-	if puts := h.fs.puts(); len(puts) != 0 {
-		t.Errorf("legacy fallback sent %d automatic PUTs; the workspace is unverified and must not be guessed", len(puts))
+	if puts := h.fs.puts(); len(puts) != len(expectedSecretNames) {
+		t.Errorf("legacy recovery sent %d automatic PUTs, want %d", len(puts), len(expectedSecretNames))
 	}
-	if patches := h.fs.patches(); len(patches) != 0 {
-		t.Errorf("legacy fallback sent %d automatic PATCHes on an unverified target", len(patches))
+	if patches := h.fs.patches(); len(patches) != 1 {
+		t.Errorf("legacy recovery sent %d automatic PATCHes, want 1", len(patches))
 	}
-	if gets := h.fs.gets(); gets != 0 {
-		t.Errorf("legacy fallback made %d automatic deployment detail reads; manual confirmation is not identity verification", gets)
+	if gets := h.fs.gets(); gets == 0 {
+		t.Error("legacy recovery did not read fresh managed deployment details")
 	}
-	// The manual Studio flow was shown instead.
-	if len(h.ui.manuals) == 0 {
-		t.Error("expected the manual Studio fallback, got none")
+	if len(h.ui.manuals) != 0 {
+		t.Errorf("legacy recovery fell back to the wholesale manual flow: %v", h.ui.manuals)
 	}
-	for _, m := range h.ui.manuals {
-		if strings.Contains(m, testSecretsPEM) || strings.Contains(m, "cs-secret") || strings.Contains(m, "wh-secret") {
-			t.Error("manual instructions leaked a credential value")
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.WorkspaceID != testWorkspaceID || st.Resources.DeploymentID != testDeploymentID || st.Resources.DeploymentWorkspaceID != testWorkspaceID {
+		t.Errorf("recovered stable IDs were not persisted: %+v", st)
+	}
+	for _, marker := range []string{"Read it locally from", "Paste each value directly into Studio", "Create the workspace secrets in Mistral Studio"} {
+		if strings.Contains(h.ui.allOutput(), marker) {
+			t.Errorf("legacy recovery emitted manual credential-copy marker %q", marker)
 		}
 	}
+	h.assertNoSecretLeaks(t, testSecretsPEM, "cs-secret", "wh-secret", testSecretsAPIKey)
 }
 
 func TestStepSecretsRefusesOnDeploymentWorkspaceMismatch(t *testing.T) {

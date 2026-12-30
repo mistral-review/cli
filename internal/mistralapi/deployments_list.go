@@ -125,6 +125,16 @@ type DeploymentSummary struct {
 	// malformed.
 	Stopped        bool
 	StoppedPresent bool
+
+	// ManagedSecrets carries the raw managed.spec.secrets list when this
+	// list/detail item explicitly contains one. The state flags distinguish a
+	// present list, explicit null, an omitted field, and malformed data so the
+	// provisioning layer can reject list/detail contradictions before PATCH.
+	ManagedSecrets          []json.RawMessage
+	ManagedSecretsPresent   bool
+	ManagedSecretsNull      bool
+	ManagedSecretsAbsent    bool
+	ManagedSecretsMalformed bool
 }
 
 // DeploymentList is one page of the deployments list response.
@@ -247,6 +257,7 @@ func parseDeploymentSummary(item map[string]any) DeploymentSummary {
 		return d
 	}
 	d.ManagedObject = true
+	d.ManagedSecrets, d.ManagedSecretsPresent, d.ManagedSecretsNull, d.ManagedSecretsAbsent, d.ManagedSecretsMalformed = parseManagedSecretBindings(managed)
 	statusRaw, statusExists := managed["status"]
 	if !statusExists {
 		// ManagedDeploymentResponse requires status (a
@@ -287,6 +298,49 @@ func parseDeploymentSummary(item map[string]any) DeploymentSummary {
 		}
 	}
 	return d
+}
+
+// parseManagedSecretBindings reads only the documented managed.spec.secrets
+// shape. Raw objects are retained so semantic list/detail comparison includes
+// unknown fields instead of reducing bindings to their env var names.
+func parseManagedSecretBindings(managed map[string]any) (items []json.RawMessage, present, null, absent, malformed bool) {
+	specValue, ok := managed["spec"]
+	if !ok {
+		return nil, false, false, true, false
+	}
+	spec, ok := specValue.(map[string]any)
+	if !ok {
+		return nil, false, false, false, true
+	}
+	secretsValue, ok := spec["secrets"]
+	if !ok {
+		return nil, false, false, true, false
+	}
+	if secretsValue == nil {
+		return nil, false, true, false, false
+	}
+	entries, ok := secretsValue.([]any)
+	if !ok {
+		return nil, false, false, false, true
+	}
+	items = make([]json.RawMessage, 0, len(entries))
+	for _, entry := range entries {
+		object, ok := entry.(map[string]any)
+		if !ok {
+			return nil, false, false, false, true
+		}
+		envVar, envOK := object["env_var_name"].(string)
+		reference, refOK := object["reference"].(string)
+		if !envOK || envVar == "" || !refOK || reference == "" {
+			return nil, false, false, false, true
+		}
+		raw, err := json.Marshal(entry)
+		if err != nil {
+			return nil, false, false, false, true
+		}
+		items = append(items, raw)
+	}
+	return items, true, false, false, false
 }
 
 func firstStringOnly(obj map[string]any, keys ...string) string {

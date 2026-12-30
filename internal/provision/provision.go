@@ -261,7 +261,8 @@ func (e *Engine) ambiguous(id string) bool {
 func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Context) error) error {
 	rec := e.deps.Store.Step(e.st, id)
 	if rec.Status == state.StatusDone {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Step %q already completed — skipping.", id))
+		// The existing stage API consumes this log event and renders the
+		// skip/aggregate summary itself. Do not emit a second engine message.
 		e.log("step %s: already done, skipping", id)
 		return nil
 	}
@@ -1110,78 +1111,15 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 }
 
 func (e *Engine) stepSecrets(ctx context.Context) error {
-	// Automatic workspace secret provisioning (issue #12) requires a
-	// confirmed stable workspace ID: state.State.WorkspaceID is recorded
-	// only when the API key workspace is verified AND matches the CLI
-	// session target or the post-deploy block (issues #11/#13). When it is
-	// empty (legacy name-only install or degraded sources), the workspace
-	// is unverified and must never be guessed — fall back to the legacy
-	// manual Studio flow below.
-	if e.st.WorkspaceID != "" {
-		// Automatic mutation requires both confirmed local stable IDs. An
-		// empty ID is never a warning that permits name-only adoption.
-		if e.st.Resources.DeploymentWorkspaceID != "" && e.st.Resources.DeploymentWorkspaceID != e.st.WorkspaceID {
-			return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", e.st.Resources.DeploymentWorkspaceID, e.st.WorkspaceID)
-		}
-		if e.st.Resources.DeploymentWorkspaceID == "" {
-			return fmt.Errorf("secrets: stable deployment workspace ID is missing; refusing automatic secret writes or PATCH on an unverified target")
-		}
-		if e.st.Resources.DeploymentID == "" {
-			return fmt.Errorf("secrets: stable deployment ID is missing; refusing automatic secret writes or PATCH rather than adopting a deployment by name")
-		}
-		return e.provisionWorkspaceSecrets(ctx, e.st.WorkspaceID)
-	}
-	// Legacy path: no confirmed stable workspace ID. Preserve the manual
-	// Studio flow for installs that predate stable identity recording.
-	e.deps.UI.Show(ctx, "No confirmed stable workspace ID is recorded (legacy installation). Falling back to the manual Studio secrets flow; rerun setup with a reachable Mistral API to migrate to automatic provisioning.")
-	a := e.answers()
-	botLogin := e.st.Resources.BotLogin
-	keyword := e.st.Resources.TriggerKeyword
-	if botLogin == "" && e.creds != nil {
-		botLogin = config.BotLogin(e.creds.GitHubAppSlug)
-		keyword = config.TriggerKeyword(e.creds.GitHubAppSlug)
-	}
-	bindings := a.RequiredBindings(botLogin, keyword)
-	env := a.WorkerEnv(botLogin, keyword)
-
-	instructions := []string{
-		"Open Mistral Studio > Secrets Manager and create one workspace secret per line below.",
-		"Paste each value directly into Studio. Never paste secrets into a chat, a web form of this assistant, or a ticket.",
-		"",
-	}
-	for _, b := range bindings {
-		switch b.EnvVar {
-		case config.EnvGitHubAppPrivateKey:
-			instructions = append(instructions, fmt.Sprintf("- %s = the PEM private key. Read it locally from %s (field \"pem\"); the installer never displays it.", b.SecretName, e.deps.Store.Dir()+"/"+state.CredentialsFile))
-		case config.EnvGitHubAppID:
-			instructions = append(instructions, fmt.Sprintf("- %s = %d (the GitHub App ID).", b.SecretName, e.st.Resources.GitHubAppID))
-		default:
-			instructions = append(instructions, fmt.Sprintf("- %s = %q (non-sensitive setting).", b.SecretName, env[b.EnvVar]))
-		}
-	}
-	instructions = append(instructions,
-		"",
-		"The webhook signing secret is NOT bound to the worker: it is used only by GitHub and the Mistral webhook.",
-		"ALLOWED_REPOSITORIES and ALLOWED_TRIGGER_AUTHORS are mandatory: the worker refuses every event while either is empty. Their values above are the explicit lists you chose, or '*' only if you explicitly allowed all (repositories: installed repositories only).",
-	)
-	err := e.deps.UI.Manual(ctx, ManualStep{
-		Title:        "Create the workspace secrets in Mistral Studio",
-		Instructions: instructions,
-		ConfirmLabel: "I created all the secrets listed above in Secrets Manager",
-	})
+	// Recovery is deliberately part of this step, not preflight or deploy:
+	// both of those steps may already be done and skipped on a legacy resume.
+	// It performs read-only identity reconciliation, asks before adopting a
+	// newly recovered target, and persists that target before any mutation.
+	workspaceID, err := e.ensureAutomaticSecretTarget(ctx)
 	if err != nil {
 		return err
 	}
-
-	// Legacy/name-only state has no confirmed stable workspace and
-	// deployment identity. Keep the manual Studio flow, but never turn it
-	// into an automatic name-based PATCH after the user confirms secret
-	// creation; that confirmation is not proof of target identity.
-	depName := e.st.Resources.DeploymentName
-	if depName == "" {
-		return fmt.Errorf("secrets: no deployment name recorded; refusing to guess the PATCH target")
-	}
-	return e.manualSecrets(ctx, depName, bindings, "no confirmed stable workspace/deployment identity; the legacy manual flow never sends an automatic PATCH")
+	return e.provisionWorkspaceSecrets(ctx, workspaceID)
 }
 
 // manualSecrets falls back to a manual Studio step. No PATCH is sent when
