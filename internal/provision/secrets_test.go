@@ -60,6 +60,8 @@ type fakeMistralSecrets struct {
 	deploymentStatusObject      bool
 	deploymentStopped           bool
 	deploymentPhase             string
+	deploymentManagedAbsent     bool // omit the managed key entirely (fail-closed tests)
+	deploymentManagedNull       bool // emit "managed": null (fail-closed tests)
 }
 
 func defaultDeploymentBindings() []json.RawMessage {
@@ -148,7 +150,14 @@ func newFakeMistralSecrets(t *testing.T) *fakeMistralSecrets {
 				items = filtered
 			}
 			response := f.deploymentViewLocked()
-			response["spec"] = map[string]any{"secrets": items}
+			// Documented DeploymentDetailResponse shape: the bindings read
+			// back on GET live at managed.spec.secrets.
+			if managed, ok := response["managed"].(map[string]any); ok {
+				if spec, ok := managed["spec"].(map[string]any); ok {
+					spec["secrets"] = items
+				}
+			}
+			response["workers"] = []any{}
 			out, _ := json.Marshal(response)
 			fmt.Fprint(w, string(out))
 		case http.MethodPatch:
@@ -222,7 +231,10 @@ func (f *fakeMistralSecrets) serveList(w http.ResponseWriter, r *http.Request) {
 }
 
 // deploymentViewLocked returns the same synthetic identity and activity from
-// list and detail handlers. Tests can make it incoherent deliberately.
+// list and detail handlers, in the documented DeploymentResponse shape: the
+// managed service state lives under "managed" (managed.status object,
+// managed.stopped sibling flag); there is no top-level status/spec and no
+// item-level workspace_id. Tests can make it incoherent deliberately.
 func (f *fakeMistralSecrets) deploymentViewLocked() map[string]any {
 	phase := f.deploymentPhase
 	if phase == "" {
@@ -232,22 +244,34 @@ func (f *fakeMistralSecrets) deploymentViewLocked() map[string]any {
 			phase = "inactive"
 		}
 	}
-	var status any = phase
-	if f.deploymentStatusObject {
-		status = map[string]any{"phase": phase, "stopped": f.deploymentStopped}
-	}
-	return map[string]any{
+	view := map[string]any{
 		"id":                  f.deploymentID,
 		"name":                testDeployment,
-		"workspace_id":        f.deploymentWorkspaceID,
 		"created_at":          "2026-01-01T00:00:00Z",
 		"updated_at":          "2026-01-01T00:00:00Z",
+		"last_heartbeat":      "2026-01-01T00:00:00Z",
 		"is_active":           f.deploymentActive,
-		"active":              f.deploymentActive,
 		"worker_count":        f.deploymentWorkerCount,
 		"active_worker_count": f.deploymentActiveWorkerCount,
-		"status":              status,
 	}
+	if f.deploymentManagedNull {
+		view["managed"] = nil
+		return view
+	}
+	if f.deploymentManagedAbsent {
+		return view
+	}
+	managed := map[string]any{
+		"service_id": "svc-1",
+		"name":       testDeployment,
+		"spec":       map[string]any{"type": "workflows_worker"},
+		"stopped":    f.deploymentStopped,
+	}
+	if f.deploymentStatusObject {
+		managed["status"] = map[string]any{"phase": phase}
+	}
+	view["managed"] = managed
+	return view
 }
 
 func (f *fakeMistralSecrets) lists() int {
@@ -917,7 +941,7 @@ func TestProvisionWorkspaceSecretsNoPatchWhenGetFails(t *testing.T) {
 
 func TestProvisionWorkspaceSecretsRefusesIncoherentTarget(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.getBody = `{"name": "someone-elses-deployment", "spec": {"secrets": []}}`
+	h.fs.getBody = `{"id": "dep-1", "name": "someone-elses-deployment", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "someone-elses-deployment", "spec": {"type": "workflows_worker", "secrets": []}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	err := h.runSecretsStep(t, eng)
 	if err == nil || !strings.Contains(err.Error(), "incoherent target") {

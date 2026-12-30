@@ -288,13 +288,11 @@ func (e *Engine) recordReconciledIdentity(ctx context.Context, ident deploymentI
 // reuse instead of redeploying, always as pre-existing (adoption is never
 // recorded as a creation). verifiedWorkspaceID is the top-level workspace_id
 // from the same documented list response that supplied the candidate; it is
-// not inferred from the deployment name.
+// not inferred from the deployment name, and the documented list items carry
+// no workspace_id of their own.
 func (e *Engine) recordReusedDeployment(ctx context.Context, d mistralapi.DeploymentSummary, verifiedWorkspaceID string) error {
 	if verifiedWorkspaceID == "" {
 		return fmt.Errorf("deploy: the verified deployment list has no workspace_id; refusing to record an incompletely identified reuse")
-	}
-	if d.WorkspaceID != "" && d.WorkspaceID != verifiedWorkspaceID {
-		return fmt.Errorf("deploy: deployment %q (id %s) reports workspace id %s but its list is scoped to %s; refusing ambiguous reuse", d.Name, d.ID, d.WorkspaceID, verifiedWorkspaceID)
 	}
 	if e.st.WorkspaceID != "" && e.st.WorkspaceID != verifiedWorkspaceID {
 		return fmt.Errorf("deploy: reused deployment workspace id %s does not match the confirmed local workspace id %s; refusing to change targets", verifiedWorkspaceID, e.st.WorkspaceID)

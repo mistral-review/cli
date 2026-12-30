@@ -180,16 +180,84 @@ func TestListAllDeploymentsRejectsWorkspaceChangeAcrossPages(t *testing.T) {
 	}
 }
 
-func TestListDeploymentsParsesDocumentedWorkerActivity(t *testing.T) {
+func TestListDeploymentsParsesDocumentedManagedActivity(t *testing.T) {
 	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"deployments":[{"id":"dep-1","name":"worker","workspace_id":"ws-1","is_active":false,"worker_count":0,"active_worker_count":0,"last_heartbeat":"2026-01-01T00:00:00Z","status":{"phase":"provisioning","stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`)
+		fmt.Fprint(w, `{"deployments":[{"id":"dep-1","name":"worker","is_active":false,"worker_count":0,"active_worker_count":0,"last_heartbeat":"2026-01-01T00:00:00Z","managed":{"service_id":"svc-1","name":"worker","spec":{"type":"workflows_worker"},"status":{"phase":"provisioning","ready_replicas":0},"stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`)
 	})
 	list, err := c.ListDeployments(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	d := list.Deployments[0]
-	if d.ID != "dep-1" || d.WorkspaceID != "ws-1" || !d.IsActivePresent || d.IsActive || !d.WorkerCountPresent || d.WorkerCount != 0 || !d.ActiveWorkerCountPresent || d.ActiveWorkerCount != 0 || !d.StatusObject || !d.StatusStoppedPresent || d.StatusStopped || d.StatusPhase != "provisioning" {
+	if d.ID != "dep-1" || !d.IsActivePresent || d.IsActive || !d.WorkerCountPresent || d.WorkerCount != 0 || !d.ActiveWorkerCountPresent || d.ActiveWorkerCount != 0 {
 		t.Fatalf("documented activity fields were not preserved: %+v", d)
+	}
+	if !d.ManagedPresent || d.ManagedNull || !d.ManagedObject || d.ManagedMalformed {
+		t.Fatalf("managed object was not parsed: %+v", d)
+	}
+	if !d.StatusPresent || !d.StatusObject || d.StatusMalformed || d.StatusPhase != "provisioning" {
+		t.Fatalf("managed.status was not parsed: %+v", d)
+	}
+	// managed.stopped is a SIBLING of managed.status, not a field inside it.
+	if !d.StoppedPresent || d.Stopped {
+		t.Fatalf("managed.stopped was not parsed: %+v", d)
+	}
+}
+
+// TestListDeploymentsIgnoresNonDocumentedShapes proves that legacy or
+// speculative wire shapes are not mistaken for the documented contract: a
+// top-level status (with stopped nested inside it), an item-level
+// workspace_id and alias keys carry no identity or activity evidence, while
+// the documented keys and the envelope workspace_id still parse.
+func TestListDeploymentsIgnoresNonDocumentedShapes(t *testing.T) {
+	c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"deployments":[{"id":"dep-1","name":"worker","workspace_id":"ws-other","is_active":true,"active":false,"status":{"phase":"active","stopped":true},"managed":null}],"next_cursor":null,"workspace_id":"ws-1"}`)
+	})
+	list, err := c.ListDeployments(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := list.Deployments[0]
+	if d.StatusPresent || d.StatusPhase != "" || d.StoppedPresent || d.Stopped {
+		t.Errorf("top-level status must not be parsed as managed state: %+v", d)
+	}
+	if !d.ManagedPresent || !d.ManagedNull || d.ManagedObject {
+		t.Errorf("an explicit null managed must be distinguished from an absent key: %+v", d)
+	}
+	if !d.IsActivePresent || !d.IsActive {
+		t.Errorf("the documented is_active key must still parse (alias 'active' ignored): %+v", d)
+	}
+	if list.WorkspaceID != "ws-1" {
+		t.Errorf("the envelope workspace_id is authoritative, got %q", list.WorkspaceID)
+	}
+}
+
+// TestListDeploymentsManagedMalformedFailsClosed covers present-but-invalid
+// managed values: none of them may masquerade as a readable managed state.
+func TestListDeploymentsManagedMalformedFailsClosed(t *testing.T) {
+	for name, managed := range map[string]string{
+		"string":       `"managed":"active"`,
+		"number":       `"managed":42`,
+		"stopped text": `"managed":{"stopped":"no"}`,
+		"status null":  `"managed":{"status":null}`,
+		"status text":  `"managed":{"status":"active"}`,
+		"phase number": `"managed":{"status":{"phase":7}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"deployments":[{"id":"dep-1","name":"worker","is_active":true,%s}],"next_cursor":null,"workspace_id":"ws-1"}`, managed)
+			})
+			list, err := c.ListDeployments(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := list.Deployments[0]
+			if d.ManagedObject && !d.ManagedMalformed && !d.StatusMalformed {
+				t.Errorf("malformed managed shape %s was accepted as clean: %+v", managed, d)
+			}
+			if d.StoppedPresent {
+				t.Errorf("malformed managed shape %s produced a stopped verdict: %+v", managed, d)
+			}
+		})
 	}
 }

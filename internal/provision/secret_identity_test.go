@@ -66,8 +66,8 @@ func TestAutomaticSecretTargetRefusesDuplicateName(t *testing.T) {
 	h := newSecretsHarness(t, true)
 	h.fs.listBody = `{
 		"deployments": [
-			{"id":"dep-1","name":"mistral-review-worker","workspace_id":"ws-1","is_active":true,"worker_count":1,"active_worker_count":1,"status":{"stopped":false}},
-			{"id":"dep-2","name":"mistral-review-worker","workspace_id":"ws-1","is_active":true,"worker_count":1,"active_worker_count":1,"status":{"stopped":false}}
+			{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker"},"status":{"phase":"active"},"stopped":false}},
+			{"id":"dep-2","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-2","name":"mistral-review-worker","spec":{"type":"workflows_worker"},"status":{"phase":"active"},"stopped":false}}
 		],
 		"next_cursor": null,
 		"workspace_id": "ws-1"
@@ -144,15 +144,17 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		eng := h.newEngine(t, defaultSecretsAnswers())
 		requireIdentityRefusal(t, h, eng, "stopped")
 	})
-	t.Run("legacy inactive string refuses", func(t *testing.T) {
+	t.Run("absent managed refuses", func(t *testing.T) {
 		h := newSecretsHarness(t, true)
-		h.fs.deploymentActive = false
-		h.fs.deploymentWorkerCount = 0
-		h.fs.deploymentActiveWorkerCount = 0
-		h.fs.deploymentStatusObject = false
-		h.fs.deploymentPhase = "inactive"
+		h.fs.deploymentManagedAbsent = true
 		eng := h.newEngine(t, defaultSecretsAnswers())
-		requireIdentityRefusal(t, h, eng, "legacy status")
+		requireIdentityRefusal(t, h, eng, "managed")
+	})
+	t.Run("null managed refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentManagedNull = true
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "managed")
 	})
 	t.Run("zero worker awaiting initial secrets proceeds", func(t *testing.T) {
 		h := newSecretsHarness(t, true)
@@ -178,18 +180,37 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 			t.Fatal("zero-worker initial provisioning was reported as a running worker")
 		}
 	})
+	t.Run("zero worker without managed status proceeds", func(t *testing.T) {
+		// managed.status is optional in the documented
+		// ManagedDeploymentResponse schema; its absence must not block a
+		// valid zero-worker initial provisioning, while managed.stopped
+		// remains the explicit stopped signal.
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentActive = false
+		h.fs.deploymentWorkerCount = 0
+		h.fs.deploymentActiveWorkerCount = 0
+		h.fs.deploymentStatusObject = false
+		h.fs.deploymentStopped = false
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		if err := h.runSecretsStep(t, eng); err != nil {
+			t.Fatalf("initial zero-worker provisioning without managed.status was blocked: %v", err)
+		}
+		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
+			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
+		}
+	})
 }
 
 func TestAutomaticSecretTargetRequiresDocumentedActiveField(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","workspace_id":"ws-1","worker_count":1,"active_worker_count":1,"status":{"stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`
+	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker"},"status":{"phase":"active"},"stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	requireIdentityRefusal(t, h, eng, "is_active")
 }
 
 func TestAutomaticSecretTargetRefusesMalformedStatus(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","workspace_id":"ws-1","is_active":true,"worker_count":1,"active_worker_count":1,"status":null}],"next_cursor":null,"workspace_id":"ws-1"}`
+	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker"},"status":null,"stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	requireIdentityRefusal(t, h, eng, "status is malformed")
 }

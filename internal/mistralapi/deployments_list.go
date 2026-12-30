@@ -1,14 +1,19 @@
 // Deployments listing and key-workspace resolution (issues #11/#13).
 //
-// Verified contract (https://docs.mistral.ai/api/endpoint/workflows/deployments,
-// checked against the published documentation):
+// Verified contract (https://docs.mistral.ai/openapi.yaml, schemas
+// DeploymentListResponse / DeploymentResponse / DeploymentDetailResponse /
+// ManagedDeploymentResponse, checked against the published documentation):
 //
 //	GET /v1/workflows/deployments?limit=1
 //	    Auth: Authorization: Bearer <MISTRAL_API_KEY> only — the documented
 //	    curl example carries no other header.
 //	    Response: {"deployments": [...], "next_cursor": string|null,
-//	               "workspace_id": string} — workspace_id is a REQUIRED
-//	    top-level field: "Workspace ID the results are scoped to".
+//	               "workspace_id": string} — all three fields are REQUIRED.
+//	    workspace_id exists ONLY on this list envelope: neither a list item
+//	    (DeploymentResponse) nor a detail response (DeploymentDetailResponse)
+//	    carries it. Each item carries a "managed" object (or null) holding
+//	    the managed service state: managed.spec, managed.status and
+//	    managed.stopped (a sibling of managed.status, not a field of it).
 //
 // Because a Mistral API key belongs to exactly one workspace (official
 // https://docs.mistral.ai/studio/apps/deploy, "Deploy with an API key"),
@@ -51,18 +56,26 @@ func (e *StatusError) Error() string {
 	return fmt.Sprintf("mistral: %s %s failed: status %d (response body withheld: it may contain secrets)", e.Method, e.Path, e.Status)
 }
 
-// DeploymentSummary is one entry of the deployments list. Field parsing is
-// defensive: only documented keys are read and unknown fields are ignored.
-// ID and Name are the identity pair used for reconciliation. The worker
-// fields come from the documented DeploymentResponse schema: is_active is a
-// liveness/heartbeat signal, not an enabled/disabled flag; worker_count and
-// active_worker_count distinguish a new zero-worker deployment from a
-// registered worker that is no longer live, and status.stopped records an
-// explicit stopped state when the API provides it.
+// DeploymentSummary is one entry of the deployments list (DeploymentResponse)
+// or the identity/activity subset of a detail response
+// (DeploymentDetailResponse). Field parsing is defensive: only documented
+// keys are read and unknown fields are ignored. ID and Name are the identity
+// pair used for reconciliation. The worker fields come from the documented
+// schema: is_active is a liveness/heartbeat signal, not an enabled/disabled
+// flag; worker_count and active_worker_count distinguish a new zero-worker
+// deployment from a registered worker that is no longer live.
+//
+// The managed service state lives under the documented "managed" key
+// (ManagedDeploymentResponse, null for self-hosted deployments or when
+// managed services are unavailable): managed.status is the observed state
+// object (DeploymentObservedState, phase included) and managed.stopped is the
+// explicit stopped flag — a SIBLING of managed.status, not a field inside
+// it. There is no top-level spec or status on these responses, and no
+// workspace_id on items or detail: the workspace scope comes only from the
+// list envelope (DeploymentList.WorkspaceID).
 type DeploymentSummary struct {
 	ID            string
 	Name          string
-	WorkspaceID   string
 	CreatedAt     string
 	UpdatedAt     string
 	LastHeartbeat string
@@ -75,17 +88,34 @@ type DeploymentSummary struct {
 	WorkerCount              int
 	WorkerCountPresent       bool
 
-	// StatusPresent records whether the response carried status. StatusObject
-	// distinguishes the documented object shape from legacy/string fakes;
-	// string status is never sufficient to prove a safe initial-provisioning
-	// state. StatusStoppedPresent distinguishes an explicit false from an
-	// omitted field (the documented default is false).
-	StatusPresent        bool
-	StatusObject         bool
-	StatusMalformed      bool
-	StatusStopped        bool
-	StatusStoppedPresent bool
-	StatusPhase          string
+	// ManagedPresent records whether the response carried the "managed"
+	// key. ManagedNull distinguishes an explicit null (self-hosted
+	// deployment or unavailable managed services) from an absent key.
+	// ManagedObject records a well-formed managed object; ManagedMalformed
+	// records a present value that is neither an object nor null. The
+	// automatic secret-mutation path fails closed on any absent, null or
+	// malformed managed state: spec.secrets bindings only exist there.
+	ManagedPresent   bool
+	ManagedNull      bool
+	ManagedObject    bool
+	ManagedMalformed bool
+
+	// StatusPresent records whether managed.status was carried. StatusObject
+	// distinguishes the documented DeploymentObservedState object shape;
+	// StatusPhase is managed.status.phase. The schema does not require
+	// managed.status, so an absent status is not by itself malformed, but a
+	// present value that is not an object (or a non-string phase) is.
+	StatusPresent   bool
+	StatusObject    bool
+	StatusMalformed bool
+	StatusPhase     string
+
+	// Stopped and StoppedPresent reflect managed.stopped, the documented
+	// explicit stopped flag (default false). An absent flag means "not
+	// stopped"; a present non-boolean value marks the managed state
+	// malformed.
+	Stopped        bool
+	StoppedPresent bool
 }
 
 // DeploymentList is one page of the deployments list response.
@@ -174,57 +204,69 @@ func (c *Client) ListDeployments(ctx context.Context, query url.Values) (*Deploy
 
 // parseDeploymentSummary parses the documented identity and worker-activity
 // fields without treating malformed values as proof of identity or liveness.
-// Identity fields must be strings; numeric IDs are never coerced into stable
-// identifiers. The aliases retained here are for older synthetic fakes only;
-// the documented names take precedence.
+// Only the documented DeploymentResponse/DeploymentDetailResponse keys are
+// read: identity fields must be strings (numeric IDs are never coerced into
+// stable identifiers), and the managed state is read exclusively from the
+// "managed" object. Legacy or speculative shapes — a top-level "status",
+// a top-level "spec", an item-level "workspace_id", camelCase or alias keys,
+// a string status — are NOT parsed: on the mutation path they must fail
+// closed instead of being mistaken for the documented contract.
 func parseDeploymentSummary(item map[string]any) DeploymentSummary {
 	d := DeploymentSummary{
-		ID:            firstStringOnly(item, "id", "deployment_id"),
-		Name:          firstStringOnly(item, "name", "deployment_name"),
-		WorkspaceID:   firstStringOnly(item, "workspace_id", "workspaceId"),
-		CreatedAt:     firstString(item, "created_at", "createdAt"),
-		UpdatedAt:     firstString(item, "updated_at", "updatedAt"),
-		LastHeartbeat: firstStringOnly(item, "last_heartbeat", "lastHeartbeat"),
+		ID:            firstStringOnly(item, "id"),
+		Name:          firstStringOnly(item, "name"),
+		CreatedAt:     firstStringOnly(item, "created_at"),
+		UpdatedAt:     firstStringOnly(item, "updated_at"),
+		LastHeartbeat: firstStringOnly(item, "last_heartbeat"),
 	}
-	d.IsActive, d.IsActivePresent = firstBoolPresent(item, "is_active", "isActive", "active")
-	d.ActiveWorkerCount, d.ActiveWorkerCountPresent = firstNonNegativeInt(item, "active_worker_count", "activeWorkerCount")
-	d.WorkerCount, d.WorkerCountPresent = firstNonNegativeInt(item, "worker_count", "workerCount")
-	if raw, ok := item["status"]; ok {
+	d.IsActive, d.IsActivePresent = firstBoolPresent(item, "is_active")
+	d.ActiveWorkerCount, d.ActiveWorkerCountPresent = firstNonNegativeInt(item, "active_worker_count")
+	d.WorkerCount, d.WorkerCountPresent = firstNonNegativeInt(item, "worker_count")
+
+	raw, ok := item["managed"]
+	if !ok {
+		return d
+	}
+	d.ManagedPresent = true
+	if raw == nil {
+		d.ManagedNull = true
+		return d
+	}
+	managed, isObject := raw.(map[string]any)
+	if !isObject {
+		d.ManagedMalformed = true
+		return d
+	}
+	d.ManagedObject = true
+	if statusRaw, exists := managed["status"]; exists {
 		d.StatusPresent = true
-		if raw == nil {
+		status, isObj := statusRaw.(map[string]any)
+		switch {
+		case statusRaw == nil:
+			// managed.status is a DeploymentObservedState object in the
+			// documented schema, not a nullable field.
 			d.StatusMalformed = true
-		} else {
-			switch status := raw.(type) {
-			case map[string]any:
-				d.StatusObject = true
-				if phase, exists := status["phase"]; exists && phase != nil {
-					text, isString := phase.(string)
-					if !isString {
-						d.StatusMalformed = true
-					} else {
-						d.StatusPhase = text
-					}
-				}
-				if stopped, exists := status["stopped"]; exists {
-					value, isBool := stopped.(bool)
-					if !isBool {
-						d.StatusMalformed = true
-					} else {
-						d.StatusStopped = value
-						d.StatusStoppedPresent = true
-					}
-				}
-			case string:
-				// Kept only so older fakes fail closed on an inactive string;
-				// this is not treated as the documented object schema.
-				if strings.TrimSpace(status) == "" {
+		case !isObj:
+			d.StatusMalformed = true
+		default:
+			d.StatusObject = true
+			if phase, exists := status["phase"]; exists && phase != nil {
+				text, isString := phase.(string)
+				if !isString {
 					d.StatusMalformed = true
 				} else {
-					d.StatusPhase = status
+					d.StatusPhase = text
 				}
-			default:
-				d.StatusMalformed = true
 			}
+		}
+	}
+	if stoppedRaw, exists := managed["stopped"]; exists {
+		value, isBool := stoppedRaw.(bool)
+		if !isBool {
+			d.ManagedMalformed = true
+		} else {
+			d.Stopped = value
+			d.StoppedPresent = true
 		}
 	}
 	return d

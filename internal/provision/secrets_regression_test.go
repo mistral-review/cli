@@ -327,7 +327,7 @@ func TestProvisionWorkspaceSecretsBindingCollisionsRefused(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newSecretsHarness(t, true)
-			h.fs.getBody = fmt.Sprintf(`{"name":%q,"spec":{"secrets":[%s]}}`, testDeployment, strings.Join(tc.bindings, ","))
+			h.fs.getBody = fmt.Sprintf(`{"id":%q,"name":%q,"is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":%q,"spec":{"type":"workflows_worker","secrets":[%s]},"status":{"phase":"active"},"stopped":false},"workers":[]}`, testDeploymentID, testDeployment, testDeployment, strings.Join(tc.bindings, ","))
 			err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
@@ -417,10 +417,58 @@ func TestProvisionWorkspaceSecretsOldRecordGetFailureIsNotCurrentVerification(t 
 
 func TestProvisionWorkspaceSecretsEmptyTargetNameRefused(t *testing.T) {
 	h := newSecretsHarness(t, true)
-	h.fs.getBody = `{"spec":{"secrets":[]}}`
+	h.fs.getBody = `{"id":"dep-1","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","spec":{"type":"workflows_worker","secrets":[]},"status":{"phase":"active"},"stopped":false},"workers":[]}`
 	err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
 	if err == nil || !strings.Contains(err.Error(), "incoherent target") {
 		t.Fatalf("expected an unverified-target refusal, got %v", err)
+	}
+	assertNoSecretMutations(t, h)
+}
+
+// TestProvisionWorkspaceSecretsLegacyDetailShapeFailsClosed proves that the
+// pre-review legacy wire shape — a top-level spec.secrets and a top-level
+// status object, with no "managed" key — is never accepted on the mutation
+// path. The documented bindings live at managed.spec.secrets and the managed
+// state gates every automatic mutation, so this response fails closed before
+// any PUT or PATCH.
+func TestProvisionWorkspaceSecretsLegacyDetailShapeFailsClosed(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	h.fs.getBody = `{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"spec":{"secrets":[{"env_var_name":"EXISTING_VAR","reference":"secret:workspace:existing-secret"}]},"status":{"phase":"active","stopped":false}}`
+	err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
+	if err == nil {
+		t.Fatal("a legacy detail shape without managed must fail closed")
+	}
+	assertNoSecretMutations(t, h)
+	if rec := loadBindingRecFromStore(t, h.store); rec != nil {
+		t.Errorf("no verified binding record may be persisted from a legacy shape: %+v", rec)
+	}
+}
+
+// TestProvisionWorkspaceSecretsDetailIDContradictionRefused proves that a
+// detail response whose stable ID contradicts the fresh list verification is
+// refused before any mutation: identity checks rely on the fresh list plus
+// the exact detail ID/name, and contradictions are rejected, never resolved
+// by adopting one side.
+func TestProvisionWorkspaceSecretsDetailIDContradictionRefused(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	h.fs.getBody = `{"id":"dep-OTHER","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker","secrets":[]},"status":{"phase":"active"},"stopped":false},"workers":[]}`
+	err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
+	if err == nil || !strings.Contains(err.Error(), "refusing automatic adoption or mutation") {
+		t.Fatalf("expected a detail/list ID contradiction refusal, got %v", err)
+	}
+	assertNoSecretMutations(t, h)
+}
+
+// TestProvisionWorkspaceSecretsLegacyListShapeFailsClosed proves that a
+// deployments list whose items carry only the legacy top-level status shape
+// (no "managed" object) cannot authorize automatic mutations, even when the
+// identity fields match exactly.
+func TestProvisionWorkspaceSecretsLegacyListShapeFailsClosed(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"status":{"phase":"active","stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`
+	err := h.runSecretsStep(t, h.newEngine(t, defaultSecretsAnswers()))
+	if err == nil || !strings.Contains(err.Error(), "managed") {
+		t.Fatalf("expected a managed-state refusal on the legacy list shape, got %v", err)
 	}
 	assertNoSecretMutations(t, h)
 }

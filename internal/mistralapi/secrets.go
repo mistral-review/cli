@@ -6,7 +6,12 @@
 //   - PUT /v1/secrets/workspaces/{workspace_id}/{name} with Bearer
 //     authentication and JSON body {"value": "<secret>"} — documented in
 //     "Store the registry credentials" at
-//     https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths
+//     https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths.
+//     The published OpenAPI document (https://docs.mistral.ai/openapi.yaml)
+//     omits this endpoint; the path and the {"value": ...} body shape were
+//     verified against the deploy-paths page's curl example, which also
+//     derives the workspace id from the deployments-list envelope's
+//     top-level workspace_id.
 //   - Limits and semantics at https://docs.mistral.ai/studio/secrets: names
 //     up to 256 characters (letters, digits, '-' and '_', normalized to
 //     lowercase upstream, unique within the workspace), values up to 64 KiB,

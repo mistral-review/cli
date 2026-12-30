@@ -70,9 +70,6 @@ func (e *Engine) verifyAutomaticSecretTarget(ctx context.Context, workspaceID st
 		if candidate.Name == deploymentName {
 			nameMatches = append(nameMatches, candidate)
 		}
-		if candidate.WorkspaceID != "" && candidate.WorkspaceID != workspaceID {
-			return zero, fmt.Errorf("secrets: deployment %q (id %s) reports workspace id %s instead of confirmed workspace id %s; refusing automatic secret mutation", candidate.Name, candidate.ID, candidate.WorkspaceID, workspaceID)
-		}
 	}
 	if len(idMatches) == 0 {
 		if len(nameMatches) != 0 {
@@ -108,7 +105,7 @@ func (e *Engine) readAutomaticSecretDeployment(ctx context.Context, workspaceID 
 	if err != nil {
 		return nil, summary, fmt.Errorf("secrets: fresh deployment detail read failed for %q: %w", e.st.Resources.DeploymentName, err)
 	}
-	if err := validateAutomaticSecretDeploymentDetail(dep, summary, workspaceID, true); err != nil {
+	if err := validateAutomaticSecretDeploymentDetail(dep, summary, true); err != nil {
 		return nil, summary, err
 	}
 	return dep, summary, nil
@@ -119,7 +116,11 @@ func (e *Engine) readAutomaticSecretDeployment(ctx context.Context, workspaceID 
 // response lacking identity fields can still be used for a best-effort
 // binding read before PUTs, but any concrete contradiction is refused. A
 // replacing PATCH and a verified record always use requireFull=true.
-func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary, workspaceID string, requireFull bool) error {
+//
+// The workspace scope is NOT read from the detail response: the documented
+// DeploymentDetailResponse carries no workspace_id — the scope was already
+// proven by the fresh list envelope in verifyAutomaticSecretTarget.
+func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary mistralapi.DeploymentSummary, requireFull bool) error {
 	if dep == nil {
 		return fmt.Errorf("secrets: deployment detail response is empty; refusing automatic secret mutation")
 	}
@@ -132,10 +133,7 @@ func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary
 	if requireFull && dep.ID == "" {
 		return fmt.Errorf("secrets: deployment detail has no stable ID; refusing automatic PATCH or verified claim")
 	}
-	if dep.WorkspaceID != "" && dep.WorkspaceID != workspaceID {
-		return fmt.Errorf("secrets: deployment detail reports workspace id %s instead of confirmed workspace id %s; refusing automatic secret mutation", dep.WorkspaceID, workspaceID)
-	}
-	hasActivityEvidence := dep.IsActivePresent || dep.StatusPresent || dep.WorkerCountPresent || dep.ActiveWorkerCountPresent
+	hasActivityEvidence := dep.IsActivePresent || dep.ManagedPresent || dep.WorkerCountPresent || dep.ActiveWorkerCountPresent
 	if requireFull && !dep.IsActivePresent {
 		return fmt.Errorf("secrets: deployment detail has no documented is_active field; refusing to claim an active or initial-provisioning state")
 	}
@@ -148,27 +146,35 @@ func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary
 }
 
 // assessAutomaticSecretActivity applies the documented distinction between
-// liveness and explicit stopped state. is_active=false alone is not enough
-// to reject a new deployment: with a structured status, zero registered and
-// active workers, and no stopped flag, initial secrets may be required before
-// the first worker can register. Ambiguous or legacy string-only inactive
-// states fail closed.
+// liveness and explicit stopped state on a MANAGED deployment. The documented
+// schema places the managed service state under "managed": managed.status
+// (observed state, phase included) and managed.stopped (the explicit stopped
+// flag, a sibling of managed.status, default false). is_active=false alone is
+// not enough to reject a new deployment: with a present managed object, zero
+// registered and active workers, and no stopped flag, initial secrets may be
+// required before the first worker can register. An absent, null or malformed
+// managed object fails closed: spec.secrets bindings only exist on managed
+// deployments, so the automatic mutation path refuses self-hosted or
+// unreadable targets instead of guessing.
 func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSecretActivity, error) {
 	if !d.IsActivePresent {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is_active is missing; active state is unverified")
 	}
+	if d.ManagedMalformed {
+		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment managed state is malformed; active state is unverified")
+	}
+	if !d.ManagedPresent || d.ManagedNull || !d.ManagedObject {
+		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment has no readable managed state (managed is absent or null); only managed deployments accept spec.secrets bindings — refusing automatic secret mutation")
+	}
 	if d.StatusMalformed {
-		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment status is malformed; active state is unverified")
+		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment managed status is malformed; active state is unverified")
+	}
+	if d.StoppedPresent && d.Stopped {
+		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is explicitly stopped (managed.stopped=true); refusing secret mutation")
 	}
 	phase := strings.ToLower(strings.TrimSpace(d.StatusPhase))
-	if d.StatusStoppedPresent && d.StatusStopped {
-		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is explicitly stopped (status.stopped=true); refusing secret mutation")
-	}
 	if phase == "stopped" || phase == "disabled" {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment reports phase %q; refusing secret mutation on a stopped or disabled target", d.StatusPhase)
-	}
-	if d.StatusPresent && !d.StatusObject && phase != "" && phase != "active" {
-		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment reports legacy status %q without the documented structured status; refusing to infer a safe activity state", d.StatusPhase)
 	}
 
 	if d.IsActive {
@@ -189,15 +195,13 @@ func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSec
 	if d.ActiveWorkerCountPresent && d.ActiveWorkerCount != 0 {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is_active=false but active_worker_count=%d; refusing incoherent activity state", d.ActiveWorkerCount)
 	}
-	if !d.StatusPresent || !d.StatusObject {
-		return automaticSecretActivity{}, fmt.Errorf("secrets: inactive deployment lacks the documented structured status needed to distinguish initial provisioning from a disabled worker")
-	}
 	if !d.WorkerCountPresent || d.WorkerCount != 0 || !d.ActiveWorkerCountPresent || d.ActiveWorkerCount != 0 {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: inactive deployment has no coherent zero-worker registration evidence (worker_count and active_worker_count); refusing to risk a circular or unverified mutation")
 	}
-	// status.stopped is false or absent (the documented default is false),
-	// and both counts are explicitly zero: this is a new deployment awaiting
-	// initial registration, not proof of an active worker.
+	// managed is present and not stopped (managed.stopped is false or
+	// absent — the documented default is false), and both documented counts
+	// are explicitly zero: this is a new managed deployment awaiting initial
+	// registration, not proof of an active worker.
 	return automaticSecretActivity{awaitingInitial: true}, nil
 }
 

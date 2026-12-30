@@ -1,10 +1,14 @@
 # Workspace secrets and bindings
 
 Mistral Review stores the worker's configuration and GitHub App credentials as
-workspace secrets and references them from the managed deployment's
-`spec.secrets` bindings. This guide describes the automatic path, the legacy
-fallback, and the checks required before trusting either against a live
-workspace.
+workspace secrets and references them from the managed deployment's secret
+bindings. Following the published OpenAPI schemas, a GET reads the current
+bindings back at `managed.spec.secrets` (inside the deployment's `managed`
+object), while a replacing PATCH writes the complete list to the request
+body's top-level `spec.secrets` (`UpdateDeploymentRequest` /
+`WorkflowsWorkerSpecUpdate`, complete-set semantics). This guide describes the
+automatic path, the legacy fallback, and the checks required before trusting
+either against a live workspace.
 
 **Verification status:** the implementation and its safety tests use fake
 upstreams. The documented verification scope does not include a live workspace,
@@ -95,13 +99,14 @@ PUT response bodies are withheld because they may echo credentials.
 
 | Interface | Use and limit | Source |
 | --- | --- | --- |
-| `PUT /v1/secrets/workspaces/{workspace_id}/{name}` | Bearer auth; JSON body `{"value":"<secret>"}`. Used for automatic value writes. | <https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths#store-the-registry-credentials> |
+| `PUT /v1/secrets/workspaces/{workspace_id}/{name}` | Bearer auth; JSON body `{"value":"<secret>"}`. Used for automatic value writes. The published OpenAPI document omits this endpoint; the path and body shape are verified against the deploy-paths curl example. | <https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths#store-the-registry-credentials> |
 | Secret names and values | Names up to 256 characters using letters, digits, `-` and `_`; values up to 64 KiB. The CLI requires already-lowercase names rather than relying on upstream normalization. | <https://docs.mistral.ai/studio/secrets> |
 | Write permission | The documented secrets guide requires the **Developer workspace role**. A definite 403 produces a role/remediation message. Other management permissions are checked separately and are not assumed from this role. | <https://docs.mistral.ai/studio/secrets> |
 | Values | Write-only; the CLI does not read a value back. | <https://docs.mistral.ai/studio/secrets> |
 | New versions | Setting an existing name creates a new version. A running workload keeps its started value until restart. | <https://docs.mistral.ai/studio/secrets> |
-| Workspace identity | The caller supplies the confirmed common `state.WorkspaceID`; the deployments API's top-level `workspace_id` is one supported identity source. | <https://docs.mistral.ai/api/endpoint/workflows/deployments> |
-| Deployment GET/PATCH | Used best-effort for read-merge-write and read-back. Failure or an unreadable shape blocks a replacing PATCH. | Existing CLI contract; live schema remains unverified |
+| Workspace identity | The caller supplies the confirmed common `state.WorkspaceID`; the deployments API's top-level `workspace_id` (list envelope only — items and detail responses carry none) is one supported identity source. | <https://docs.mistral.ai/openapi.yaml> (`DeploymentListResponse`) |
+| Deployment GET | Reads identity, activity and the current bindings at `managed.spec.secrets`. The target must be a readable **managed** deployment: an absent, null or malformed `managed` object, a missing/unreadable bindings list, or an explicit stop (`managed.stopped`, a sibling of `managed.status`) fails closed. Legacy top-level `spec`/`status` shapes are not read. | <https://docs.mistral.ai/openapi.yaml> (`DeploymentDetailResponse`, `ManagedDeploymentResponse`) |
+| Deployment PATCH | Writes the complete merged binding list to the request body's top-level `spec.secrets` (`WorkflowsWorkerSpecUpdate` complete-set semantics: full list to rebind, empty list to unbind all, omitted field leaves bindings unchanged). Failure or an unreadable read-back blocks a replacing PATCH. | <https://docs.mistral.ai/openapi.yaml> (`UpdateDeploymentRequest`) |
 | Secret list/read metadata | No documented endpoint was identified; none is invented. | None |
 | Automatic restart/delete | Not implemented. Restart and remote deletion remain manual Studio actions. | None |
 
@@ -120,10 +125,18 @@ Studio reconciliation remain necessary.
    namespace persisted so retries use stable names; that alone claims no
    remote resource.
 3. **Check identity and target.** The confirmed workspace and recorded
-   deployment workspace must agree. The deployment GET response must name the
-   exact recorded deployment; an empty or different name is unverified and
-   stops mutation. Duplicate env vars, conflicting references, legacy
-   fixed-prefix bindings and unrecorded exact-match bindings are refused.
+   deployment workspace must agree, and the fresh deployments list must be
+   scoped to that workspace via its envelope `workspace_id`. The recorded
+   stable deployment ID and exact name must match exactly one list item, and
+   the detail read must return the same ID and name — any contradiction
+   between the fresh list and the detail stops the run. The target must be a
+   readable managed deployment (`managed` present, not null, not malformed)
+   and not explicitly stopped (`managed.stopped`); a valid zero-worker
+   managed deployment awaiting its first registration is supported. The
+   deployment GET response must name the exact recorded deployment; an empty
+   or different name is unverified and stops mutation. Duplicate env vars,
+   conflicting references, legacy fixed-prefix bindings and unrecorded
+   exact-match bindings are refused.
 4. **Authorize each mutation.** New secret names, new versions and replacing
    binding PATCHes have explicit confirmation gates. Refusal sends nothing.
 5. **Persist intent before every PUT.** Success records the operation and

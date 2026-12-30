@@ -137,7 +137,9 @@ func TestGetDeployment(t *testing.T) {
 		if r.Method != http.MethodGet {
 			t.Errorf("method = %s", r.Method)
 		}
-		fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "EXISTING", "reference": "secret:workspace:existing", "unknown_field": "preserved"}]}}`)
+		// Documented DeploymentDetailResponse shape: bindings live at
+		// managed.spec.secrets.
+		fmt.Fprint(w, `{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "managed": {"service_id": "svc-1", "name": "mistral-review-worker", "spec": {"type": "workflows_worker", "secrets": [{"env_var_name": "EXISTING", "reference": "secret:workspace:existing", "unknown_field": "preserved"}]}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`)
 	}))
 	defer srv.Close()
 	c := NewClient("k")
@@ -161,7 +163,7 @@ func TestGetDeployment(t *testing.T) {
 
 func TestGetDeploymentParsesDocumentedIdentityAndActivity(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"id":"dep-1","name":"mistral-review-worker","workspace_id":"ws-1","is_active":false,"worker_count":0,"active_worker_count":0,"status":{"phase":"provisioning","stopped":false},"spec":{"secrets":[]}}`)
+		fmt.Fprint(w, `{"id":"dep-1","name":"mistral-review-worker","is_active":false,"worker_count":0,"active_worker_count":0,"created_at":"2026-01-01T00:00:00Z","last_heartbeat":"2026-01-01T00:00:00Z","managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker","secrets":[]},"status":{"phase":"provisioning"},"stopped":false},"workers":[]}`)
 	}))
 	defer srv.Close()
 	c := NewClient("k")
@@ -171,23 +173,42 @@ func TestGetDeploymentParsesDocumentedIdentityAndActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dep.ID != "dep-1" || dep.WorkspaceID != "ws-1" || !dep.IsActivePresent || dep.IsActive || !dep.WorkerCountPresent || dep.WorkerCount != 0 || !dep.ActiveWorkerCountPresent || dep.ActiveWorkerCount != 0 || !dep.StatusObject || dep.StatusStopped {
+	if dep.ID != "dep-1" || !dep.IsActivePresent || dep.IsActive || !dep.WorkerCountPresent || dep.WorkerCount != 0 || !dep.ActiveWorkerCountPresent || dep.ActiveWorkerCount != 0 {
 		t.Fatalf("detail identity/activity was not parsed: %+v", dep.DeploymentSummary)
+	}
+	if !dep.ManagedPresent || dep.ManagedNull || !dep.ManagedObject || dep.ManagedMalformed {
+		t.Fatalf("managed object was not parsed: %+v", dep.DeploymentSummary)
+	}
+	if !dep.StatusPresent || !dep.StatusObject || dep.StatusPhase != "provisioning" {
+		t.Fatalf("managed.status was not parsed: %+v", dep.DeploymentSummary)
+	}
+	if !dep.StoppedPresent || dep.Stopped {
+		t.Fatalf("managed.stopped was not parsed: %+v", dep.DeploymentSummary)
+	}
+	if !dep.SecretsPresent || len(dep.Secrets) != 0 {
+		t.Fatalf("empty managed.spec.secrets list should be present and empty: %+v", dep)
 	}
 }
 
 // TestGetDeploymentUnknownShapes proves the callers can detect an unusable
-// response: absent list, null list, malformed entries — all must report
+// response: absent/null/malformed managed, spec or secrets, malformed
+// entries, and legacy top-level spec/status shapes — all must report
 // SecretsPresent=false so no replacing PATCH is ever sent on them.
 func TestGetDeploymentUnknownShapes(t *testing.T) {
 	for name, body := range map[string]string{
-		"no spec":           `{"name": "d"}`,
-		"no secrets key":    `{"name": "d", "spec": {}}`,
-		"null secrets":      `{"name": "d", "spec": {"secrets": null}}`,
-		"secrets not array": `{"name": "d", "spec": {"secrets": {"a": 1}}}`,
-		"entry no env var":  `{"name": "d", "spec": {"secrets": [{"reference": "secret:workspace:x"}]}}`,
-		"entry no ref":      `{"name": "d", "spec": {"secrets": [{"env_var_name": "X"}]}}`,
-		"entry not object":  `{"name": "d", "spec": {"secrets": ["x"]}}`,
+		"no managed":             `{"name": "d"}`,
+		"null managed":           `{"name": "d", "managed": null}`,
+		"managed not object":     `{"name": "d", "managed": "active"}`,
+		"no spec":                `{"name": "d", "managed": {"service_id": "svc-1"}}`,
+		"null spec":              `{"name": "d", "managed": {"spec": null}}`,
+		"no secrets key":         `{"name": "d", "managed": {"spec": {}}}`,
+		"null secrets":           `{"name": "d", "managed": {"spec": {"secrets": null}}}`,
+		"secrets not array":      `{"name": "d", "managed": {"spec": {"secrets": {"a": 1}}}}`,
+		"entry no env var":       `{"name": "d", "managed": {"spec": {"secrets": [{"reference": "secret:workspace:x"}]}}}`,
+		"entry no ref":           `{"name": "d", "managed": {"spec": {"secrets": [{"env_var_name": "X"}]}}}`,
+		"entry not object":       `{"name": "d", "managed": {"spec": {"secrets": ["x"]}}}`,
+		"legacy top-level spec":  `{"name": "d", "spec": {"secrets": [{"env_var_name": "X", "reference": "secret:workspace:x"}]}}`,
+		"legacy top-level spec2": `{"name": "d", "managed": {"spec": {}}, "spec": {"secrets": [{"env_var_name": "X", "reference": "secret:workspace:x"}]}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,9 +227,9 @@ func TestGetDeploymentUnknownShapes(t *testing.T) {
 			}
 		})
 	}
-	// An empty but well-formed list IS a known answer.
+	// An empty but well-formed managed.spec.secrets list IS a known answer.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"name": "d", "spec": {"secrets": []}}`)
+		fmt.Fprint(w, `{"name": "d", "managed": {"spec": {"secrets": []}}}`)
 	}))
 	defer srv.Close()
 	c := NewClient("k")
@@ -228,7 +249,8 @@ func TestTriggerEvents(t *testing.T) {
 		if r.URL.Path != "/v1/triggers/tr-1/events" {
 			t.Errorf("path = %s", r.URL.Path)
 		}
-		fmt.Fprint(w, `[{"id": "ev-1", "status": "completed", "created_at": "2025-01-01T00:00:00Z"}]`)
+		// Documented TriggerEventList shape: {"data": [TriggerEvent...]}.
+		fmt.Fprint(w, `{"data": [{"event_id": "ev-1", "trigger_id": "tr-1", "source_id": "wh-1", "status": "TRIGGERED", "received_at": "2025-01-01T00:00:00Z", "submitted_at": "2025-01-01T00:00:01Z", "triggered_at": "2025-01-01T00:00:02Z"}]}`)
 	}))
 	defer srv.Close()
 	c := NewClient("k")
@@ -238,8 +260,43 @@ func TestTriggerEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0].Status != "completed" {
-		t.Errorf("bad events: %+v", events)
+	if len(events) != 1 || events[0].ID != "ev-1" || events[0].Status != "TRIGGERED" {
+		t.Fatalf("bad events: %+v", events)
+	}
+	if events[0].CreatedAt != "2025-01-01T00:00:00Z" {
+		t.Errorf("CreatedAt should carry the documented received_at, got %q", events[0].CreatedAt)
+	}
+}
+
+// TestTriggerEventsTimestampFallback verifies the documented nullable
+// timestamps: submitted_at and triggered_at are used when received_at is
+// absent, in that order.
+func TestTriggerEventsTimestampFallback(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		want string
+	}{
+		"submitted_at":  {`{"data": [{"event_id": "ev-2", "status": "SUBMITTED", "submitted_at": "2025-01-02T00:00:00Z"}]}`, "2025-01-02T00:00:00Z"},
+		"triggered_at":  {`{"data": [{"event_id": "ev-3", "status": "TRIGGERED", "triggered_at": "2025-01-03T00:00:00Z"}]}`, "2025-01-03T00:00:00Z"},
+		"received wins": {`{"data": [{"event_id": "ev-4", "status": "TRIGGERED", "received_at": "2025-01-04T00:00:00Z", "submitted_at": "2025-01-04T00:00:01Z"}]}`, "2025-01-04T00:00:00Z"},
+		"none":          {`{"data": [{"event_id": "ev-5", "status": "SKIPPED"}]}`, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			}))
+			defer srv.Close()
+			c := NewClient("k")
+			c.BaseURL = srv.URL
+			c.HTTP = srv.Client()
+			events, err := c.TriggerEvents(context.Background(), "tr-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(events) != 1 || events[0].CreatedAt != tc.want {
+				t.Errorf("CreatedAt = %q, want %q (events: %+v)", events[0].CreatedAt, tc.want, events)
+			}
+		})
 	}
 }
 

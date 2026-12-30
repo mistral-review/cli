@@ -417,7 +417,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 		} else if len(fs.eventsResponses) > 0 {
 			body = fs.eventsResponses[len(fs.eventsResponses)-1]
 		} else {
-			body = `[]`
+			body = `{"data": []}`
 		}
 		fs.eventsCalls++
 		fs.mu.Unlock()
@@ -506,21 +506,29 @@ func (fs *fakeServices) deploymentViewLocked() map[string]any {
 			phase = "inactive"
 		}
 	}
-	var status any = phase
+	// Documented DeploymentResponse shape: the managed service state lives
+	// under "managed" — managed.status is the observed-state object and
+	// managed.stopped is its sibling flag. There is no top-level status or
+	// spec, and no item-level workspace_id (the list envelope carries it).
+	managed := map[string]any{
+		"service_id": "svc-1",
+		"name":       "mistral-review-worker",
+		"spec":       map[string]any{"type": "workflows_worker"},
+		"stopped":    fs.deploymentStopped,
+	}
 	if fs.deploymentStatusObject {
-		status = map[string]any{"phase": phase, "stopped": fs.deploymentStopped}
+		managed["status"] = map[string]any{"phase": phase}
 	}
 	return map[string]any{
 		"id":                  fs.deploymentID,
 		"name":                "mistral-review-worker",
-		"workspace_id":        fs.deploymentWorkspaceID,
 		"created_at":          "2026-01-01T00:00:00Z",
 		"updated_at":          "2026-01-01T00:00:00Z",
+		"last_heartbeat":      "2026-01-01T00:00:00Z",
 		"is_active":           fs.deploymentActive,
-		"active":              fs.deploymentActive,
 		"worker_count":        fs.deploymentWorkerCount,
 		"active_worker_count": fs.deploymentActiveWorkerCount,
-		"status":              status,
+		"managed":             managed,
 	}
 }
 
@@ -528,7 +536,14 @@ func (fs *fakeServices) deploymentDetailView(secrets []json.RawMessage) map[stri
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	view := fs.deploymentViewLocked()
-	view["spec"] = map[string]any{"secrets": secrets}
+	// Documented DeploymentDetailResponse shape: the bindings read back on
+	// GET live at managed.spec.secrets.
+	if managed, ok := view["managed"].(map[string]any); ok {
+		if spec, ok := managed["spec"].(map[string]any); ok {
+			spec["secrets"] = secrets
+		}
+	}
+	view["workers"] = []any{}
 	return view
 }
 
@@ -1551,7 +1566,7 @@ func TestSecretsNoPatchWhenGetFails(t *testing.T) {
 
 func TestSecretsNoPatchWhenListAbsent(t *testing.T) {
 	h := newHarness(t)
-	h.fs.deploymentGetBody = `{"name": "mistral-review-worker", "spec": {}}`
+	h.fs.deploymentGetBody = `{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "mistral-review-worker", "spec": {"type": "workflows_worker"}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	engine := h.newEngine(t)
 	if err := h.runSetup(t, engine); err != nil {
 		t.Fatalf("setup: %v", err)
@@ -1568,7 +1583,7 @@ func TestSecretsNoPatchWhenListAbsent(t *testing.T) {
 func TestSecretsRefusesIncoherentTargetName(t *testing.T) {
 	h := newHarness(t)
 	// The GET answers with a DIFFERENT deployment name.
-	h.fs.deploymentGetBody = `{"name": "someone-elses-deployment", "spec": {"secrets": []}}`
+	h.fs.deploymentGetBody = `{"id": "dep-1", "name": "someone-elses-deployment", "is_active": true, "worker_count": 1, "active_worker_count": 1, "managed": {"service_id": "svc-1", "name": "someone-elses-deployment", "spec": {"type": "workflows_worker", "secrets": []}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`
 	engine := h.newEngine(t)
 	err := h.runSetup(t, engine)
 	if err == nil || !strings.Contains(err.Error(), "incoherent target") {
@@ -1657,7 +1672,7 @@ func setupVerifyEngine(t *testing.T, h *harness) *Engine {
 func TestVerifyIgnoresPreExistingEvents(t *testing.T) {
 	h := newHarness(t)
 	// One old event exists before the test starts and nothing new arrives.
-	h.fs.eventsResponses = []string{`[{"id":"ev-old","status":"completed","created_at":"2025-01-01T00:00:00Z"}]`}
+	h.fs.eventsResponses = []string{`{"data": [{"event_id": "ev-old", "trigger_id": "tr-1", "source_id": "wh-1", "status": "TRIGGERED", "received_at": "2025-01-01T00:00:00Z"}]}`}
 	engine := setupVerifyEngine(t, h)
 	if err := engine.stepVerify(context.Background()); err != nil {
 		t.Fatalf("verify: %v", err)
@@ -1674,8 +1689,8 @@ func TestVerifyCountsOnlyNewEvents(t *testing.T) {
 	h := newHarness(t)
 	// Baseline empty; a new event appears on the first poll.
 	h.fs.eventsResponses = []string{
-		`[]`,
-		`[{"id":"ev-new","status":"completed","created_at":"2025-01-02T00:00:00Z"}]`,
+		`{"data": []}`,
+		`{"data": [{"event_id": "ev-new", "trigger_id": "tr-1", "source_id": "wh-1", "status": "TRIGGERED", "received_at": "2025-01-02T00:00:00Z"}]}`,
 	}
 	engine := setupVerifyEngine(t, h)
 	if err := engine.stepVerify(context.Background()); err != nil {

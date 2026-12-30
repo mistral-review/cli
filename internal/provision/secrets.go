@@ -597,9 +597,9 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if getErr == nil {
 		// The list already proved stable identity for workspace-scoped PUTs.
 		// This best-effort detail read may lack newer identity fields, but any
-		// concrete ID/workspace/activity contradiction stops the flow. A full
+		// concrete ID/name/activity contradiction stops the flow. A full
 		// detail identity is mandatory again before PATCH or verification.
-		if err := validateAutomaticSecretDeploymentDetail(dep, target, workspaceID, false); err != nil {
+		if err := validateAutomaticSecretDeploymentDetail(dep, target, false); err != nil {
 			return err
 		}
 		bindingsKnown = dep.SecretsPresent

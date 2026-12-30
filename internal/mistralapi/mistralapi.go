@@ -1,13 +1,34 @@
 // Package mistralapi implements only the Mistral API calls documented in the
-// worker repository README and docs/provisioning.md:
+// worker repository README, docs/provisioning.md and the public OpenAPI
+// specification (https://docs.mistral.ai/openapi.yaml):
 //
 //	POST  /v1/webhooks                                  create a GitHub webhook
 //	POST  /v1/triggers                                  create a start_workflow trigger
 //	GET   /v1/triggers/<id>/events                      delivery history
-//	GET   /v1/workflows/deployments/<name>              read bindings (best-effort, unverified)
+//	GET   /v1/workflows/deployments                     list deployments (workspace_id envelope)
+//	GET   /v1/workflows/deployments/<name>              read managed.spec.secrets bindings
 //	PATCH /v1/workflows/deployments/<name>              replace spec.secrets bindings
+//	PUT   /v1/secrets/workspaces/<ws>/<name>            write a workspace secret value
 //
 // No delete endpoint is called anywhere: deletion is a documented manual step.
+//
+// Response-shape contract verified against the published OpenAPI schemas:
+//   - DeploymentResponse / DeploymentDetailResponse carry the managed service
+//     state under "managed" (ManagedDeploymentResponse): the secret bindings
+//     read back on GET live at managed.spec.secrets, the observed state at
+//     managed.status and the explicit stopped flag at managed.stopped (a
+//     sibling of managed.status). There is no top-level spec or status, and
+//     workspace_id appears only on the deployments-list envelope.
+//   - The PATCH request body is UpdateDeploymentRequest, whose spec is a
+//     WorkflowsWorkerSpecUpdate: the written bindings therefore go to the
+//     top-level spec.secrets of the request body (complete-set semantics:
+//     send the full list to rebind, an empty list to unbind all, omit the
+//     field to leave the bindings unchanged).
+//   - PUT /v1/secrets/workspaces/{workspace_id}/{name} with body
+//     {"value": "<secret>"} is documented at
+//     https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths
+//     ("Store the registry credentials") even though the published OpenAPI
+//     document omits it; the body shape was verified against that page.
 package mistralapi
 
 import (
@@ -80,23 +101,29 @@ func BindingEnvVar(raw json.RawMessage) string {
 	return b.EnvVarName
 }
 
-// Deployment is the subset of a workflow deployment the installer reads.
-// DeploymentSummary carries the documented stable identity and worker
-// activity fields so callers can cross-check the detail response against a
-// fresh deployments-list response. Secrets carries the raw binding objects
-// so that fields this CLI does not know are preserved when the list is
-// merged and sent back. SecretsPresent reports whether the response actually
-// carried a well-formed spec.secrets list: without it the current bindings
-// are UNKNOWN and a replacing PATCH must not be sent.
+// Deployment is the subset of a workflow deployment detail response
+// (DeploymentDetailResponse) the installer reads. DeploymentSummary carries
+// the documented stable identity and worker activity fields so callers can
+// cross-check the detail response against a fresh deployments-list response.
+// Secrets carries the raw binding objects read from managed.spec.secrets so
+// that fields this CLI does not know are preserved when the list is merged
+// and sent back. SecretsPresent reports whether the response actually
+// carried a well-formed managed.spec.secrets list: without it the current
+// bindings are UNKNOWN and a replacing PATCH must not be sent.
 type Deployment struct {
 	DeploymentSummary
 	Secrets        []json.RawMessage
 	SecretsPresent bool
 }
 
-// TriggerEvent is one delivery in a trigger's event history. Field names are
-// parsed defensively because the exact response schema is not part of the
-// documented contract.
+// TriggerEvent is one delivery in a trigger's event history
+// (GET /v1/triggers/<id>/events, response TriggerEventList{"data": [...]}).
+// The documented TriggerEvent fields are event_id, status (a TriggerStatusValue
+// such as SUBMITTED or TRIGGERED), received_at, submitted_at and triggered_at.
+// CreatedAt carries the event timestamp for display: the documented
+// received_at, falling back to submitted_at then triggered_at. Parsing stays
+// defensive on this read-only path, but the documented keys take precedence
+// and unknown fields are ignored.
 type TriggerEvent struct {
 	ID        string
 	Status    string
@@ -126,8 +153,13 @@ func (c *Client) CreateWebhook(ctx context.Context, name, secret string) (*Webho
 }
 
 // CreateTrigger creates a start_workflow trigger targeting the workflow name
-// (not the deployment name). Filtering stays in the worker activity, so
-// filters is null.
+// (not the deployment name). The action body follows the documented
+// CreateTriggerAction schema: primitive_id is the target primitive — the
+// official example at
+// https://docs.mistral.ai/studio/workflows/building-workflows/triggers-and-webhooks
+// states "primitive_id is the workflow name, and type is start_workflow" —
+// and type is the documented TriggerActionType start_workflow. Filtering
+// stays in the worker activity, so filters is null.
 func (c *Client) CreateTrigger(ctx context.Context, title, webhookID, workflowName string) (*Trigger, error) {
 	payload := map[string]any{
 		"title":           title,
@@ -151,10 +183,13 @@ func (c *Client) CreateTrigger(ctx context.Context, title, webhookID, workflowNa
 	return &Trigger{ID: id, Title: title}, nil
 }
 
-// GetDeployment reads a deployment and its current secret bindings. This
-// endpoint is not part of the documented contract verified for this release;
-// callers must treat failure — or a response without a well-formed
-// spec.secrets list — as "unknown" and must NOT send a replacing PATCH.
+// GetDeployment reads a deployment detail response
+// (GET /v1/workflows/deployments/<name>, schema DeploymentDetailResponse)
+// and its current secret bindings from managed.spec.secrets. Callers must
+// treat failure — or a response without a well-formed managed.spec.secrets
+// list — as "unknown" and must NOT send a replacing PATCH. A legacy
+// top-level "spec" or "status" shape is deliberately NOT read: the
+// documented bindings live under the "managed" object only.
 func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, error) {
 	var raw map[string]json.RawMessage
 	if err := c.do(ctx, http.MethodGet, "/v1/workflows/deployments/"+name, nil, &raw); err != nil {
@@ -169,7 +204,22 @@ func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, e
 		return nil, fmt.Errorf("mistral: parse deployment identity: %w", err)
 	}
 	dep := &Deployment{DeploymentSummary: parseDeploymentSummary(identity)}
-	specRaw, ok := raw["spec"]
+	// Bindings live at managed.spec.secrets
+	// (ManagedDeploymentResponse.spec = DeploymentWorkerSpecResponse).
+	// Any deviation — absent, null or malformed managed, spec or secrets —
+	// means the current bindings are UNKNOWN.
+	managedRaw, ok := raw["managed"]
+	if !ok {
+		return dep, nil // no managed object: bindings unknown
+	}
+	if string(bytes.TrimSpace(managedRaw)) == "null" {
+		return dep, nil // explicit null managed: bindings unknown
+	}
+	var managed map[string]json.RawMessage
+	if err := json.Unmarshal(managedRaw, &managed); err != nil {
+		return dep, nil // malformed managed: bindings unknown
+	}
+	specRaw, ok := managed["spec"]
 	if !ok {
 		return dep, nil // no spec: bindings unknown
 	}
@@ -189,7 +239,8 @@ func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, e
 		return dep, nil // not an array: bindings unknown
 	}
 	// Every entry must be an object with a string env_var_name and a string
-	// reference; anything else means the list cannot be merged safely.
+	// reference (DeploymentSecretBinding requires both); anything else means
+	// the list cannot be merged safely.
 	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(item, &obj); err != nil {
@@ -209,10 +260,14 @@ func (c *Client) GetDeployment(ctx context.Context, name string) (*Deployment, e
 }
 
 // PatchDeploymentSecrets replaces the complete spec.secrets list with the
-// given raw binding objects. The list REPLACES all existing bindings, so
-// callers must merge the existing bindings first — and must not call it at
-// all when the existing list is unknown. Secret values are write-only and
-// never appear here.
+// given raw binding objects. The request body follows the documented
+// UpdateDeploymentRequest schema: {"spec": {"secrets": [...]}} — the
+// WorkflowsWorkerSpecUpdate.secrets field carries the complete set (send the
+// full list to rebind, an empty list to unbind all, omit it to leave the
+// bindings unchanged). The list REPLACES all existing bindings, so callers
+// must merge the existing bindings first — and must not call it at all when
+// the existing list is unknown. Secret values are write-only and never
+// appear here.
 func (c *Client) PatchDeploymentSecrets(ctx context.Context, name string, bindings []json.RawMessage) error {
 	payload := map[string]any{
 		"spec": map[string]any{
@@ -223,7 +278,9 @@ func (c *Client) PatchDeploymentSecrets(ctx context.Context, name string, bindin
 }
 
 // TriggerEvents returns the delivery history of a trigger (documented
-// endpoint). Parsing is defensive.
+// endpoint, response schema TriggerEventList with a required "data" array).
+// Parsing is defensive on this read-only path; the documented keys
+// (event_id, status, received_at, submitted_at, triggered_at) take precedence.
 func (c *Client) TriggerEvents(ctx context.Context, triggerID string) ([]TriggerEvent, error) {
 	var raw any
 	if err := c.do(ctx, http.MethodGet, "/v1/triggers/"+triggerID+"/events", nil, &raw); err != nil {
@@ -232,7 +289,7 @@ func (c *Client) TriggerEvents(ctx context.Context, triggerID string) ([]Trigger
 	items, ok := raw.([]any)
 	if !ok {
 		if obj, isObj := raw.(map[string]any); isObj {
-			for _, key := range []string{"events", "data", "items"} {
+			for _, key := range []string{"data", "events", "items"} {
 				if arr, isArr := obj[key].([]any); isArr {
 					items = arr
 					ok = true
@@ -251,9 +308,9 @@ func (c *Client) TriggerEvents(ctx context.Context, triggerID string) ([]Trigger
 			continue
 		}
 		events = append(events, TriggerEvent{
-			ID:        firstString(obj, "id", "event_id", "delivery_id"),
+			ID:        firstString(obj, "event_id", "id", "delivery_id"),
 			Status:    firstString(obj, "status", "state", "result"),
-			CreatedAt: firstString(obj, "created_at", "createdAt", "timestamp"),
+			CreatedAt: firstString(obj, "received_at", "submitted_at", "triggered_at"),
 			Raw:       obj,
 		})
 	}

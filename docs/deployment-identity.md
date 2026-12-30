@@ -17,7 +17,7 @@ billed workspace.
 | Side | What it selects | Credential | Identity source used by the CLI |
 | --- | --- | --- | --- |
 | CLI session | The organization/workspace passed to `mistral apps deploy` | `mistral login` session; the CLI can use the session even when `MISTRAL_API_KEY` is set | Defensive `mistral context show --json` parsing, with human-readable fallback, then the deploy tool's `mistral.json` deployment block |
-| API key | The workspace affected by REST calls | `MISTRAL_API_KEY`; a key belongs to one workspace | `GET /v1/workflows/deployments` and its top-level `workspace_id` when returned |
+| API key | The workspace affected by REST calls | `MISTRAL_API_KEY`; a key belongs to one workspace | `GET /v1/workflows/deployments` and its top-level `workspace_id` — the field exists ONLY on the list envelope: neither a list item nor a deployment detail response carries a `workspace_id` |
 
 The exact JSON schema of `mistral context show --json` is not treated as a
 verified live contract. The parser accepts several shapes and extracts an ID
@@ -172,10 +172,63 @@ The stable-identity and reconciliation mechanisms described above are useful
 for either deployment mechanism, but they do not remove these validation
 requirements.
 
+## Verified deployment response schema
+
+The deployment reads and binding writes were checked against the published
+OpenAPI document (<https://docs.mistral.ai/openapi.yaml>, schemas
+`DeploymentListResponse`, `DeploymentResponse`, `DeploymentDetailResponse`,
+`ManagedDeploymentResponse`, `UpdateDeploymentRequest`). The confirmed
+contract, which the parsers now implement exactly:
+
+- `GET /v1/workflows/deployments` returns
+  `{"deployments": [...], "next_cursor": string|null, "workspace_id": string}`
+  — all three required. `workspace_id` scopes the whole page and appears
+  nowhere else.
+- A list item (`DeploymentResponse`) and a detail response
+  (`DeploymentDetailResponse`) carry the managed service state under a
+  single `managed` key (`ManagedDeploymentResponse`, or `null` for
+  self-hosted deployments / unavailable managed services). There is **no
+  top-level `spec` and no top-level `status`** on these responses.
+- Inside `managed`: `managed.spec` holds the worker spec (its `secrets`
+  list is what a GET reads back), `managed.status` is the observed-state
+  object (`DeploymentObservedState`, `phase` included, optional), and
+  `managed.stopped` is the explicit stopped flag — a **sibling** of
+  `managed.status`, not a field inside it (documented default `false`).
+- `PATCH /v1/workflows/deployments/{name}` takes an
+  `UpdateDeploymentRequest` body whose `spec` is a
+  `WorkflowsWorkerSpecUpdate`: the written bindings therefore go to the
+  request body's top-level `spec.secrets`, with complete-set semantics
+  (send the full list to rebind, an empty list to unbind all, omit the
+  field to leave bindings unchanged). The GET read path
+  (`managed.spec.secrets`) and the PATCH write path (`spec.secrets` in the
+  request body) are deliberately different shapes.
+- Each binding is a `DeploymentSecretBinding`: `env_var_name` and
+  `reference` (both required), the reference formatted
+  `secret:workspace:<NAME>`.
+- `GET /v1/triggers/{id}/events` returns `TriggerEventList`
+  (`{"data": [...]}`); each `TriggerEvent` carries `event_id`, `status`
+  (e.g. `SUBMITTED`, `TRIGGERED`), `received_at`, and the nullable
+  `submitted_at` / `triggered_at` — there is no `created_at`.
+- `PUT /v1/secrets/workspaces/{workspace_id}/{name}` with body
+  `{"value": "<secret>"}` is documented at
+  <https://docs.mistral.ai/studio/deployments/managed/workflows/deploy-paths>
+  ("Store the registry credentials") even though the published OpenAPI
+  document omits it; the path and body shape were verified against that
+  page's curl example.
+
+Legacy or speculative wire shapes — a top-level `spec`/`status`, an
+item-level `workspace_id`, alias or camelCase keys, a string status — are
+not parsed: on every mutation path they fail closed instead of being
+mistaken for the documented contract. Identity checks combine a fresh
+list (envelope `workspace_id`, exact item ID/name) with the detail read
+(exact ID/name); any contradiction between the two stops the run.
+
 ## Sources and verification status
 
 Official references used for the intended contract:
 
+- Published OpenAPI document (deployment, trigger and secret-binding
+  schemas verified against it): <https://docs.mistral.ai/openapi.yaml>
 - Deployments API, including `GET /v1/workflows/deployments` and
   `workspace_id`:
   <https://docs.mistral.ai/api/endpoint/workflows/deployments>
