@@ -21,12 +21,75 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $InstallScript = Join-Path $RepoRoot "install.ps1"
 $FixtureServer = Join-Path $PSScriptRoot "fixture_server.py"
 
-$Python = $null
-foreach ($candidate in @("python3", "python")) {
-    $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
-    if ($cmd) { $Python = $cmd.Source; break }
+function Test-StoreAlias([string]$Path) {
+    # Microsoft Store app execution aliases (....\WindowsApps\python3.exe)
+    # open the Store or exit silently instead of running Python. Never execute
+    # them: skip without probing. The reparse-point check is Windows-only:
+    # on Unix, .NET flags ordinary symlinks (Homebrew shims) as reparse points.
+    if ($Path -like "*\Microsoft\WindowsApps\*") { return $true }
+    $isWindowsHost = ($PSVersionTable.PSEdition -eq "Desktop") -or ($IsWindows -eq $true)
+    if (-not $isWindowsHost) { return $false }
+    try {
+        $attrs = [IO.File]::GetAttributes($Path)
+        return (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
 }
-if (-not $Python) { throw "run.ps1: python is required (fixture server)" }
+
+function Test-Python3Candidate([string]$Exe) {
+    # Validates a real Python 3 interpreter by running a bounded version probe
+    # in a child process: exit code 0 and major version 3 on stdout. The wait
+    # is bounded so a candidate that hangs cannot stall the whole suite.
+    $probeDir = Join-Path ([IO.Path]::GetTempPath()) ("mistral-review-pyprobe-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $probeDir | Out-Null
+    try {
+        $outFile = Join-Path $probeDir "stdout.txt"
+        $errFile = Join-Path $probeDir "stderr.txt"
+        $p = Start-Process -FilePath $Exe `
+            -ArgumentList @("-c", "`"import sys; print(sys.version_info[0])`"") `
+            -PassThru -NoNewWindow `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        $exited = $false
+        for ($j = 0; $j -lt 100; $j++) {
+            $p.Refresh()
+            if ($p.HasExited) { $exited = $true; break }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $exited) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            return $false
+        }
+        if ($p.ExitCode -ne 0) { return $false }
+        if (-not (Test-Path $outFile)) { return $false }
+        return (([IO.File]::ReadAllText($outFile).Trim()) -eq "3")
+    } catch {
+        return $false
+    } finally {
+        Remove-Item -Recurse -Force -Path $probeDir -ErrorAction SilentlyContinue
+    }
+}
+
+$Python = $null
+$pythonNotes = @()
+foreach ($candidate in @("python3", "python")) {
+    # -All: the first PATH match can be a Store alias shadowing a real install.
+    foreach ($cmd in @(Get-Command $candidate -CommandType Application -All -ErrorAction SilentlyContinue)) {
+        $exe = $cmd.Source
+        if (Test-StoreAlias $exe) {
+            $pythonNotes += "$candidate`: $exe is a Microsoft Store alias (skipped)"
+            continue
+        }
+        if (Test-Python3Candidate $exe) { $Python = $exe; break }
+        $pythonNotes += "$candidate`: $exe failed the Python 3 version probe"
+    }
+    if ($Python) { break }
+}
+if (-not $Python) {
+    $detail = ""
+    if ($pythonNotes.Count -gt 0) { $detail = "`n" + ($pythonNotes -join "`n") }
+    throw "run.ps1: a real Python 3 interpreter is required (fixture server).$detail"
+}
 
 $PwshExe = (Get-Process -Id $PID).Path
 $IsRealWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or ($IsWindows -eq $true)
@@ -110,6 +173,19 @@ function Invoke-Installer([string]$CaseDir, [hashtable]$Env) {
     }
 }
 
+function Read-BoundedFile([string]$Path, [int]$MaxChars = 2000) {
+    # Reads at most $MaxChars characters of a log file so failure reports
+    # stay bounded in CI output.
+    if (-not (Test-Path $Path)) { return "" }
+    try {
+        $text = [IO.File]::ReadAllText($Path)
+        if ($text.Length -le $MaxChars) { return $text.Trim() }
+        return ($text.Substring(0, $MaxChars).Trim() + " ...<truncated>")
+    } catch {
+        return ""
+    }
+}
+
 try {
     # ---- fixture generation ----------------------------------------------------
     $Fix = Join-Path $Tmp "fixtures"
@@ -137,16 +213,53 @@ try {
     Remove-Item (Join-Path $Fix "nochecksums/v1.2.3/checksums.txt")
 
     # ---- fixture server ----------------------------------------------------------
+    # Hardened startup, mirroring tests/install/run.sh: the server stderr is
+    # captured (bounded) so a startup failure is diagnosable in CI logs, the
+    # process is checked for early exit on every poll, the port file is only
+    # trusted once it holds a valid port (fixture_server.py creates the file
+    # before writing the port, so an empty file can be observed), and loopback
+    # HTTP readiness is probed before any test runs.
     $portFile = Join-Path $Tmp "port"
+    $serverErrFile = Join-Path $Tmp "fixture_server.err"
     $serverProcess = Start-Process -FilePath $Python `
         -ArgumentList @("`"$FixtureServer`"", "--root", "`"$Fix`"", "--port-file", "`"$portFile`"") `
-        -PassThru -NoNewWindow
+        -PassThru -NoNewWindow `
+        -RedirectStandardError $serverErrFile
     $port = $null
+    $ready = $false
     for ($i = 0; $i -lt 100; $i++) {
-        if (Test-Path $portFile) { $port = (Get-Content $portFile -Raw).Trim(); break }
+        $serverProcess.Refresh()
+        if ($serverProcess.HasExited) {
+            throw "run.ps1: fixture server exited early (code $($serverProcess.ExitCode)): $(Read-BoundedFile $serverErrFile)"
+        }
+        if (Test-Path $portFile) {
+            # Empty-file race: the file can exist before the port is written.
+            $raw = ""
+            try {
+                $raw = [IO.File]::ReadAllText($portFile).Trim()
+            } catch {
+                # Unreadable yet (mid-write): keep polling.
+            }
+            if ($raw.Length -gt 0) {
+                $portNum = 0
+                if (-not [int]::TryParse($raw, [ref]$portNum) -or $portNum -lt 1 -or $portNum -gt 65535) {
+                    throw "run.ps1: fixture server wrote an invalid port: '$raw'"
+                }
+                $port = $portNum
+                try {
+                    $probe = Invoke-WebRequest -Uri "http://127.0.0.1:$port/api/repos/mistral-review/cli/releases/latest" `
+                        -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                    if ($probe.StatusCode -eq 200) { $ready = $true; break }
+                } catch {
+                    # Bound but not serving yet: keep polling within the bound.
+                }
+            }
+        }
         Start-Sleep -Milliseconds 100
     }
-    if (-not $port) { throw "run.ps1: fixture server did not start" }
+    if (-not $ready) {
+        throw "run.ps1: fixture server did not become ready within 10s (valid port file + loopback HTTP probe): $(Read-BoundedFile $serverErrFile)"
+    }
     $Base = "http://127.0.0.1:$port"
     $Api = "$Base/api/repos/mistral-review/cli"
 
