@@ -1,6 +1,8 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FAKE } from './stack.mjs';
+import { redact } from './process.mjs';
 
 // Constructs a synthetic persisted state matching the v0.1.0 on-disk shape
 // (inspected from the v0.1.0 tag: internal/state/state.go at that ref).
@@ -133,15 +135,38 @@ export function buildLegacyCredentials(stack, overrides = {}) {
 // + credentials.json + the release work directory with its mistral.json) into
 // home, with user-only permissions matching what the real installer persists.
 // Returns the home path.
+//
+// home, state.json and credentials.json are materialized by the test-only Go
+// helper (tests/e2e/legacystate, built by scripts/prepare.mjs) through the
+// production state store: the helper refuses any pre-existing home, creates
+// the directory and both files with the installer's exact secured permissions
+// (Save + SaveCredentials — on Windows a protected user-only DACL, which
+// Node's mode/chmod cannot express), then replaces the file contents IN PLACE
+// with the exact v0.1.0-shaped texts below (a truncate-write that preserves
+// the secured files, never recreating them) and asserts the protected
+// permissions. The payload travels over stdin — never via process arguments
+// or logs — so no fake credential value can leak into a process listing.
 export function writeLegacyState(stack, home, options = {}) {
-  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
-  fs.chmodSync(home, 0o700);
-
   const state = buildLegacyState(home, options.state);
   const credentials = buildLegacyCredentials(stack, options.credentials);
 
-  fs.writeFileSync(path.join(home, 'state.json'), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-  fs.writeFileSync(path.join(home, 'credentials.json'), `${JSON.stringify(credentials, null, 2)}\n`, { mode: 0o600 });
+  const helper = stack.runtime.legacyStateHelper;
+  if (!helper) {
+    throw new Error('e2e runtime has no legacyStateHelper; rerun the Playwright global setup to build tests/e2e/legacystate');
+  }
+  const result = spawnSync(helper, [home], {
+    input: JSON.stringify({
+      state: `${JSON.stringify(state, null, 2)}\n`,
+      credentials: `${JSON.stringify(credentials, null, 2)}\n`
+    }),
+    encoding: 'utf8',
+    timeout: 60_000,
+    maxBuffer: 16 * 1024 * 1024
+  });
+  if (result.error || result.status !== 0) {
+    const detail = redact(`${result.stdout ?? ''}${result.stderr ?? ''}`, stack);
+    throw new Error(`legacy-state fixture helper failed (${result.error?.message ?? `exit ${result.status}`}):\n${detail}`);
+  }
 
   // The release work directory with the mistral.json the deploy tool left
   // behind (carrying the deployment block). The resume path may read it.

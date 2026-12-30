@@ -213,6 +213,13 @@ export async function prepareRuntime() {
   const stubBinary = path.join(buildDir, info.stubName);
   run('go', ['build', '-trimpath', '-o', stubBinary, './tests/e2e/stubcmd']);
 
+  // Test-only fixture helper (tests/e2e/legacystate): materializes the
+  // synthetic legacy state home through the production state store so the
+  // fixture carries the installer's exact user-only permissions — on Windows
+  // a protected DACL, which Node's mode/chmod cannot express.
+  const legacyStateHelper = path.join(buildDir, info.goos === 'windows' ? 'legacy-state-fixture.exe' : 'legacy-state-fixture');
+  run('go', ['build', '-trimpath', '-o', legacyStateHelper, './tests/e2e/legacystate']);
+
   let release;
   const distOverride = process.env.E2E_RELEASE_DIR;
   if (distOverride) {
@@ -238,6 +245,7 @@ export async function prepareRuntime() {
   const runtime = {
     binary,
     stubBinary,
+    legacyStateHelper,
     version: release.version,
     asset: release.asset,
     releaseArchive: path.join(release.releaseDir, release.asset),
