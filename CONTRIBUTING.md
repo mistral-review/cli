@@ -1,0 +1,55 @@
+# Contributing
+
+Thanks for your interest in contributing to the Mistral Review CLI.
+
+## Workflow
+
+1. Fork the repository and create a branch from `main`.
+2. Make your change. Keep it focused: one concern per pull request.
+3. Run the checks below and make sure they pass.
+4. Open a pull request from your fork against `main`.
+
+By contributing, you agree that your contributions are distributed under
+the project's [Apache-2.0 license](LICENSE).
+
+## Development setup
+
+Prerequisites: Go 1.24 or newer (see [go.mod](go.mod)).
+
+```bash
+go build -o mistral-review ./cmd/mistral-review   # build the binary
+```
+
+## Checks to run before opening a PR
+
+```bash
+go test -race ./...   # full test suite — the same command the release workflow runs
+go vet ./...          # static checks
+```
+
+Tests live next to the code as `*_test.go` files and use simulated scopes:
+no real Mistral or GitHub account is required, and none may appear in
+tests or fixtures.
+
+## Commit messages
+
+Follow Conventional Commits: `<type>(<scope>): <description>` with a type
+such as `feat`, `fix`, `refactor`, `docs`, `test`, or `chore`.
+
+## Secrets and credentials
+
+- Never commit secrets. The CLI reads `MISTRAL_API_KEY` from the
+  environment at call time and never persists it; credentials live only in
+  `~/.mistral-review/credentials.json` (0600, directory 0700). Never copy
+  that file or its contents into the repo, tests, logs, issues, or PRs.
+- Read [docs/security.md](docs/security.md) before changing anything that
+  handles credentials, the local web assistant, or the GitHub callback flow.
+- Release plumbing (`.goreleaser.yaml`, `.github/workflows/release.yaml`)
+  is manual only: a maintainer must explicitly confirm publication from
+  `main` for an existing stable `vX.Y.Z` tag contained in `main`. Pushing a
+  tag does not publish automatically; never publish from a contribution
+  branch.
+
+## Code of conduct
+
+This project follows the [Code of Conduct](CODE_OF_CONDUCT.md).
