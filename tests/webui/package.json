@@ -1,0 +1,16 @@
+{
+  "name": "mistral-review-cli-webui-tests",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser checks for the embedded loopback web assistant (issues #6 and #10)",
+  "scripts": {
+    "check": "node browser-check.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  },
+  "engines": {
+    "node": ">=22.17"
+  }
+}

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Submission not accepted — Mistral Review</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
+  a:focus-visible, button:focus-visible { outline: 3px solid #005fcc; outline-offset: 2px; }
+  .card { border: 1px solid #ddd; border-radius: 8px; padding: 1.5rem; margin-top: 1rem; }
+  .actions { margin-top: 1.5rem; }
+  .actions a { display: inline-block; padding: 0.5rem 1rem; background: #005fcc; color: #fff; text-decoration: none; border-radius: 4px; }
+  .meta { color: #555; font-size: 0.9rem; margin-top: 2rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Submission not accepted</h1>
+<div class="card">
+{{if eq .Reason "bad_token"}}
+  <p><strong>This submission could not be verified.</strong></p>
+  <p>The security token was missing or incorrect. This can happen if the
+  page was open for a long time, or if the request did not come from the
+  setup assistant.</p>
+{{else if eq .Reason "bad_origin"}}
+  <p><strong>This submission came from an unexpected origin.</strong></p>
+  <p>For your protection, the setup assistant only accepts submissions from
+  its own page. Please use the assistant page directly.</p>
+{{else if eq .Reason "stale_prompt"}}
+  <p><strong>This form is no longer current.</strong></p>
+  <p>The step you tried to answer has already moved on. This can happen with
+  a double click, a second tab, or after using the browser back button. No
+  action was taken.</p>
+{{else if eq .Reason "no_prompt"}}
+  <p><strong>No step is waiting for input right now.</strong></p>
+  <p>The installer may have moved on, or the setup may have finished. No
+  action was taken.</p>
+{{else}}
+  <p><strong>The submission could not be processed.</strong></p>
+  <p>Please go back to the setup assistant and try again.</p>
+{{end}}
+  <p class="actions"><a href="/">Return to the setup assistant</a></p>
+</div>
+<p class="meta">Served locally by the Mistral Review installer on your
+loopback interface only ({{.BaseURL}}). No credential or personal data is
+displayed on this page.</p>
+</main>
+</body>
+</html>

@@ -74,8 +74,8 @@ func TestSecurityHeaders(t *testing.T) {
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Error("missing nosniff")
 	}
-	if resp.Header.Get("Referrer-Policy") != "no-referrer" {
-		t.Error("missing no-referrer")
+	if resp.Header.Get("Referrer-Policy") != "same-origin" {
+		t.Errorf("Referrer-Policy = %q, want same-origin", resp.Header.Get("Referrer-Policy"))
 	}
 }
 
@@ -88,12 +88,13 @@ func TestRespondRequiresTokenAndOrigin(t *testing.T) {
 		confirmResult <- ok
 	}()
 	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
 
 	noRedirect := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	post := func(token, origin string) *http.Response {
-		form := url.Values{"answer": {"yes"}}
+		form := url.Values{"answer": {"yes"}, "prompt_id": {promptID}}
 		if token != "" {
 			form.Set("token", token)
 		}
@@ -145,6 +146,7 @@ func TestAskFlowViaHTTP(t *testing.T) {
 		askResult <- v
 	}()
 	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
 
 	// The home page renders the prompt with its default value and a label.
 	resp, err := http.Get(s.URL() + "/")
@@ -154,13 +156,13 @@ func TestAskFlowViaHTTP(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	html := string(body)
-	for _, want := range []string{"Your name?", `value="default-name"`, `for="answer-value"`, "Abort setup"} {
+	for _, want := range []string{"Your name?", `value="default-name"`, `for="answer-value"`, "Abort setup", `name="prompt_id" value="` + promptID + `"`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("home page missing %q", want)
 		}
 	}
 
-	form := url.Values{"answer": {"yes"}, "value": {"octocat"}, "token": {s.Token()}}
+	form := url.Values{"answer": {"yes"}, "value": {"octocat"}, "token": {s.Token()}, "prompt_id": {promptID}}
 	resp, err = http.PostForm(s.URL()+"/api/respond", form)
 	if err != nil {
 		t.Fatal(err)
@@ -544,7 +546,7 @@ func TestAbortEndpoint(t *testing.T) {
 		t.Errorf("abort without token status = %d", resp.StatusCode)
 	}
 
-	// With token: triggers the abort handler.
+	// With token, no pending prompt: triggers the abort handler.
 	resp, err = http.PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
 	if err != nil {
 		t.Fatal(err)
@@ -557,6 +559,74 @@ func TestAbortEndpoint(t *testing.T) {
 	case <-aborted:
 	case <-time.After(2 * time.Second):
 		t.Fatal("abort handler not called")
+	}
+}
+
+// TestAbortWithPendingPromptRequiresMatchingPromptID proves that when a
+// prompt is pending, the abort form must present its identifier: a stale
+// abort (wrong or missing prompt_id) is refused without side effects, and
+// the correct one goes through.
+func TestAbortWithPendingPromptRequiresMatchingPromptID(t *testing.T) {
+	s := newTestServer(t)
+	aborted := make(chan struct{}, 1)
+	s.SetAbortFunc(func() { aborted <- struct{}{} })
+
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	// Abort with wrong prompt_id: refused, handler not called.
+	resp, err := http.PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}, "prompt_id": {"wrong-id"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("abort with wrong prompt_id status = %d, want 409", resp.StatusCode)
+	}
+	select {
+	case <-aborted:
+		t.Fatal("abort handler called despite wrong prompt_id")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Abort with missing prompt_id: refused, handler not called.
+	resp, err = http.PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("abort with missing prompt_id status = %d, want 409", resp.StatusCode)
+	}
+	select {
+	case <-aborted:
+		t.Fatal("abort handler called despite missing prompt_id")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// The pending prompt is still there (not consumed by the refused aborts).
+	if got := pendingPromptID(t, s); got != promptID {
+		t.Fatalf("pending prompt changed after refused aborts: got %q, want %q", got, promptID)
+	}
+
+	// Abort with the correct prompt_id: goes through.
+	resp, err = http.PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}, "prompt_id": {promptID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("abort with correct prompt_id status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abort handler not called with correct prompt_id")
 	}
 }
 
@@ -585,6 +655,7 @@ func TestManualPromptRendersInstructions(t *testing.T) {
 		})
 	}()
 	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
 	resp, err := http.Get(s.URL() + "/")
 	if err != nil {
 		t.Fatal(err)
@@ -592,13 +663,13 @@ func TestManualPromptRendersInstructions(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	html := string(body)
-	for _, want := range []string{"Do the thing", "step one", "step two", "https://example.com", "Done"} {
+	for _, want := range []string{"Do the thing", "step one", "step two", "https://example.com", "Done", `name="prompt_id" value="` + promptID + `"`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("manual page missing %q", want)
 		}
 	}
 	// Confirm it.
-	resp, err = http.PostForm(s.URL()+"/api/respond", url.Values{"answer": {"yes"}, "token": {s.Token()}})
+	resp, err = http.PostForm(s.URL()+"/api/respond", url.Values{"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {promptID}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,5 +698,369 @@ func waitForPending(t *testing.T, s *Server) {
 			t.Fatal("no pending prompt appeared")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// pendingPromptID returns the identifier of the currently pending prompt.
+func pendingPromptID(t *testing.T, s *Server) string {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pending == nil {
+		t.Fatal("no pending prompt")
+	}
+	return s.pending.id
+}
+
+// ---------------------------------------------------------------------------
+// Prompt-ID safety tests (issue #10)
+// ---------------------------------------------------------------------------
+
+// TestStalePromptIDRejected proves that a submission carrying a prompt
+// identifier that does not match the currently pending prompt is rejected
+// with a recovery page and does NOT consume the pending prompt: the
+// legitimate form can still be submitted afterwards.
+func TestStalePromptIDRejected(t *testing.T) {
+	s := newTestServer(t)
+	noRedirect := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	// Submit with a wrong (stale) prompt_id.
+	resp, err := noRedirect.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer":    {"yes"},
+		"token":     {s.Token()},
+		"prompt_id": {"stale-wrong-id"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("stale prompt_id status = %d, want 409", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "no longer current") {
+		t.Error("recovery page does not explain the stale form")
+	}
+
+	// The pending prompt must NOT have been consumed.
+	if got := pendingPromptID(t, s); got != promptID {
+		t.Fatalf("pending prompt consumed by stale submission: got %q, want %q", got, promptID)
+	}
+
+	// The legitimate submission still works.
+	resp, err = noRedirect.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer":    {"yes"},
+		"token":     {s.Token()},
+		"prompt_id": {promptID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Errorf("legitimate submit status = %d, want 303", resp.StatusCode)
+	}
+	select {
+	case ok := <-confirmResult:
+		if !ok {
+			t.Error("confirm should be true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirm never answered")
+	}
+}
+
+// TestRepeatedSubmissionRejected proves that a double-click (the same form
+// submitted twice) is rejected the second time: the first submission consumes
+// the prompt, the second finds no pending prompt and is refused.
+func TestRepeatedSubmissionRejected(t *testing.T) {
+	s := newTestServer(t)
+	noRedirect := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	form := url.Values{"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {promptID}}
+
+	// First submission: accepted.
+	resp, err := noRedirect.PostForm(s.URL()+"/api/respond", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("first submit status = %d, want 303", resp.StatusCode)
+	}
+	select {
+	case <-confirmResult:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirm never answered")
+	}
+
+	// Second submission (double-click): rejected, no pending prompt.
+	resp, err = noRedirect.PostForm(s.URL()+"/api/respond", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("repeated submit status = %d, want 409", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "No step is waiting") {
+		t.Error("recovery page does not explain that no step is pending")
+	}
+}
+
+// TestOutOfOrderSubmissionRejected proves that a form rendered for prompt A
+// cannot advance prompt B: after prompt A is answered and prompt B becomes
+// pending, a late submission with A's identifier is rejected without
+// consuming B.
+func TestOutOfOrderSubmissionRejected(t *testing.T) {
+	s := newTestServer(t)
+
+	// First prompt.
+	firstResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "First?")
+		firstResult <- ok
+	}()
+	waitForPending(t, s)
+	firstID := pendingPromptID(t, s)
+
+	// Answer the first prompt.
+	resp, err := http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {firstID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	select {
+	case <-firstResult:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first confirm never answered")
+	}
+
+	// Second prompt becomes pending.
+	secondResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Second?")
+		secondResult <- ok
+	}()
+	waitForPending(t, s)
+	secondID := pendingPromptID(t, s)
+	if secondID == firstID {
+		t.Fatal("prompt IDs must be unique per prompt instance")
+	}
+
+	// Late submission with the FIRST prompt's id: rejected, second not consumed.
+	resp, err = http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {firstID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("out-of-order submit status = %d, want 409", resp.StatusCode)
+	}
+	if got := pendingPromptID(t, s); got != secondID {
+		t.Fatalf("second prompt consumed by out-of-order submission: got %q, want %q", got, secondID)
+	}
+
+	// The second prompt can still be answered correctly.
+	resp, err = http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {secondID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	select {
+	case ok := <-secondResult:
+		if !ok {
+			t.Error("second confirm should be true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second confirm never answered")
+	}
+}
+
+// TestMissingPromptIDRejected proves that a submission without a prompt_id
+// is rejected even when a prompt is pending: the identifier is mandatory.
+func TestMissingPromptIDRejected(t *testing.T) {
+	s := newTestServer(t)
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	// Submit without prompt_id.
+	resp, err := http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"yes"}, "token": {s.Token()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("missing prompt_id status = %d, want 409", resp.StatusCode)
+	}
+
+	// The pending prompt must NOT have been consumed.
+	if got := pendingPromptID(t, s); got != promptID {
+		t.Fatalf("pending prompt consumed by missing-id submission: got %q, want %q", got, promptID)
+	}
+
+	// Clean up: answer the prompt so the goroutine does not leak.
+	http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"no"}, "token": {s.Token()}, "prompt_id": {promptID},
+	})
+	select {
+	case <-confirmResult:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestRecoveryPageRendersForEachReason proves the recovery page renders a
+// usable, non-sensitive message for each refusal reason and never echoes
+// tokens, credentials or submitted values.
+func TestRecoveryPageRendersForEachReason(t *testing.T) {
+	s := newTestServer(t)
+	secretToken := s.Token()
+
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	cases := []struct {
+		name       string
+		form       url.Values
+		wantStatus int
+		wantText   string
+	}{
+		{
+			name:       "bad token",
+			form:       url.Values{"answer": {"yes"}, "token": {"wrong"}, "prompt_id": {promptID}},
+			wantStatus: http.StatusForbidden,
+			wantText:   "could not be verified",
+		},
+		{
+			name:       "stale prompt",
+			form:       url.Values{"answer": {"yes"}, "token": {secretToken}, "prompt_id": {"stale"}},
+			wantStatus: http.StatusConflict,
+			wantText:   "no longer current",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := http.PostForm(s.URL()+"/api/respond", tc.form)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Errorf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			html := string(body)
+			if !strings.Contains(html, tc.wantText) {
+				t.Errorf("recovery page missing %q", tc.wantText)
+			}
+			if !strings.Contains(html, "Return to the setup assistant") {
+				t.Error("recovery page missing link back to the assistant")
+			}
+			// Never echo the token or submitted values.
+			if strings.Contains(html, secretToken) {
+				t.Error("recovery page leaks the session token")
+			}
+			if strings.Contains(html, "stale") && tc.name == "bad token" {
+				t.Error("recovery page echoes submitted prompt_id")
+			}
+		})
+	}
+
+	// Clean up the pending prompt.
+	http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"no"}, "token": {secretToken}, "prompt_id": {promptID},
+	})
+	select {
+	case <-confirmResult:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestAllFormsCarryPromptID proves that every form rendered on the home page
+// (manual, confirm, ask, abort) carries the pending prompt's identifier when
+// a prompt is pending, and that the abort form omits it when none is pending.
+func TestAllFormsCarryPromptID(t *testing.T) {
+	s := newTestServer(t)
+
+	// No pending prompt: abort form must NOT carry a prompt_id.
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html := string(body)
+	if strings.Contains(html, `name="prompt_id"`) {
+		t.Error("abort form carries prompt_id when no prompt is pending")
+	}
+
+	// With a pending confirm prompt: all forms must carry the prompt_id.
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	resp, err = http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html = string(body)
+
+	// Count occurrences: confirm form + abort form = at least 2.
+	count := strings.Count(html, `name="prompt_id" value="`+promptID+`"`)
+	if count < 2 {
+		t.Errorf("prompt_id %q appears %d times, want at least 2 (respond form + abort form)", promptID, count)
+	}
+
+	// Clean up.
+	http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"no"}, "token": {s.Token()}, "prompt_id": {promptID},
+	})
+	select {
+	case <-confirmResult:
+	case <-time.After(2 * time.Second):
 	}
 }

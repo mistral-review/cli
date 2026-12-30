@@ -8,10 +8,16 @@
 //   - every state-changing request requires the per-session random token
 //     (256 bits) and, when present, an Origin header matching the server
 //     origin (CSRF protection);
+//   - every rendered prompt carries a unique random identifier; form
+//     submissions must present the identifier of the currently pending
+//     prompt, so stale, repeated or out-of-order submissions (double
+//     clicks, multiple tabs, reload/back) never advance a different
+//     confirmation. The abort form carries the same identifier when a
+//     prompt is pending;
 //   - the GitHub manifest callback state is random, single-use, expiring
 //     after one hour and compared in constant time;
-//   - strict CSP (no scripts, no external resources), nosniff, no-referrer,
-//     frame-ancestors 'none';
+//   - strict CSP (no scripts, no external resources), nosniff,
+//     same-origin referrer policy, frame-ancestors 'none';
 //   - no credential value is ever rendered into a page: the assistant only
 //     talks to the loopback server, and the engine talks directly to
 //     api.github.com / api.mistral.ai. Credentials are never transmitted to
@@ -58,6 +64,12 @@ const (
 
 // prompt is one blocking interaction request from the engine.
 type prompt struct {
+	// id uniquely identifies this prompt instance. It is rendered into the
+	// form as a hidden field and validated on submission: a form that
+	// presents a different id than the currently pending prompt is stale
+	// (double click, another tab, reload/back) and is rejected without
+	// consuming the pending prompt.
+	id           string
 	kind         string // "confirm", "ask", "manual"
 	message      string
 	defaultValue string
@@ -69,6 +81,18 @@ type promptReply struct {
 	confirmed bool
 	value     string
 }
+
+// recoveryReason identifies why a submission was refused, for the recovery
+// page. It never carries user input or sensitive values.
+type recoveryReason string
+
+const (
+	recoveryBadToken   recoveryReason = "bad_token"
+	recoveryBadOrigin  recoveryReason = "bad_origin"
+	recoveryStalePrompt recoveryReason = "stale_prompt"
+	recoveryNoPrompt   recoveryReason = "no_prompt"
+	recoveryBadForm    recoveryReason = "bad_form"
+)
 
 type manifestEntry struct {
 	value     string
@@ -259,6 +283,14 @@ func (s *Server) Fail(ctx context.Context, err error) {
 }
 
 func (s *Server) ask(ctx context.Context, p *prompt) (promptReply, error) {
+	// Generate a unique identifier for this prompt instance. Rendered into
+	// the form as a hidden field, it lets the server distinguish the current
+	// prompt from stale forms (double clicks, other tabs, reload/back).
+	idBuf := make([]byte, 16)
+	if _, err := rand.Read(idBuf); err != nil {
+		return promptReply{}, fmt.Errorf("webui: generate prompt id: %w", err)
+	}
+	p.id = hex.EncodeToString(idBuf)
 	s.mu.Lock()
 	if s.pending != nil {
 		s.mu.Unlock()
@@ -390,7 +422,12 @@ func (s *Server) secure(next http.Handler) http.Handler {
 		}
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+		// same-origin (not no-referrer): a native form POST from the assistant
+		// page to itself must carry a matching Origin header. Under no-referrer
+		// some browsers send "Origin: null" on form submissions, which the CSRF
+		// check rightly rejects — locking out legitimate users. same-origin
+		// still prevents any referrer leakage to third-party sites.
+		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Frame-Options", "DENY")
 		next.ServeHTTP(w, r)
 	})
@@ -405,6 +442,7 @@ type homeData struct {
 }
 
 type pendingView struct {
+	ID           string
 	Kind         string
 	Message      string
 	DefaultValue string
@@ -426,7 +464,13 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		data.Steps = s.statusFunc()
 	}
 	if s.pending != nil {
-		pv := &pendingView{Kind: s.pending.kind, Message: s.pending.message, DefaultValue: s.pending.defaultValue, Manual: s.pending.manual}
+		pv := &pendingView{
+			ID:           s.pending.id,
+			Kind:         s.pending.kind,
+			Message:      s.pending.message,
+			DefaultValue: s.pending.defaultValue,
+			Manual:       s.pending.manual,
+		}
 		data.Pending = pv
 	}
 	s.mu.Unlock()
@@ -445,49 +489,87 @@ func (s *Server) handleRespond(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.validActionRequest(r) {
-		http.Error(w, "forbidden: invalid origin or token", http.StatusForbidden)
+	if reason := s.actionRequestFailure(r); reason != "" {
+		s.renderRecovery(w, reason)
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+		s.renderRecovery(w, recoveryBadForm)
 		return
 	}
+	promptID := r.Form.Get("prompt_id")
 	answer := r.Form.Get("answer")
 	value := r.Form.Get("value")
 	s.mu.Lock()
 	p := s.pending
-	if p != nil {
-		s.pending = nil
-	}
-	s.mu.Unlock()
-	if p == nil {
-		http.Error(w, "no pending prompt", http.StatusConflict)
+	switch {
+	case p == nil:
+		// No prompt is pending: nothing to consume, nothing to advance.
+		s.mu.Unlock()
+		s.renderRecovery(w, recoveryNoPrompt)
 		return
+	case subtle.ConstantTimeCompare([]byte(promptID), []byte(p.id)) != 1:
+		// Stale, repeated or out-of-order submission: the form presents a
+		// prompt identifier that does not match the currently pending prompt
+		// (double click, another tab, reload/back). Reject without consuming
+		// the pending prompt so the legitimate form can still be submitted.
+		s.mu.Unlock()
+		s.renderRecovery(w, recoveryStalePrompt)
+		return
+	default:
+		// Valid submission for the currently pending prompt: consume it.
+		s.pending = nil
+		s.mu.Unlock()
 	}
 	p.reply <- promptReply{confirmed: answer == "yes", value: value}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// validActionRequest enforces the session token and the Origin header on
-// state-changing requests.
-func (s *Server) validActionRequest(r *http.Request) bool {
+// actionRequestFailure returns the reason a state-changing request is
+// refused, or "" when it is valid. It enforces the session token and the
+// Origin header.
+func (s *Server) actionRequestFailure(r *http.Request) recoveryReason {
 	token := r.Header.Get("X-Mistral-Review-Token")
 	if token == "" {
 		token = r.FormValue("token")
 	}
 	if subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) != 1 {
-		return false
+		return recoveryBadToken
 	}
 	if origin := r.Header.Get("Origin"); origin != "" && origin != s.baseURL {
-		return false
+		return recoveryBadOrigin
 	}
-	return true
+	return ""
+}
+
+// renderRecovery serves a usable, non-sensitive recovery page after a
+// refused submission. It never echoes tokens, credentials, submitted values
+// or sensitive headers — only a fixed reason string and a link back to the
+// current setup step.
+func (s *Server) renderRecovery(w http.ResponseWriter, reason recoveryReason) {
+	status := http.StatusForbidden
+	if reason == recoveryStalePrompt || reason == recoveryNoPrompt {
+		status = http.StatusConflict
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	data := struct {
+		BaseURL string
+		Reason  string
+	}{
+		BaseURL: s.baseURL,
+		Reason:  string(reason),
+	}
+	if err := s.templates.ExecuteTemplate(w, "recovery.html", data); err != nil {
+		http.Error(w, "template error", http.StatusInternalServerError)
+	}
 }
 
 // handleAbort implements the explicit refusal path: the user aborts the
 // running setup from the assistant page. The engine context is cancelled and
-// the current step remains resumable.
+// the current step remains resumable. When a prompt is pending, the form must
+// present its identifier: an abort submitted from a stale page (double click,
+// another tab, reload/back) is refused without side effects.
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/abort" {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -497,11 +579,23 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.validActionRequest(r) {
-		http.Error(w, "forbidden: invalid origin or token", http.StatusForbidden)
+	if reason := s.actionRequestFailure(r); reason != "" {
+		s.renderRecovery(w, reason)
 		return
 	}
+	if err := r.ParseForm(); err != nil {
+		s.renderRecovery(w, recoveryBadForm)
+		return
+	}
+	promptID := r.Form.Get("prompt_id")
 	s.mu.Lock()
+	if s.pending != nil && subtle.ConstantTimeCompare([]byte(promptID), []byte(s.pending.id)) != 1 {
+		// Stale abort: the page this form was rendered from no longer
+		// reflects the current prompt. Refuse without side effects.
+		s.mu.Unlock()
+		s.renderRecovery(w, recoveryStalePrompt)
+		return
+	}
 	f := s.abortFunc
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

@@ -57,18 +57,21 @@ installer talks directly to api.github.com and api.mistral.ai from your machine.
     {{end}}
     <form method="post" action="/api/respond">
       <input type="hidden" name="token" value="{{$.Token}}">
+      <input type="hidden" name="prompt_id" value="{{.Pending.ID}}">
       <button type="submit" name="answer" value="yes">{{.Pending.Manual.ConfirmLabel}}</button>
     </form>
   {{else if eq .Pending.Kind "confirm"}}
     <p>{{.Pending.Message}}</p>
     <form method="post" action="/api/respond">
       <input type="hidden" name="token" value="{{$.Token}}">
+      <input type="hidden" name="prompt_id" value="{{.Pending.ID}}">
       <button type="submit" name="answer" value="yes">Confirm</button>
       <button type="submit" name="answer" value="no">Refuse</button>
     </form>
   {{else}}
     <form method="post" action="/api/respond">
       <input type="hidden" name="token" value="{{$.Token}}">
+      <input type="hidden" name="prompt_id" value="{{.Pending.ID}}">
       <p><label for="answer-value">{{.Pending.Message}}</label></p>
       <input id="answer-value" name="value" type="text" value="{{.Pending.DefaultValue}}">
       <button type="submit" name="answer" value="yes">Submit</button>
@@ -96,6 +99,7 @@ installer talks directly to api.github.com and api.mistral.ai from your machine.
   rerun <code>mistral-review setup</code> and completed steps are skipped.</p>
   <form method="post" action="/api/abort">
     <input type="hidden" name="token" value="{{.Token}}">
+    {{if .Pending}}<input type="hidden" name="prompt_id" value="{{.Pending.ID}}">{{end}}
     <button type="submit">Abort setup</button>
   </form>
 </section>
