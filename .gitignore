@@ -1,0 +1,12 @@
+# Binaries and build output
+/bin/
+/dist/
+*.test
+*.out
+
+# Local installer state must never be committed (default location is the
+# user home, but keep the guard for local runs inside the repo).
+.mistral-review/
+
+# OS noise
+.DS_Store

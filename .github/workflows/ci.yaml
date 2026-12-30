@@ -1,0 +1,87 @@
+# Read-only CI for mistral-review/cli.
+#
+# Security model:
+#   - triggers on pull_request (NOT pull_request_target): the GITHUB_TOKEN is
+#     read-only and no secrets are exposed, so pull-request code runs without
+#     any privilege;
+#   - top-level permissions: contents: read only;
+#   - every action is pinned to a full-length commit SHA (see the table in
+#     docs/distribution.md);
+#   - the release workflow is separate and manual-only; nothing here can
+#     publish.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    # Check name uses matrix.os (stable identifier) so the 6 required branch
+    # protection check names never change. The actual runner is matrix.runner.
+    #
+    # Why macOS is decoupled: `macos-latest` now points to the arm64 (Apple
+    # Silicon) image, and GitHub-hosted arm64 macOS runners have repeatedly
+    # failed to allocate (capacity errors, including on rerun). We pin the
+    # actual runner to `macos-26-intel` (standard GitHub-hosted Intel x64,
+    # macOS 26 Tahoe) which has normal capacity, while the check name stays
+    # `go (macos-latest)`.
+    # See: https://github.com/actions/runner-images (available labels table).
+    name: go (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          - os: macos-latest
+            # Actual runner: macos-26-intel (Intel x64, standard hosted).
+            runner: macos-26-intel
+          - os: windows-latest
+            runner: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      # -race needs CGO; all three hosted runner images ship a C toolchain.
+      - name: Test with the race detector
+        run: go test -race ./...
+
+  install-sh:
+    # Same decoupling as the go job: check name stays `install.sh (macos-latest)`
+    # (matrix.os) while the actual macOS runner is `macos-26-intel` (matrix.runner)
+    # to avoid arm64 hosted-runner capacity failures. See the go job comment.
+    name: install.sh (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            runner: ubuntu-latest
+          - os: macos-latest
+            # Actual runner: macos-26-intel (Intel x64, standard hosted).
+            runner: macos-26-intel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Installer tests against local fixtures (syntax, shellcheck, checksum failures; no network, no real releases)
+        run: sh tests/install/run.sh
+
+  install-ps1:
+    name: install.ps1 (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Installer tests against local fixtures (no network, no real releases)
+        shell: pwsh
+        run: pwsh -NoProfile -File ./tests/install/run.ps1

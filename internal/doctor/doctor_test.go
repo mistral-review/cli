@@ -1,0 +1,262 @@
+package doctor
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mistral-review/cli/internal/github"
+	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/state"
+)
+
+type fakeRunner struct{}
+
+func (fakeRunner) LookPath(file string) (string, error) { return "/bin/" + file, nil }
+func (fakeRunner) Output(name string, args ...string) (string, error) {
+	key := name + " " + strings.Join(args, " ")
+	switch key {
+	case "gh auth status":
+		return "github.com\n  ✓ Logged in to github.com account octocat\n", nil
+	case "mistral whoami --json":
+		return `{"signedIn":true,"expired":false,"apiKeySet":true}`, nil
+	default:
+		return "version 1.0", nil
+	}
+}
+
+// methodRecorder records every request method received.
+type methodRecorder struct {
+	mu      sync.Mutex
+	methods []string
+}
+
+func (m *methodRecorder) wrap(handler http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		m.mu.Lock()
+		m.methods = append(m.methods, r.Method+" "+r.URL.Path)
+		m.mu.Unlock()
+		handler(w, r)
+	}
+}
+
+func (m *methodRecorder) all() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.methods...)
+}
+
+func setupDoctorFixture(t *testing.T, hookURL string) (*state.Store, *methodRecorder, *methodRecorder, string, string) {
+	t.Helper()
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+	dir := t.TempDir()
+	store := state.NewStore(filepath.Join(dir, "home"))
+
+	// Real PEM so JWT signing works.
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	const webhookSecret = "super-secret-webhook-value"
+	const clientSecret = "super-secret-client-value"
+
+	// Work dir with mistral.json + a stored archive.
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "mistral.json"), []byte(`{"kind":"app"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archiveData := []byte("fake-archive")
+	archivePath := filepath.Join(dir, "archive.tar.gz")
+	if err := os.WriteFile(archivePath, archiveData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(archiveData)
+
+	st := state.NewState(time.Now())
+	st.Resources = state.Resources{
+		ReleaseVersion: "0.1.0",
+		ReleaseSHA256:  hex.EncodeToString(sum[:]),
+		ArchivePath:    archivePath,
+		WorkDir:        workDir,
+		GitHubAppID:    42,
+		GitHubAppSlug:  "my-app",
+		BotLogin:       "my-app[bot]",
+		DeploymentName: "mistral-review-worker",
+		WebhookID:      "wh-1",
+		WebhookURL:     "https://hooks.mistral.example/wh-1",
+		TriggerID:      "tr-1",
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentials(&state.Credentials{
+		GitHubAppID:   42,
+		GitHubAppSlug: "my-app",
+		ClientID:      "cid",
+		ClientSecret:  clientSecret,
+		WebhookSecret: webhookSecret,
+		PEM:           string(pemPEM),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ghRec := &methodRecorder{}
+	ghMux := http.NewServeMux()
+	ghMux.HandleFunc("/app/hook/config", ghRec.wrap(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"url": %q, "content_type": "json"}`, hookURL)
+	}))
+	ghMux.HandleFunc("/app/installations", ghRec.wrap(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"id": 7, "account": {"login": "octocat"}}]`)
+	}))
+	ghSrv := httptest.NewServer(ghMux)
+	t.Cleanup(ghSrv.Close)
+
+	iRec := &methodRecorder{}
+	iMux := http.NewServeMux()
+	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", iRec.wrap(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "GITHUB_APP_ID", "reference": "secret:workspace:x"}]}}`)
+	}))
+	iMux.HandleFunc("/v1/triggers/tr-1/events", iRec.wrap(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"id": "ev-1", "status": "completed", "created_at": "2025-01-01T00:00:00Z"}]`)
+	}))
+	iSrv := httptest.NewServer(iMux)
+	t.Cleanup(iSrv.Close)
+
+	ghClient := github.NewClient()
+	ghClient.APIBase = ghSrv.URL
+	ghClient.HTTP = ghSrv.Client()
+	iClient := mistralapi.NewClient("test-key")
+	iClient.BaseURL = iSrv.URL
+	iClient.HTTP = iSrv.Client()
+
+	// Stash clients in the recorder struct via closure trick: return them through
+	// package-level test helper instead.
+	lastGHSrv = ghSrv
+	lastISrv = iSrv
+	return store, ghRec, iRec, webhookSecret, clientSecret
+}
+
+var lastGHSrv, lastISrv *httptest.Server
+
+func runDoctorWithFixture(t *testing.T, store *state.Store) *Report {
+	t.Helper()
+	ghClient := github.NewClient()
+	ghClient.APIBase = lastGHSrv.URL
+	ghClient.HTTP = lastGHSrv.Client()
+	iClient := mistralapi.NewClient("test-key")
+	iClient.BaseURL = lastISrv.URL
+	iClient.HTTP = lastISrv.Client()
+	return Run(context.Background(), Deps{
+		Store:   store,
+		Runner:  fakeRunner{},
+		GitHub:  ghClient,
+		Mistral: iClient,
+	})
+}
+
+func TestDoctorReadOnlyAndHealthy(t *testing.T) {
+	store, ghRec, iRec, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	report := runDoctorWithFixture(t, store)
+
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+
+	if !report.OK() {
+		t.Errorf("expected healthy report, got:\n%s", out)
+	}
+	credentialsOK := false
+	for _, check := range report.Checks {
+		if check.Name == "credentials" && check.Status == StatusOK {
+			credentialsOK = true
+		}
+	}
+	if !credentialsOK {
+		t.Errorf("expected user-only credentials permissions to pass, got:\n%s", out)
+	}
+	// Every remote call must be a GET: doctor modifies nothing.
+	for _, rec := range []struct {
+		name string
+		rec  *methodRecorder
+	}{{"github", ghRec}, {"mistral", iRec}} {
+		for _, m := range rec.rec.all() {
+			if !strings.HasPrefix(m, "GET ") {
+				t.Errorf("%s received a non-GET request: %s", rec.name, m)
+			}
+		}
+	}
+	for _, want := range []string{"local state", "credentials", "tools", "mistral auth", "release archive", "worker deployment", "webhook", "trigger", "github webhook config", "github installation"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("report missing check %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestDoctorDetectsWebhookURLMismatch(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://other.example/hook")
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	if !strings.Contains(buf.String(), "webhook URL mismatch") {
+		t.Errorf("expected mismatch detection:\n%s", buf.String())
+	}
+	if report.OK() {
+		t.Error("report should not be OK on mismatch")
+	}
+}
+
+func TestDoctorRedactsSecrets(t *testing.T) {
+	store, _, _, webhookSecret, clientSecret := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	for _, secret := range []string{webhookSecret, clientSecret, "PRIVATE KEY", "test-key"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("report leaks %q", secret)
+		}
+	}
+}
+
+func TestDoctorMissingState(t *testing.T) {
+	store := state.NewStore(t.TempDir())
+	report := Run(context.Background(), Deps{Store: store, Runner: fakeRunner{}})
+	var buf bytes.Buffer
+	report.Write(&buf)
+	if !strings.Contains(buf.String(), "FAIL") || !strings.Contains(buf.String(), "local state") {
+		t.Errorf("expected local state failure:\n%s", buf.String())
+	}
+}
+
+func TestDoctorCorruptedArchive(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	// Corrupt the archive after fixture creation.
+	st, _ := store.Load()
+	if err := os.WriteFile(st.Resources.ArchivePath, []byte("tampered"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	if !strings.Contains(buf.String(), "SHA256 mismatch") {
+		t.Errorf("expected archive corruption detection:\n%s", buf.String())
+	}
+}

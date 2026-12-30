@@ -1,0 +1,375 @@
+package release
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// buildTarGz builds an in-memory tar.gz from name->content entries.
+func buildTarGz(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		if strings.HasSuffix(name, "/") {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o700}); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(content))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+const goodManifest = `{
+  "schemaVersion": 4,
+  "kind": "app",
+  "name": "mistral-review",
+  "modules": [{"type": "app", "name": "worker", "path": "apps/worker"}]
+}`
+
+const personalManifest = `{
+  "schemaVersion": 4,
+  "kind": "app",
+  "name": "mistral-review",
+  "deployment": {"organizationId": "org-123", "workspaceId": "ws-456", "workflow": "mistral-review-worker"},
+  "modules": [{"type": "app", "name": "worker", "path": "apps/worker"}]
+}`
+
+// fakeReleaseServer serves checksums.txt and the archive for v0.1.0.
+func fakeReleaseServer(t *testing.T, archive []byte, checksumsOverride string) *httptest.Server {
+	t.Helper()
+	sum := sha256.Sum256(archive)
+	checksums := checksumsOverride
+	if checksums == "" {
+		checksums = fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), AssetName("0.1.0"))
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v0.1.0/"+ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, checksums)
+	})
+	mux.HandleFunc("/v0.1.0/"+AssetName("0.1.0"), func(w http.ResponseWriter, r *http.Request) {
+		w.Write(archive)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestFetchHappyPath(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":        goodManifest,
+		"apps/worker/":        "",
+		"apps/worker/main.py": "print('worker')",
+		".env.example":        "TRIGGER_EVENTS=\n",
+	})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	art, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if art.Version != "0.1.0" || art.Tag != "v0.1.0" {
+		t.Errorf("bad artifact version/tag: %+v", art)
+	}
+	if art.Manifest.Name != "mistral-review" {
+		t.Errorf("manifest name = %q", art.Manifest.Name)
+	}
+	if _, err := os.Stat(filepath.Join(art.WorkDir, "mistral.json")); err != nil {
+		t.Errorf("mistral.json not extracted at root: %v", err)
+	}
+	if len(art.SHA256) != 64 {
+		t.Errorf("bad sha256: %q", art.SHA256)
+	}
+}
+
+func TestFetchRejectsBadVersion(t *testing.T) {
+	f := Fetcher{BaseURL: "http://example.invalid", HTTP: http.DefaultClient}
+	for _, v := range []string{"0.1", "v0.1.0", "0.1.0-beta", "latest", ""} {
+		if _, err := f.Fetch(context.Background(), v, t.TempDir()); err == nil {
+			t.Errorf("version %q should be rejected", v)
+		}
+	}
+}
+
+func TestFetchChecksumMismatch(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest})
+	srv := fakeReleaseServer(t, archive, strings.Repeat("0", 64)+"  "+AssetName("0.1.0")+"\n")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") {
+		t.Fatalf("expected checksum mismatch, got %v", err)
+	}
+}
+
+func TestFetchMissingChecksumEntry(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest})
+	srv := fakeReleaseServer(t, archive, fmt.Sprintf("%s  other-file.tar.gz\n", strings.Repeat("a", 64)))
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "no entry") {
+		t.Fatalf("expected missing entry error, got %v", err)
+	}
+}
+
+func TestFetchMissingManifestAtRoot(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{"sub/dir/mistral.json": goodManifest})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "archive root") {
+		t.Fatalf("expected root manifest error, got %v", err)
+	}
+}
+
+func TestFetchRefusesPersonalTarget(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{"mistral.json": personalManifest})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	if _, err := f.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "deployment") {
+		t.Fatalf("expected deployment key refusal, got %v", err)
+	}
+}
+
+// TestFetchRefusesAnyDeploymentKey proves the refusal keys on the PRESENCE
+// of the "deployment" key, not on its content: empty, null or partial blocks
+// are all refused in a distributed archive.
+func TestFetchRefusesAnyDeploymentKey(t *testing.T) {
+	for name, manifest := range map[string]string{
+		"empty object": `{"schemaVersion":4,"kind":"app","name":"mistral-review","deployment":{},"modules":[]}`,
+		"null":         `{"schemaVersion":4,"kind":"app","name":"mistral-review","deployment":null,"modules":[]}`,
+		"partial":      `{"schemaVersion":4,"kind":"app","name":"mistral-review","deployment":{"organizationId":"org-1"},"modules":[]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			archive := buildTarGz(t, map[string]string{"mistral.json": manifest})
+			srv := fakeReleaseServer(t, archive, "")
+			f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+			if _, err := f.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "deployment") {
+				t.Fatalf("expected deployment key refusal for %s, got %v", name, err)
+			}
+		})
+	}
+}
+
+func TestFetchRefusesCredentialFiles(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"env file":    {"mistral.json": goodManifest, ".env": "GITHUB_APP_ID=1"},
+		"pem file":    {"mistral.json": goodManifest, "keys/app.pem": "-----BEGIN"},
+		"setup dir":   {"mistral.json": goodManifest, ".setup/answers.json": "{}"},
+		"credentials": {"mistral.json": goodManifest, "config/credentials.json": "{}"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			archive := buildTarGz(t, files)
+			srv := fakeReleaseServer(t, archive, "")
+			f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+			_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+			if err == nil || !strings.Contains(err.Error(), "forbidden credential-like file") {
+				t.Fatalf("expected credential file refusal, got %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchRefusesPathTraversal(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest, "../evil.txt": "pwned"})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	dest := t.TempDir()
+	_, err := f.Fetch(context.Background(), "0.1.0", dest)
+	if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+		t.Fatalf("expected unsafe path refusal, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "evil.txt")); statErr == nil {
+		t.Error("path traversal file was written")
+	}
+}
+
+func TestFetchRefusesSymlinks(t *testing.T) {
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	_ = tw.WriteHeader(&tar.Header{Name: "mistral.json", Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(goodManifest))})
+	_, _ = tw.Write([]byte(goodManifest))
+	_ = tw.WriteHeader(&tar.Header{Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd"})
+	_ = tw.Close()
+	_ = gz.Close()
+	srv := fakeReleaseServer(t, buf.Bytes(), "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "unsupported entry type") {
+		t.Fatalf("expected symlink refusal, got %v", err)
+	}
+}
+
+func TestFetchServerError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	if _, err := f.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil {
+		t.Fatal("expected error for failing server")
+	}
+}
+
+func TestVerifyArchive(t *testing.T) {
+	dir := t.TempDir()
+	data := []byte("archive-content")
+	path := filepath.Join(dir, "a.tar.gz")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(data)
+	if err := VerifyArchive(path, hex.EncodeToString(sum[:])); err != nil {
+		t.Errorf("verify should pass: %v", err)
+	}
+	if err := VerifyArchive(path, strings.Repeat("0", 64)); err == nil {
+		t.Error("verify should fail on mismatch")
+	}
+}
+
+func TestParseChecksumsFormats(t *testing.T) {
+	text := "# comment\n" +
+		"aaaa...  file.tar.gz\n" +
+		strings.Repeat("b", 64) + " *binary.tar.gz\n" +
+		"not-a-checksum line\n" +
+		"\n"
+	got := parseChecksums(text)
+	if _, ok := got["binary.tar.gz"]; !ok {
+		t.Errorf("binary mode entry not parsed: %v", got)
+	}
+	if len(got) != 1 {
+		t.Errorf("expected exactly 1 valid entry, got %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Deployment block helpers (update path)
+// ---------------------------------------------------------------------------
+
+const blockManifest = `{
+  "schemaVersion": 4,
+  "kind": "app",
+  "name": "mistral-review",
+  "modules": [{"type": "app", "name": "worker", "path": "apps/worker"}],
+  "deployment": {"organizationId": "org-123", "workspaceId": "ws-456", "workflow": "mistral-review-worker", "unknownField": {"nested": true}}
+}`
+
+func TestReadDeploymentBlock(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(blockManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	block, err := ReadDeploymentBlock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(block) == 0 {
+		t.Fatal("expected a block")
+	}
+	// The complete block is preserved, unknown fields included.
+	if !strings.Contains(string(block), "unknownField") {
+		t.Errorf("unknown field lost: %s", block)
+	}
+	if err := ValidateDeploymentBlock(block); err != nil {
+		t.Errorf("block should validate: %v", err)
+	}
+
+	// No deployment key -> (nil, nil).
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(goodManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	block, err = ReadDeploymentBlock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if block != nil {
+		t.Errorf("expected nil block, got %s", block)
+	}
+}
+
+func TestValidateDeploymentBlockRefusesIncoherent(t *testing.T) {
+	for name, block := range map[string]string{
+		"empty":      ``,
+		"not object": `"just a string"`,
+		"no org":     `{"workspaceId": "ws-1"}`,
+		"no ws":      `{"organizationId": "org-1"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := ValidateDeploymentBlock(json.RawMessage(block)); err == nil {
+				t.Errorf("block %q should be refused", name)
+			}
+		})
+	}
+}
+
+func TestReinjectDeploymentBlock(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ManifestFile), []byte(goodManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	block := json.RawMessage(`{"organizationId":"org-123","workspaceId":"ws-456","workflow":"w","unknownField":{"nested":true}}`)
+	if err := ReinjectDeploymentBlock(dir, block); err != nil {
+		t.Fatalf("reinject: %v", err)
+	}
+	// The block reads back JSON-equal, unknown fields included.
+	back, err := ReadDeploymentBlock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !jsonEqual(back, block) {
+		t.Errorf("round-trip mismatch: %s vs %s", back, block)
+	}
+	// Every other field survived untouched.
+	data, err := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"schemaVersion", "kind", "name", "modules"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("key %q lost during reinjection", key)
+		}
+	}
+	// Idempotent: reinjecting the same block again is a no-op.
+	if err := ReinjectDeploymentBlock(dir, block); err != nil {
+		t.Errorf("idempotent reinject should succeed: %v", err)
+	}
+	// A DIFFERENT block is refused (incoherent target).
+	other := json.RawMessage(`{"organizationId":"org-999","workspaceId":"ws-999"}`)
+	if err := ReinjectDeploymentBlock(dir, other); err == nil || !strings.Contains(err.Error(), "DIFFERENT") {
+		t.Errorf("expected different-block refusal, got %v", err)
+	}
+	// An incoherent block is refused before touching the file.
+	if err := ReinjectDeploymentBlock(dir, json.RawMessage(`{"organizationId":""}`)); err == nil {
+		t.Error("expected incoherent-block refusal")
+	}
+}

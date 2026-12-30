@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mistral Review — local setup assistant</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 46rem; padding: 0 1rem; line-height: 1.5; color: #1a1a1a; }
+  .skip { position: absolute; left: -9999px; }
+  .skip:focus { position: static; }
+  a:focus-visible, button:focus-visible, input:focus-visible, textarea:focus-visible {
+    outline: 3px solid #005fcc; outline-offset: 2px;
+  }
+  button { font-size: 1rem; padding: 0.5rem 1rem; margin: 0.25rem 0.25rem 0.25rem 0; cursor: pointer; }
+  input[type=text] { font-size: 1rem; padding: 0.4rem; width: 100%; box-sizing: border-box; }
+  textarea { font-family: ui-monospace, monospace; font-size: 0.85rem; width: 100%; box-sizing: border-box; }
+  pre { background: #f4f4f4; padding: 1rem; overflow-x: auto; font-size: 0.8rem; white-space: pre-wrap; }
+  section { margin-bottom: 2rem; }
+  .meta { color: #555; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to main content</a>
+<main id="main">
+<h1>Mistral Review — local setup assistant</h1>
+<p class="meta">Served by the installer on your loopback interface only ({{.BaseURL}}).
+No credential is ever displayed on this page or sent to any website: the
+installer talks directly to api.github.com and api.mistral.ai from your machine.</p>
+
+<section aria-labelledby="status-heading">
+  <h2 id="status-heading">Step status</h2>
+  {{if .Steps}}
+  <ul>
+    {{range .Steps}}<li><strong>{{.ID}}</strong>: {{.Status}}</li>
+    {{end}}
+  </ul>
+  {{else}}
+  <p>Status unavailable.</p>
+  {{end}}
+  <p><a href="/">Refresh status</a></p>
+</section>
+
+{{if .Pending}}
+<section aria-labelledby="prompt-heading">
+  <h2 id="prompt-heading">Action required</h2>
+  {{if eq .Pending.Kind "manual"}}
+    <h3>{{.Pending.Manual.Title}}</h3>
+    <ol>
+      {{range .Pending.Manual.Instructions}}<li>{{.}}</li>
+      {{end}}
+    </ol>
+    {{if .Pending.Manual.Links}}
+    <ul>
+      {{range .Pending.Manual.Links}}<li><a href="{{.URL}}">{{.Label}}</a></li>
+      {{end}}
+    </ul>
+    {{end}}
+    <form method="post" action="/api/respond">
+      <input type="hidden" name="token" value="{{$.Token}}">
+      <button type="submit" name="answer" value="yes">{{.Pending.Manual.ConfirmLabel}}</button>
+    </form>
+  {{else if eq .Pending.Kind "confirm"}}
+    <p>{{.Pending.Message}}</p>
+    <form method="post" action="/api/respond">
+      <input type="hidden" name="token" value="{{$.Token}}">
+      <button type="submit" name="answer" value="yes">Confirm</button>
+      <button type="submit" name="answer" value="no">Refuse</button>
+    </form>
+  {{else}}
+    <form method="post" action="/api/respond">
+      <input type="hidden" name="token" value="{{$.Token}}">
+      <p><label for="answer-value">{{.Pending.Message}}</label></p>
+      <input id="answer-value" name="value" type="text" value="{{.Pending.DefaultValue}}">
+      <button type="submit" name="answer" value="yes">Submit</button>
+    </form>
+  {{end}}
+</section>
+{{else}}
+<section aria-labelledby="waiting-heading">
+  <h2 id="waiting-heading">Working</h2>
+  <p>No action is pending right now. The installer is running a step; use
+  <a href="/">Refresh status</a> to update this page. Long steps (such as the
+  worker deployment) can take up to 15 minutes.</p>
+</section>
+{{end}}
+
+<section aria-labelledby="log-heading">
+  <h2 id="log-heading">Installer log</h2>
+  <pre>{{range .Log}}{{.}}
+{{end}}</pre>
+</section>
+
+<section aria-labelledby="abort-heading">
+  <h2 id="abort-heading">Stop</h2>
+  <p>Abort the running setup. The current step stops and stays resumable:
+  rerun <code>mistral-review setup</code> and completed steps are skipped.</p>
+  <form method="post" action="/api/abort">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <button type="submit">Abort setup</button>
+  </form>
+</section>
+</main>
+</body>
+</html>
