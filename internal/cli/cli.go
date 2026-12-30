@@ -32,6 +32,8 @@ var (
 	newRunner       = func() preflight.Runner { return preflight.ExecRunner{} }
 	deployFunc      = provision.ExecDeploy
 	openBrowserFunc = provision.OpenBrowser
+	stdinIsTerminal = terminalui.StdinIsTerminal
+	newAssistant    = func() (*webui.Server, error) { return webui.New() }
 )
 
 const usage = `mistral-review — local installer for the Mistral Review worker
@@ -199,7 +201,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	termUI.SetVerbose(*verbose)
 
 	printSetupBriefing(stdout, *uiMode)
-	if *uiMode == "web" && !terminalui.StdinIsTerminal(stdin) {
+	if *uiMode == "web" && !stdinIsTerminal(stdin) {
 		fmt.Fprintln(stdout, "Note: stdin is not a terminal. For a fully terminal-driven install use --ui terminal --no-browser")
 		fmt.Fprintln(stdout, "(browser-only steps print copyable URLs); over SSH, forward the loopback port or use terminal mode.")
 	}
@@ -220,7 +222,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 
 	// The loopback web assistant always runs: it hosts the GitHub manifest
 	// callback even when prompts happen on the terminal.
-	assistant, err := webui.New()
+	assistant, err := newAssistant()
 	if err != nil {
 		return err
 	}
@@ -294,10 +296,31 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	if err != nil {
 		fmt.Fprintf(stderr, "\nSetup stopped: %v\n", err)
 		fmt.Fprintf(stderr, "Rerun `mistral-review setup` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n")
-		return err
+	} else {
+		fmt.Fprintf(stdout, "\nSetup finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
 	}
-	fmt.Fprintf(stdout, "\nSetup finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
-	return nil
+	// Issue #7 lifecycle: an interactive web run keeps the loopback
+	// assistant alive in a bounded way after the engine returns, so the
+	// browser user sees the final page — the completion screen, or the
+	// error with resume instructions — instead of a dead connection.
+	// Terminal mode and automation (non-terminal stdin, or a run already
+	// interrupted from the terminal) close immediately: no extra delay.
+	if keepAssistantForFinalPage(*uiMode, stdin, ctx) {
+		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
+		assistant.Finish(err)
+		assistant.WaitClosed(ctx)
+	}
+	return err
+}
+
+// keepAssistantForFinalPage reports whether the run should keep the loopback
+// assistant alive in a bounded way after the engine returns, so the browser
+// user sees the final page (issue #7). Only an interactive web run qualifies:
+// terminal mode uses the assistant solely for the GitHub manifest callback,
+// and automation (non-terminal stdin) or an already-interrupted run must exit
+// without extra delay.
+func keepAssistantForFinalPage(uiMode string, stdin io.Reader, ctx context.Context) bool {
+	return uiMode == "web" && stdinIsTerminal(stdin) && ctx.Err() == nil
 }
 
 func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -340,7 +363,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	var ui provision.UI = termUI
 	logOutput := io.Writer(termUI.LogWriter(stderr))
 	if *uiMode == "web" {
-		assistant, err := webui.New()
+		assistant, err := newAssistant()
 		if err != nil {
 			return err
 		}

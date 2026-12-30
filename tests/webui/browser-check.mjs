@@ -16,6 +16,11 @@
 //               malformed answers BEFORE consuming the prompt, and refuses a
 //               stale nonempty abort identifier even with no prompt pending
 //               while still honoring an intentional abort while idle.
+//   Issue #7 lifecycle — a finished run renders the final completion page
+//               with its keyboard-operable close form (native POST, same
+//               origin), and a failed run renders the error page with the
+//               engine message, the failed stage and the resume command;
+//               neither auto-refreshes nor offers abort.
 //
 // Usage:
 //   node browser-check.mjs [--screenshots DIR] [--tag NAME] [--headed]
@@ -637,6 +642,87 @@ async function runBrowserChecks(browserType, browserName) {
     }
   }
 
+  // --- Scenario: finished run (issue #7 lifecycle: final page + close) ---
+  {
+    const h = await startHarness('finished');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Setup complete');
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/finished: completion page renders the close form`,
+        html.includes('/api/close') && html.includes('Close the assistant'),
+      );
+      check(
+        `${browserName}/finished: no auto-refresh on the final page`,
+        !html.includes('http-equiv="refresh"'),
+      );
+      check(
+        `${browserName}/finished: no abort form on the final page`,
+        !html.includes('/api/abort'),
+      );
+      await shot(page, `${browserName}-finished-${tag}.png`);
+
+      // Keyboard-operated native close form: focus the button and press
+      // Enter — no JavaScript, no mouse.
+      await page.locator('button:has-text("Close the assistant now")').focus();
+      const [resp] = await Promise.all([
+        page.waitForNavigation({ waitUntil: 'load' }),
+        page.keyboard.press('Enter'),
+      ]);
+      check(
+        `${browserName}/finished: keyboard close form accepted`,
+        resp !== null && resp.status() === 200,
+        resp ? `got ${resp.status()}` : 'no response',
+      );
+      const content = await page.content();
+      check(
+        `${browserName}/finished: closing page confirms the shutdown`,
+        content.includes('The assistant is closed'),
+      );
+      check(
+        `${browserName}/finished: closing page does not leak the token`,
+        !content.includes(h.token),
+      );
+      await shot(page, `${browserName}-closing-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: failed run (issue #7 lifecycle: error + resume page) ---
+  {
+    const h = await startHarness('failed');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Setup stopped');
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/failed: error page renders the engine message`,
+        html.includes('synthetic failure'),
+      );
+      check(
+        `${browserName}/failed: error page renders the resume command`,
+        html.includes('mistral-review setup'),
+      );
+      check(
+        `${browserName}/failed: error page renders the close form`,
+        html.includes('/api/close'),
+      );
+      check(
+        `${browserName}/failed: no auto-refresh on the error page`,
+        !html.includes('http-equiv="refresh"'),
+      );
+      check(
+        `${browserName}/failed: failed stage marked in the indicator`,
+        html.includes('Failed — action needed'),
+      );
+      await shot(page, `${browserName}-failed-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
   // --- Mobile viewport screenshots (issue #7: responsive) ---
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [scenario, selector] of [
@@ -644,6 +730,8 @@ async function runBrowserChecks(browserType, browserName) {
     ['idle', 'text=Working'],
     ['welcome', 'text=Set up Mistral Review'],
     ['success', 'text=Setup complete'],
+    ['finished', 'text=Setup complete'],
+    ['failed', 'text=Setup stopped'],
   ]) {
     const h = await startHarness(scenario);
     try {

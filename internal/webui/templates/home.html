@@ -22,7 +22,7 @@
   </div>
 </header>
 <main id="main" class="wrap main">
-{{if not (or (eq .State "welcome") (eq .State "done"))}}<h1 class="visually-hidden">Mistral Review local setup assistant</h1>{{end}}
+{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error"))}}<h1 class="visually-hidden">Mistral Review local setup assistant</h1>{{end}}
 
 {{if .HasStages}}
 <nav class="steps-nav" aria-label="Setup progress">
@@ -110,6 +110,7 @@
   <ul class="ticks">
     <li>A GitHub App in your organization</li>
     <li>A worker app in your Mistral workspace, which runs the reviews</li>
+    <li>The workspace secrets the worker needs, created automatically in your Mistral workspace</li>
     <li>A webhook on the selected repository, plus its credential bindings</li>
   </ul>
 </section>
@@ -165,6 +166,36 @@
     <li>Credential cleanup: the temporary provisioning key can be revoked in the Mistral console — runtime does not depend on it. Later management commands may need a new key.</li>
     <li>Local state lives in <code>~/.mistral-review</code> (<code>credentials.json</code>, mode 0600).</li>
   </ul>
+</section>
+{{end}}
+
+{{if eq .State "error"}}
+<div class="page-head">
+  <h1>Setup stopped</h1>
+  <p class="page-head__lede">The installer stopped before finishing. Nothing is lost: the setup stays resumable on this computer.</p>
+</div>
+<div class="notice notice--error" role="alert">
+  <p class="notice__title">{{if .Final.Aborted}}Setup aborted{{else}}The setup failed{{end}}</p>
+  <p>{{.Final.Message}}</p>
+</div>
+<section class="card" aria-labelledby="error-resume">
+  <h2 class="card__title" id="error-resume">Resume the setup</h2>
+  <p>Rerun the same command. Completed steps are skipped; a step that may have reached a remote service before stopping fires a duplicate guard that asks before retrying, so nothing is created twice silently.</p>
+  <div class="command"><pre><code>mistral-review setup</code></pre></div>
+  <p>To see what already exists without changing anything, run <code>mistral-review doctor</code> (read-only).</p>
+</section>
+{{end}}
+
+{{if .Final}}
+<section class="card card--cream" aria-labelledby="close-heading">
+  <h2 class="card__title" id="close-heading">Close the assistant</h2>
+  <p>The run is over. This local page stops being served shortly on its own and the installer exits by itself; what you have read stays available in this tab. You can also close the assistant now.</p>
+  <form method="post" action="/api/close" class="form">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <div class="form__actions">
+      <button class="btn btn--secondary" type="submit">Close the assistant now</button>
+    </div>
+  </form>
 </section>
 {{end}}
 

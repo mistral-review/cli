@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
 	"github.com/mistral-review/cli/internal/terminalui"
+	"github.com/mistral-review/cli/internal/webui"
 )
 
 // syncBuffer is a goroutine-safe writer for capturing CLI output while the
@@ -512,3 +514,306 @@ var (
 	_ = github.NewClient
 	_ = json.Marshal
 )
+
+// ---------------------------------------------------------------------------
+// Issue #7 lifecycle: the final-page window of interactive web runs
+// ---------------------------------------------------------------------------
+
+// missingToolsRunner fails every tool lookup: preflight stops the setup
+// before any prompt or remote call.
+type missingToolsRunner struct{}
+
+func (missingToolsRunner) LookPath(file string) (string, error) { return "", fmt.Errorf("not found") }
+func (missingToolsRunner) Output(name string, args ...string) (string, error) {
+	return "", fmt.Errorf("not found")
+}
+
+// captureAssistant overrides the newAssistant seam: the created server gets
+// the given final-page window and is delivered on the returned channel.
+func captureAssistant(t *testing.T, grace, hardCap time.Duration) <-chan *webui.Server {
+	t.Helper()
+	old := newAssistant
+	t.Cleanup(func() { newAssistant = old })
+	ch := make(chan *webui.Server, 1)
+	newAssistant = func() (*webui.Server, error) {
+		s, err := webui.New()
+		if err != nil {
+			return nil, err
+		}
+		s.SetFinalWindow(grace, hardCap)
+		ch <- s
+		return s, nil
+	}
+	return ch
+}
+
+// seedCompletedState persists a state where every setup step is done: the
+// engine then skips all steps and Setup returns without any prompt.
+func seedCompletedState(t *testing.T, home string) {
+	t.Helper()
+	store := state.NewStore(home)
+	st := state.NewState(time.Now())
+	for _, id := range provision.SetupSteps {
+		st.Steps[id] = &state.StepRecord{Status: state.StatusDone, UpdatedAt: time.Now()}
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+}
+
+func waitForAssistantURL(t *testing.T, stdout *syncBuffer) string {
+	t.Helper()
+	re := regexp.MustCompile(`http://127\.0\.0\.1:\d+`)
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		if m := re.FindString(stdout.String()); m != "" {
+			return m
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("assistant URL never appeared\nstdout:\n%s", stdout.String())
+	return ""
+}
+
+// pollFinalPage fetches the home page until it renders the final state
+// (identified by the close form, which only exists after Finish).
+func pollFinalPage(t *testing.T, url, marker string) string {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(url + "/")
+		if err == nil {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			html := string(body)
+			if strings.Contains(html, marker) {
+				return html
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("final page (marker %q) never served on %s", marker, url)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// TestKeepAssistantForFinalPage proves the gating of the final-page window:
+// only an interactive web run keeps the assistant alive after the engine
+// returns; terminal mode, automation and already-interrupted runs exit
+// without extra delay.
+func TestKeepAssistantForFinalPage(t *testing.T) {
+	old := stdinIsTerminal
+	defer func() { stdinIsTerminal = old }()
+
+	liveCtx := context.Background()
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	cases := []struct {
+		name     string
+		uiMode   string
+		terminal bool
+		ctx      context.Context
+		want     bool
+	}{
+		{"interactive web run", "web", true, liveCtx, true},
+		{"terminal mode keeps no window", "terminal", true, liveCtx, false},
+		{"web automation (non-terminal stdin)", "web", false, liveCtx, false},
+		{"web run already interrupted (Ctrl-C)", "web", true, cancelledCtx, false},
+		{"terminal automation", "terminal", false, liveCtx, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdinIsTerminal = func(io.Reader) bool { return tc.terminal }
+			if got := keepAssistantForFinalPage(tc.uiMode, strings.NewReader(""), tc.ctx); got != tc.want {
+				t.Errorf("keepAssistantForFinalPage(%q, terminal=%v, ctx.Err=%v) = %v, want %v",
+					tc.uiMode, tc.terminal, tc.ctx.Err() != nil, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSetupWebInteractiveServesFinalErrorPageThenExits drives a real
+// interactive web run that fails fast (missing tools): the loopback assistant
+// must stay up after the engine returns, serve the error page with the resume
+// instructions, and let the run exit once the user closes the assistant —
+// instead of killing the loopback before the browser sees anything.
+func TestSetupWebInteractiveServesFinalErrorPageThenExits(t *testing.T) {
+	oldRunner, oldStdin := newRunner, stdinIsTerminal
+	t.Cleanup(func() { newRunner, stdinIsTerminal = oldRunner, oldStdin })
+	newRunner = func() preflight.Runner { return missingToolsRunner{} }
+	stdinIsTerminal = func(io.Reader) bool { return true }
+	assistantCh := captureAssistant(t, time.Hour, time.Hour) // only the close click ends the window
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web", "--no-browser"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// The engine fails at preflight; the final error page is served while
+	// the run waits inside its bounded window.
+	html := pollFinalPage(t, assistant.URL(), "Setup stopped")
+	for _, want := range []string{
+		"Setup stopped",
+		"required tools are missing",
+		"Resume the setup",
+		"mistral-review setup",
+		`action="/api/close"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("error page missing %q", want)
+		}
+	}
+
+	// The run is still alive inside the final-page window.
+	select {
+	case code := <-done:
+		t.Fatalf("run exited early with code %d, want it to wait for the browser", code)
+	default:
+	}
+
+	// The user closes the assistant from the final page: the run exits 1.
+	resp, err := http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case code := <-done:
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1 (setup failed)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the assistant was closed")
+	}
+	if !strings.Contains(stderr.String(), "Setup stopped") {
+		t.Error("stderr missing the setup-stopped report")
+	}
+}
+
+// TestSetupWebInteractiveServesFinalSuccessPageThenExits drives a real
+// interactive web run whose steps are all already done (resume no-op): the
+// assistant serves the completion page with its close form, and the run exits
+// 0 by itself when the bounded grace window after the first serve elapses.
+func TestSetupWebInteractiveServesFinalSuccessPageThenExits(t *testing.T) {
+	oldStdin := stdinIsTerminal
+	t.Cleanup(func() { stdinIsTerminal = oldStdin })
+	stdinIsTerminal = func(io.Reader) bool { return true }
+	assistantCh := captureAssistant(t, 150*time.Millisecond, 3*time.Second)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedCompletedState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web", "--no-browser"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	var assistant *webui.Server
+	select {
+	case assistant = <-assistantCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("assistant never started")
+	}
+	waitForAssistantURL(t, stdout)
+
+	// Poll until the final page (close form) is served; that first serve
+	// starts the grace countdown.
+	html := pollFinalPage(t, assistant.URL(), `action="/api/close"`)
+	if !strings.Contains(html, "Setup complete") {
+		t.Error("final page missing the completion screen")
+	}
+	servedAt := time.Now()
+
+	// The run is still alive inside the window...
+	select {
+	case code := <-done:
+		t.Fatalf("run exited early with code %d, want it to wait for the browser", code)
+	default:
+	}
+
+	// ...and exits 0 by itself once the grace window elapses (bounded
+	// shutdown without any user click).
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Errorf("exit code = %d, want 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not exit after the bounded window elapsed")
+	}
+	if elapsed := time.Since(servedAt); elapsed > 2*time.Second {
+		t.Errorf("run exited %v after the final page was served, want the ~150ms grace window", elapsed)
+	}
+	if !strings.Contains(stdout.String(), "Setup finished") {
+		t.Error("stdout missing the setup-finished report")
+	}
+}
+
+// TestSetupWebAutomationExitsWithoutDelay proves the other side of the
+// gating: with a non-terminal stdin (automation, CI, pipes), a web run exits
+// as soon as the engine returns — no final-page window, no extra delay.
+func TestSetupWebAutomationExitsWithoutDelay(t *testing.T) {
+	// Long windows: if the gating wrongly entered the window, the run would
+	// block on them and the test would fail on the timeout below.
+	assistantCh := captureAssistant(t, time.Hour, time.Hour)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+
+	home := filepath.Join(t.TempDir(), "home")
+	seedCompletedState(t, home)
+	stdout := &syncBuffer{}
+	stderr := &syncBuffer{}
+
+	done := make(chan int, 1)
+	go func() {
+		done <- Run([]string{"setup", "--home", home, "--ui", "web", "--no-browser"}, strings.NewReader(""), stdout, stderr)
+	}()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("automation run did not exit promptly (final-page window wrongly entered?)")
+	}
+	if strings.Contains(stdout.String(), "stays available briefly") {
+		t.Error("automation run entered the interactive final-page window")
+	}
+	if !strings.Contains(stdout.String(), "Setup finished") {
+		t.Error("stdout missing the setup-finished report")
+	}
+
+	// The assistant was closed together with the run.
+	select {
+	case s := <-assistantCh:
+		closed := make(chan struct{})
+		go func() { s.WaitClosed(context.Background()); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Error("assistant still alive after the automation run exited")
+		}
+	default:
+		t.Error("assistant seam never used")
+	}
+}

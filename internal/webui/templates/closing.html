@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant closed — Mistral Review</title>
+<link rel="stylesheet" href="/assets/setup.css">
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="topbar">
+  <div class="wrap topbar__inner">
+    <p class="brand">
+      <img class="brand__logo" src="/assets/art/logo.svg" alt="" width="32" height="32">
+      <span class="brand__name">Mistral Review</span>
+    </p>
+    <p class="topbar__meta">
+      <span class="badge badge--local">On this computer</span>
+      <code class="topbar__url">{{.BaseURL}}</code>
+    </p>
+  </div>
+</header>
+<main id="main" class="wrap main">
+<section class="card" aria-labelledby="closing-heading">
+  <h1 class="card__title" id="closing-heading">The assistant is closed</h1>
+  <div class="notice notice--success" role="status">
+    <p class="notice__title">Local server shut down</p>
+    <p>The installer exits on its own now. You can close this tab. To check the installation later, or to resume a stopped setup, run the commands below on this computer.</p>
+  </div>
+  <div class="command"><pre><code>mistral-review doctor</code></pre></div>
+  <div class="command"><pre><code>mistral-review setup</code></pre></div>
+</section>
+<p class="status-line__hint">Served locally by the Mistral Review installer on your loopback interface only ({{.BaseURL}}). No credential or personal data is displayed on this page.</p>
+</main>
+<footer class="footer">
+  <div class="wrap footer__inner">
+    <p class="footer__meta">Mistral Review · local setup assistant</p>
+  </div>
+</footer>
+</body>
+</html>

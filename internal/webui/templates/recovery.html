@@ -48,6 +48,11 @@
     <p class="notice__title">This submission was incomplete.</p>
     <p>The form was missing required fields or carried an unexpected answer. No action was taken: the current step is still waiting. Return to the assistant and use the form shown on the page.</p>
   </div>
+{{else if eq .Reason "not_final"}}
+  <div class="notice notice--warning" role="alert">
+    <p class="notice__title">The setup is still running.</p>
+    <p>The assistant can only be closed from its final page, once the setup has finished or stopped. No action was taken.</p>
+  </div>
 {{else}}
   <div class="notice notice--error" role="alert">
     <p class="notice__title">The submission could not be processed.</p>

@@ -2,6 +2,7 @@ package webui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/provision"
+	"github.com/mistral-review/cli/internal/state"
 )
 
 func newTestServer(t *testing.T) *Server {
@@ -1533,4 +1535,420 @@ func TestCSPAllowsSameOriginAssets(t *testing.T) {
 	if strings.Contains(csp, "unsafe-inline") {
 		t.Errorf("CSP still allows unsafe-inline: %s", csp)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Step indicator statuses and coverage (issue #7)
+// ---------------------------------------------------------------------------
+
+// TestNormalizeStatusCoversStoreStatuses proves every status the state store
+// defines maps onto a sensible indicator state, including the resume
+// vocabulary: a skipped step counts as done, a step waiting on a manual
+// action is current, and a failed step is an error.
+func TestNormalizeStatusCoversStoreStatuses(t *testing.T) {
+	cases := map[string]string{
+		state.StatusPending:       "upcoming",
+		state.StatusInProgress:    "current",
+		state.StatusDone:          "done",
+		state.StatusFailed:        "error",
+		state.StatusWaitingManual: "current",
+		state.StatusSkipped:       "done",
+		"completed":               "done",
+		"error":                   "error",
+		"something-unknown":       "upcoming",
+		"":                        "upcoming",
+	}
+	for status, want := range cases {
+		if got := normalizeStatus(status); got != want {
+			t.Errorf("normalizeStatus(%q) = %q, want %q", status, got, want)
+		}
+	}
+}
+
+// TestStageTableCoversEverySetupStep guards the indicator against drift: every
+// engine step id appears in exactly one user-facing stage, and every stage
+// references real step ids.
+func TestStageTableCoversEverySetupStep(t *testing.T) {
+	covered := map[string]int{}
+	for _, def := range stageTable {
+		if len(def.steps) == 0 {
+			t.Errorf("stage %q has no steps", def.id)
+		}
+		for _, id := range def.steps {
+			covered[id]++
+		}
+	}
+	for _, id := range provision.SetupSteps {
+		if covered[id] != 1 {
+			t.Errorf("step %q covered %d times, want exactly 1", id, covered[id])
+		}
+	}
+	for id, n := range covered {
+		found := false
+		for _, step := range provision.SetupSteps {
+			if step == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("stage table references unknown step %q (%d times)", id, n)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Real binary lifecycle (issue #7): final page and bounded shutdown
+// ---------------------------------------------------------------------------
+
+// freshClient returns a client that never reuses connections, so post-close
+// HTTP assertions cannot be served by a lingering keep-alive connection.
+func freshClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+}
+
+// getHome fetches the home page with a fresh client.
+func getHome(t *testing.T, s *Server) (int, string) {
+	t.Helper()
+	resp, err := freshClient().Get(s.URL() + "/")
+	if err != nil {
+		t.Fatalf("get home: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+// waitClosedWithin asserts the server closes within the given bound.
+func waitClosedWithin(t *testing.T, s *Server, bound time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { s.WaitClosed(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("server did not close within %v", bound)
+	}
+}
+
+// assertStillServing asserts the assistant still answers requests.
+func assertStillServing(t *testing.T, s *Server) {
+	t.Helper()
+	code, _ := getHome(t, s)
+	if code != http.StatusOK {
+		t.Fatalf("home status = %d, want 200 (server should still be alive)", code)
+	}
+}
+
+// TestFinishSuccessRendersFinalDonePage proves that once the run finished
+// successfully, the home page renders the completion screen with the close
+// form — authoritative over a lagging stage list — with no auto-refresh and
+// no abort form.
+func TestFinishSuccessRendersFinalDonePage(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour) // shutdown driven by the test
+	// A lagging stage list must not matter: the recorded outcome wins.
+	s.SetStatusFunc(func() []StepView {
+		return []StepView{{ID: "preflight", Status: "pending"}}
+	})
+	s.Finish(nil)
+
+	code, html := getHome(t, s)
+	if code != http.StatusOK {
+		t.Fatalf("home status = %d, want 200", code)
+	}
+	for _, want := range []string{
+		"Setup complete",
+		`action="/api/close"`,
+		"Close the assistant",
+		`name="token" value="` + s.Token() + `"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("final done page missing %q", want)
+		}
+	}
+	if strings.Contains(html, `http-equiv="refresh"`) {
+		t.Error("final done page auto-refreshes")
+	}
+	if strings.Contains(html, "Abort setup") {
+		t.Error("final done page still offers abort")
+	}
+}
+
+// TestFinishErrorRendersResumePage proves a failed run renders the error
+// screen with the engine's message and the resume instructions, reachable
+// without JavaScript.
+func TestFinishErrorRendersResumePage(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.SetStatusFunc(func() []StepView {
+		steps := []StepView{}
+		for _, id := range provision.SetupSteps {
+			status := state.StatusDone
+			if id == provision.StepDeploy {
+				status = state.StatusFailed
+			}
+			steps = append(steps, StepView{ID: id, Status: status})
+		}
+		return steps
+	})
+	s.Show(context.Background(), "deploying the worker")
+	s.Finish(errors.New("step deploy: synthetic failure"))
+
+	_, html := getHome(t, s)
+	for _, want := range []string{
+		"Setup stopped",
+		"The setup failed",
+		"step deploy: synthetic failure",
+		"Resume the setup",
+		"mistral-review setup",
+		"mistral-review doctor",
+		`action="/api/close"`,
+		// The stage indicator and the log stay visible on the error page.
+		"Deployment",
+		"Failed — action needed",
+		"deploying the worker",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("error page missing %q", want)
+		}
+	}
+	if strings.Contains(html, `http-equiv="refresh"`) {
+		t.Error("error page auto-refreshes")
+	}
+	if strings.Contains(html, "Abort setup") {
+		t.Error("error page still offers abort")
+	}
+}
+
+// TestFinishAbortedRendersAbortCopy proves an interrupted run (abort button,
+// Ctrl-C) is presented as an abort, not as a failure.
+func TestFinishAbortedRendersAbortCopy(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.Finish(fmt.Errorf("step config interrupted: %w", context.Canceled))
+
+	_, html := getHome(t, s)
+	if !strings.Contains(html, "Setup aborted") {
+		t.Error("aborted run does not render the abort copy")
+	}
+	if !strings.Contains(html, "step config interrupted") {
+		t.Error("aborted run does not render the engine message")
+	}
+	if !strings.Contains(html, "mistral-review setup") {
+		t.Error("aborted run does not render the resume command")
+	}
+}
+
+// TestFinalPageEscapesErrorMessage proves the engine's error message is
+// HTML-escaped when rendered: no markup injection through an error string.
+func TestFinalPageEscapesErrorMessage(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.Finish(errors.New(`step deploy: <script>alert(1)</script> "quoted"`))
+
+	_, html := getHome(t, s)
+	if strings.Contains(html, "<script>alert(1)</script>") {
+		t.Error("error message rendered as raw HTML")
+	}
+	if !strings.Contains(html, "&lt;script&gt;") {
+		t.Error("error message not HTML-escaped")
+	}
+}
+
+// TestFinishIsIdempotent proves only the first Finish counts: a late second
+// call cannot flip a success into an error.
+func TestFinishIsIdempotent(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.Finish(nil)
+	s.Finish(errors.New("late second outcome"))
+
+	_, html := getHome(t, s)
+	if !strings.Contains(html, "Setup complete") {
+		t.Error("second Finish overrode the first outcome")
+	}
+	if strings.Contains(html, "late second outcome") {
+		t.Error("second Finish message rendered")
+	}
+}
+
+// TestDonePageWithoutFinishHasNoCloseForm proves the close form only exists
+// on pages of a run whose outcome was recorded: an all-done stage list alone
+// (transient state, harness) renders no close form.
+func TestDonePageWithoutFinishHasNoCloseForm(t *testing.T) {
+	s := newTestServer(t)
+	s.SetStatusFunc(func() []StepView {
+		steps := []StepView{}
+		for _, id := range provision.SetupSteps {
+			steps = append(steps, StepView{ID: id, Status: state.StatusDone})
+		}
+		return steps
+	})
+	_, html := getHome(t, s)
+	if !strings.Contains(html, "Setup complete") {
+		t.Fatal("all-done stage list does not render the completion screen")
+	}
+	if strings.Contains(html, "/api/close") {
+		t.Error("close form rendered without a recorded final outcome")
+	}
+}
+
+// TestBoundedShutdownAfterFinalPageServed proves the bounded shutdown: once
+// the final page has been served, the server stays alive for the grace window
+// and then closes itself — no indefinite hang.
+func TestBoundedShutdownAfterFinalPageServed(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(200*time.Millisecond, 5*time.Second)
+	s.Finish(nil)
+
+	// Serving the final page starts the grace countdown.
+	code, html := getHome(t, s)
+	if code != http.StatusOK || !strings.Contains(html, "Setup complete") {
+		t.Fatalf("final page not served: status=%d", code)
+	}
+	// Within the grace window the server is still alive.
+	assertStillServing(t, s)
+	// After the grace window it closes itself.
+	waitClosedWithin(t, s, 3*time.Second)
+}
+
+// TestBoundedShutdownHardCapWithoutServe proves the hard cap: even when the
+// final page is never served (the user walked away from the browser), the
+// server closes itself within the cap.
+func TestBoundedShutdownHardCapWithoutServe(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, 200*time.Millisecond)
+	start := time.Now()
+	s.Finish(nil)
+	waitClosedWithin(t, s, 3*time.Second)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("hard cap took %v, want well under 2s", elapsed)
+	}
+}
+
+// TestUserCloseShutsDownImmediately proves the "Close the assistant" button:
+// a token- and origin-checked POST on the final page closes the server at
+// once, without waiting for the grace window or the hard cap.
+func TestUserCloseShutsDownImmediately(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour) // long windows: only the click closes
+	s.Finish(nil)
+
+	code, html := getHome(t, s)
+	if code != http.StatusOK || !strings.Contains(html, "Setup complete") {
+		t.Fatalf("final page not served: status=%d", code)
+	}
+
+	start := time.Now()
+	resp, err := freshClient().PostForm(s.URL()+"/api/close", url.Values{"token": {s.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "The assistant is closed") {
+		t.Error("closing page does not confirm the shutdown")
+	}
+	if strings.Contains(string(body), s.Token()) {
+		t.Error("closing page leaks the session token")
+	}
+	waitClosedWithin(t, s, 3*time.Second)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("user close took %v, want well under 2s", elapsed)
+	}
+}
+
+// TestCloseEndpointRefusals proves the close endpoint keeps the CSRF
+// properties of every state-changing endpoint and refuses to close while the
+// run is still live: wrong token, foreign origin, wrong method and pre-finish
+// calls all leave the server alive.
+func TestCloseEndpointRefusals(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+
+	post := func(token, origin string) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, s.URL()+"/api/close", strings.NewReader(url.Values{"token": {token}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, err := freshClient().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// Before Finish: refused with 409, server stays alive.
+	resp := post(s.Token(), "")
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("pre-finish close status = %d, want 409", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "still running") {
+		t.Error("pre-finish recovery page does not explain the refusal")
+	}
+	assertStillServing(t, s)
+
+	// Wrong token: 403.
+	resp = post("wrong", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("wrong-token close status = %d, want 403", resp.StatusCode)
+	}
+	// Foreign origin: 403.
+	resp = post(s.Token(), "https://evil.example.com")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("foreign-origin close status = %d, want 403", resp.StatusCode)
+	}
+	// Wrong method: 405.
+	resp, err := freshClient().Get(s.URL() + "/api/close")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET close status = %d, want 405", resp.StatusCode)
+	}
+	assertStillServing(t, s)
+
+	// After Finish the same refusals hold and the server stays alive.
+	s.Finish(nil)
+	resp = post("wrong", "")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("post-finish wrong-token close status = %d, want 403", resp.StatusCode)
+	}
+	resp = post(s.Token(), "https://evil.example.com")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("post-finish foreign-origin close status = %d, want 403", resp.StatusCode)
+	}
+	assertStillServing(t, s)
+}
+
+// TestWaitClosedReturnsOnContextDone proves a second Ctrl-C during the
+// final-page window interrupts the wait instead of blocking until the cap.
+func TestWaitClosedReturnsOnContextDone(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.Finish(nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	s.WaitClosed(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("WaitClosed took %v after context cancel, want immediate", elapsed)
+	}
+	// The server itself is still alive: only the wait was interrupted.
+	assertStillServing(t, s)
 }
