@@ -721,13 +721,12 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	}
 
 	if len(firstWrites) > 0 {
-		names := describePendingWrites(firstWrites)
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Automatic provisioning will write %d workspace secret(s) in workspace %s using this install's unpredictable namespace:\n%s\n\nWriting a name that already exists sets a NEW VERSION. The namespace prevents cross-install collisions by construction, but the documented API still cannot list or read names. Confirm these exact names (Studio > Secrets Manager shows current names).", len(firstWrites), workspaceID, names))
+		ok, err := e.deps.UI.Confirm(ctx, formatFirstWriteConfirmation(workspaceID, namespace, firstWrites))
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("secrets: provisioning refused for:\n%s\nNo value was written. Remedy: reconcile the named secrets in Studio > Secrets Manager, then rerun", names)
+			return fmt.Errorf("secrets: provisioning refused for:\n%s\nNo value was written. Remedy: reconcile the named secrets in Studio > Secrets Manager, then rerun", describePendingWrites(firstWrites))
 		}
 	}
 	if len(updates) > 0 {
@@ -869,11 +868,7 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	if err != nil {
 		return fmt.Errorf("secrets: cannot fingerprint the merged bindings for %q: %w", depName, err)
 	}
-	names := make([]string, 0, len(merged))
-	for _, binding := range merged {
-		names = append(names, mistralapi.BindingEnvVar(binding))
-	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Bind these environment variables on deployment %q: %s. The PATCH replaces the whole spec.secrets list; unrelated existing bindings are preserved unchanged (read-merge-write, unknown fields included). Confirm the target deployment %q?", depName, strings.Join(names, ", "), depName))
+	ok, err := e.deps.UI.Confirm(ctx, formatBindingConfirmation(depName, required, merged))
 	if err != nil {
 		return err
 	}
