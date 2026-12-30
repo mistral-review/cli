@@ -21,11 +21,12 @@ flow or claim that flow is validated.
 release at the time of writing is **v0.1.0**; this skill and the docs on
 `main` describe newer builds. Capabilities marked *(CLI > v0.1.0)* below —
 the hidden local key prompt, automatic namespaced workspace secrets, stable
-workspace/deployment IDs, and the secret inventory in `doctor`/`uninstall` —
-are **not** in v0.1.0. When `mistral-review version` reports v0.1.0 (or the
-binary is older than the docs), prefer `mistral-review setup --ui terminal`,
-have the user provide `MISTRAL_API_KEY` through safe shell input themselves
-(never in chat), and expect the manual Studio secrets flow. Never promise a
+workspace/deployment IDs, resume identity recovery, and the secret inventory
+in `doctor`/`uninstall` — are **not** in v0.1.0. When `mistral-review version`
+reports v0.1.0 (or the binary is older than the docs), prefer
+`mistral-review setup --ui terminal`, have the user provide `MISTRAL_API_KEY`
+through safe shell input themselves (never in chat), and expect the manual
+Studio secrets flow — v0.1.0 has no identity recovery. Never promise a
 capability the installed version does not have.
 
 Read the authoritative user procedure before guiding a new installation:
@@ -150,8 +151,10 @@ an exported key is not.
 4. **Resume safely.** Rerun the same command and home. Completed steps are
    skipped; ambiguous App, deploy, webhook, trigger and secret operations
    require reconciliation. Duplicate guards reduce risk but cannot guarantee
-   that an interrupted remote call had no effect. Never start a fresh install
-   or manually create resources to "help" resume one.
+   that an interrupted remote call had no effect. Never start a fresh install,
+   delete the state directory, recreate the GitHub App or manually create
+   resources to "help" resume one — follow the CLI's reconciliation and
+   recovery prompts instead.
 5. **Protect existing installations.** A newer CLI can read format-version-1
    state from v0.1.0, but old name-only targets, fixed-prefix secrets and
    missing deployment blocks need explicit migration/reconciliation. Do not
@@ -162,13 +165,20 @@ an exported key is not.
    by checking a real `@<bot> review` or `@<bot> security` mention on a test
    pull request. Doctor and a setup summary are not end-to-end proof.
 7. **Secrets require explicit safety.** Automatic writes (*(CLI > v0.1.0)*
-   only, and only with a confirmed stable workspace ID) use a per-install
-   namespace. On v0.1.0 — or without a confirmed stable workspace ID — the
-   secrets step is the manual Studio flow: relay the exact names the CLI
-   prints and let the user create them in Secrets Manager. Intents and user
-   confirmation are not ownership; uncertain writes and replacing binding
-   PATCHes require explicit reconciliation. Legacy fixed-prefix resources are
-   not silently adopted. The CLI does not restart deployments automatically.
+   only) use a per-install namespace. When stable IDs are missing (legacy
+   name-only state), a newer CLI recovers the target read-only from the API
+   key's deployment list and the CLI context, shows it for explicit
+   confirmation and refuses when the match is ambiguous — never guess an ID
+   or adopt a same-name replacement. On the published v0.1.0 (no recovery),
+   the secrets step is the manual Studio flow: relay the exact names the CLI
+   prints and let the user create them in Secrets Manager. Never ask the user
+   to bulk-copy PEM values into Studio on a newer CLI: values are written
+   automatically and never displayed; the only manual remainder is adding
+   missing bindings when the CLI reports the existing binding list could not
+   be read safely. Intents and user confirmation are not ownership; uncertain
+   writes and replacing binding PATCHes require explicit reconciliation.
+   Legacy fixed-prefix resources are not silently adopted. The CLI does not
+   restart deployments automatically.
 8. **Do not commit or push the user's installation or state.** Target
    identifiers and credentials live in the selected state directory, outside
    Git. Documentation work is a separate maintainer task.

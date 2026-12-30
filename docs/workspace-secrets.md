@@ -7,8 +7,8 @@ bindings back at `managed.spec.secrets` (inside the deployment's `managed`
 object), while a replacing PATCH writes the complete list to the request
 body's top-level `spec.secrets` (`UpdateDeploymentRequest` /
 `WorkflowsWorkerSpecUpdate`, complete-set semantics). This guide describes the
-automatic path, the legacy fallback, and the checks required before trusting
-either against a live workspace.
+automatic path, resume identity recovery, and the checks required before
+trusting either against a live workspace.
 
 **Verification status:** the implementation and its safety tests use fake
 upstreams. The documented verification scope does not include a live workspace,
@@ -17,21 +17,37 @@ links below describe the intended contract; they are not a live guarantee.
 
 ## When automatic provisioning runs
 
-The integrated `stepSecrets` path calls `provisionWorkspaceSecrets` only when
-`state.WorkspaceID` contains a confirmed stable workspace ID. That ID is
-recorded only when the provisioning API key's workspace is verified and matches
-the CLI session target or the post-deploy `mistral.json` deployment block.
+The integrated `stepSecrets` path resolves and verifies the target identity
+before any mutation, then calls `provisionWorkspaceSecrets` with the verified
+workspace ID:
 
-Before any mutation, the CLI also checks the recorded deployment workspace
-when that ID is present. A cross-workspace mismatch stops the run; an empty
-deployment-workspace ID remains unverified and is never invented. If no stable
-deployment ID was recorded, the CLI warns that it must use exact
-deployment-name read-back rather than full stable-ID verification.
+- **Confirmed stable IDs.** When `state.WorkspaceID` is present, it was
+  recorded only after the provisioning API key's workspace was verified
+  against the CLI session target or the post-deploy `mistral.json` deployment
+  block. A recorded deployment-workspace ID must agree; a cross-workspace
+  mismatch stops the run.
+- **Missing stable IDs (legacy name-only state).** The step recovers the
+  stable target with read-only calls: the API key's cursor-paginated
+  deployment list (its envelope `workspace_id`), a fresh managed deployment
+  detail and — when a CLI runner is present — the Mistral CLI context. Every
+  saved workspace identifier is treated as evidence, not a hint: a
+  contradiction with the API key workspace stops before any candidate is
+  shown. A single unambiguous match is displayed for explicit confirmation
+  and persisted only after consent; an adopted already-existing deployment is
+  recorded as pre-existing. No redeploy or GitHub App creation is performed,
+  and both sides are re-read after persistence before any PUT or PATCH.
+- **Refusal when ambiguous.** Duplicate deployment names, a saved deployment
+  ID absent from the fresh list, an ID without its recorded name, or a
+  CLI-context/API-key workspace mismatch stop the run with a remediation
+  message. The CLI never guesses a workspace ID, never adopts a same-name
+  replacement and never silently switches workspaces.
 
-If `state.WorkspaceID` is empty, as can happen with a v0.1.0/name-only state or
-an unverifiable live source, the current compatibility path retains the manual
-Studio secrets flow. It never guesses a workspace ID. This fallback is not a
-claim that automatic migration has completed.
+The manual Studio flow is retained only for the binding portion when the
+existing bindings list cannot be read safely (see
+[Null or unreadable bindings list](#null-or-unreadable-bindings-list-refusal-and-recovery));
+secret values are still written automatically in that case. It is never a
+bulk copy of secret values: the CLI never displays or prints credential
+values.
 
 ## Per-install names and ownership
 
@@ -216,8 +232,11 @@ Automatic migration is deliberately not silent:
   is a collision and stops before value writes or PATCHes.
 - An exact-match namespaced binding with no ownership record is also refused
   as possible adoption.
-- With no confirmed `state.WorkspaceID`, the CLI uses the manual Studio flow
-  rather than inventing an ID.
+- With no confirmed `state.WorkspaceID`, a newer CLI recovers the target as
+  described above — explicit confirmation required, refusal when ambiguous —
+  rather than inventing an ID or falling back to bulk manual value copying.
+  The published v0.1.0 binary has no recovery: on v0.1.0 the manual Studio
+  flow remains the only path.
 
 Reconcile the exact fixed-prefix secrets, bindings and local state explicitly
 in Mistral Studio before choosing automatic provisioning. Do not delete or

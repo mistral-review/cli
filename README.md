@@ -179,22 +179,25 @@ trigger, points GitHub at the webhook, installs the App, and prints a summary.
 Browser or Studio confirmations remain manual where the API cannot perform
 them safely.
 
-When a stable common workspace ID has been verified, the integrated secrets
-path can write this installation's namespaced workspace secrets directly over
-HTTPS after explicit confirmation. Names use a per-install random namespace,
-not a shared global prefix. If the stable workspace ID is unavailable, the
-current compatibility path retains the manual Studio flow for legacy or
-degraded installations. Legacy fixed-prefix secrets and bindings are never
+The integrated secrets path writes this installation's namespaced workspace
+secrets directly over HTTPS after explicit confirmation. Names use a
+per-install random namespace, not a shared global prefix. The secrets step
+verifies the key/workspace/deployment identity itself: when
+`state.WorkspaceID` is missing (legacy name-only state), it recovers the
+stable target read-only from the API key's deployment list and the CLI
+context, shows it for explicit confirmation, and refuses when the match is
+ambiguous — it never guesses an ID, silently switches workspaces or adopts a
+same-name replacement. Legacy fixed-prefix secrets and bindings are never
 silently adopted or overwritten. See
 [docs/workspace-secrets.md](docs/workspace-secrets.md).
 
 > **Version gate — automatic secrets and stable IDs:** namespaced automatic
-> secret writes and stable workspace/deployment ID recording require a CLI
-> newer than the published **v0.1.0**. On v0.1.0 the secrets step is the manual
-> Studio flow: the CLI prints the exact secret names and values to create in
-> Secrets Manager, and no stable IDs are recorded. The automatic path also
-> requires a confirmed stable workspace ID at run time; without one, even a
-> newer CLI falls back to the manual flow.
+> secret writes, stable workspace/deployment ID recording and the resume
+> identity recovery above require a CLI newer than the published **v0.1.0**
+> (build from `main` or wait for the next release). On the published v0.1.0
+> the secrets step is the manual Studio flow only: the CLI prints the exact
+> secret names and you create them in Secrets Manager yourself, and no stable
+> IDs are recorded or recovered.
 
 The deployment step records stable workspace/deployment identities when the
 live APIs provide them, revalidates the target on resume, and asks for an
@@ -219,8 +222,11 @@ Completed steps are skipped. Steps whose remote outcome is ambiguous fire
 duplicate/reconciliation guards before retrying; these guards reduce risk but
 cannot prove that a crashed remote call had no effect. Do not start a second
 installation with a different `--home` or `MISTRAL_REVIEW_HOME` when you mean
-to resume the first one. Do not reuse an old browser page, session token or
-GitHub callback state after restarting the CLI; start a fresh setup process.
+to resume the first one. Do not delete the state directory or recreate the
+GitHub App or deployment to work around a resume refusal; follow the
+reconciliation prompt instead. Do not reuse an old browser page, session
+token or GitHub callback state after restarting the CLI; start a fresh setup
+process.
 
 ### Upgrading from CLI v0.1.0
 
@@ -229,9 +235,11 @@ v0.1.0 state file. That does **not** make every old installation fully
 automatic or guarantee a seamless update:
 
 - v0.1.0 state may contain display names but no stable workspace/deployment
-  IDs. A newer setup migrates IDs only when live sources verify a match;
-  completed steps are preserved where possible. A mismatch stops for explicit
-  re-confirmation.
+  IDs. On resume with the same `--home`, a newer CLI recovers the stable
+  target in the secrets step from the API key's deployment list and the CLI
+  context, shows it for explicit confirmation and persists it only after
+  consent; completed steps are preserved and no resource is recreated. An
+  ambiguous or contradictory match stops for explicit reconciliation.
 - v0.1.0 installations commonly used manual, fixed-prefix `mistral-review-*`
   secrets. Namespaced automatic provisioning does not silently adopt those
   resources. Reconcile the exact legacy names, bindings and state explicitly

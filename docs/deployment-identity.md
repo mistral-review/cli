@@ -114,6 +114,15 @@ If IDs cannot be resolved, matching names can continue with an explicit
 verification-level note; a name mismatch stops for re-confirmation. Doctor
 reports name-only recordings as warnings with a migration hint.
 
+When stable IDs are missing, the secrets step additionally performs a
+read-only recovery: it lists the API key's deployments (envelope
+`workspace_id`), reads a fresh managed detail and checks the CLI context,
+then shows a single unambiguous recovered target for explicit confirmation
+before persisting it. Duplicate names, contradictory saved IDs or a vanished
+saved ID stop the run with a remediation message; the CLI never guesses an ID
+or adopts a same-name replacement. An adopted already-existing deployment is
+recorded as pre-existing. The published v0.1.0 binary has no such recovery.
+
 This is a guarded migration, not a promise of seamless upgrading. In
 particular, `update` refuses an absent or incoherent recorded deployment
 name/block, and automatic namespaced secrets do not silently adopt legacy
