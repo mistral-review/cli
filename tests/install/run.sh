@@ -106,13 +106,23 @@ rm "$FIX/nochecksums/v1.2.3/checksums.txt"
 
 # ---- fixture server ------------------------------------------------------------
 PORTFILE="$TMP/port"
-"$PYTHON" "$REPO_ROOT/tests/install/fixture_server.py" --root "$FIX" --port-file "$PORTFILE" &
+# Capture the server stderr so a startup failure is diagnosable in CI logs.
+"$PYTHON" "$REPO_ROOT/tests/install/fixture_server.py" --root "$FIX" --port-file "$PORTFILE" \
+  2>"$TMP/fixture_server.err" &
 SERVER_PID=$!
 i=0
+# macOS hosted runners can take >15s for a cold Python start (Gatekeeper,
+# code-signing verification on first execution). Wait up to 60s.
 while [ ! -s "$PORTFILE" ]; do
   i=$((i + 1))
-  if [ "$i" -gt 15 ]; then
+  if [ "$i" -gt 60 ]; then
     echo "run.sh: fixture server did not start" >&2
+    cat "$TMP/fixture_server.err" >&2
+    exit 1
+  fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "run.sh: fixture server exited early" >&2
+    cat "$TMP/fixture_server.err" >&2
     exit 1
   fi
   sleep 1
