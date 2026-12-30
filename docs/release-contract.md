@@ -69,7 +69,7 @@ Distribution (see `.goreleaser.yaml`, `.github/workflows/release.yaml` and
 | Assets | `mistral-review_X.Y.Z_<os>_<arch>.tar.gz` (darwin/linux) and `mistral-review_X.Y.Z_windows_<arch>.zip` (windows), binary at archive root, plus `checksums.txt`. Archives also carry `README.md`, `docs/`, `skill/SKILL.md`, the Apache-2.0 `LICENSE` and `NOTICE*` when present. |
 | Platforms | darwin/amd64, darwin/arm64, linux/amd64, linux/arm64, windows/amd64, windows/arm64 |
 | OCI mirror | `ghcr.io/mistral-review/mistral-review:X.Y.Z` - the same archive files and `checksums.txt` pushed with ORAS, artifact type `application/vnd.mistral-review.dist.v1`, annotated with the source repository. |
-| Publication gate | Manual `workflow_dispatch` from `main` with version double entry, validation, a read-only build/test job, and an isolated publish job. The `release` GitHub Environment applies whatever protection rules are configured; it is not assumed to be an approval gate. |
+| Publication gate | Manual `workflow_dispatch` from `main` with version double entry, validation, a read-only build/test job, a six-leg native-artifact verify matrix (with an explicit matrix-target/Node-runtime match) and Ubuntu webui checks, then an isolated publish job. The `release` GitHub Environment applies whatever protection rules are configured; it is not assumed to be an approval gate. |
 
 Download URLs (GitHub Releases):
 

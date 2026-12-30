@@ -255,9 +255,10 @@ jobs:
     # its own OS and architecture. All legs are read-only (contents: read)
     # and run on standard GitHub-hosted runners only (no paid larger
     # runners). The e2e harness selects the native asset for the leg's
-    # OS/architecture from the downloaded dist and refuses to substitute
-    # another binary; the release spec additionally requires all six
-    # contracted assets in dist on every leg.
+    # OS/architecture from the downloaded dist, refuses to substitute another
+    # binary, and fails before preparation when E2E_EXPECTED_TARGET differs
+    # from Node's runtime target; the release spec additionally requires all
+    # six contracted assets in dist on every leg.
     name: verify (${{ matrix.target }})
     needs: [validate, build]
     runs-on: ${{ matrix.runner }}
@@ -306,6 +307,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: tests/e2e/package.json
+          # Avoid emulated x64 Node selecting an amd64 archive on arm64 legs.
+          architecture: ${{ endsWith(matrix.target, '_arm64') && 'arm64' || 'x64' }}
       - name: Install the pinned pnpm release
         run: npm install --global pnpm@11.25.0
       - name: Install e2e dependencies from the frozen lockfile
@@ -323,11 +326,13 @@ jobs:
         if: matrix.target != 'windows_arm64'
         env:
           E2E_RELEASE_DIR: dist
+          E2E_EXPECTED_TARGET: ${{ matrix.target }}
         run: pnpm --dir tests/e2e test
       - name: Run terminal and release journeys against the installed release artifact (no Playwright browsers on Windows arm64)
         if: matrix.target == 'windows_arm64'
         env:
           E2E_RELEASE_DIR: dist
+          E2E_EXPECTED_TARGET: ${{ matrix.target }}
         run: pnpm --dir tests/e2e test --project=terminal --project=release
 
   webui:

@@ -19,6 +19,14 @@ export function platformInfo() {
   return { goos, goarch, extension: goos === 'windows' ? 'zip' : 'tar.gz', binaryName: goos === 'windows' ? 'mistral-review.exe' : 'mistral-review', stubName: goos === 'windows' ? 'mistral.exe' : 'mistral' };
 }
 
+export function assertExpectedTarget(info, expectedTarget = process.env.E2E_EXPECTED_TARGET) {
+  const actualTarget = `${info.goos}_${info.goarch}`;
+  if (expectedTarget !== undefined && expectedTarget !== actualTarget) {
+    throw new Error(`E2E_EXPECTED_TARGET '${expectedTarget}' does not match the Node runtime target '${actualTarget}' (${process.platform}/${process.arch}); refusing to select a substitute release archive`);
+  }
+  return actualTarget;
+}
+
 function safeOutput(result) {
   return `${result.stdout ?? ''}${result.stderr ?? ''}`.replace(/-----BEGIN [^-]+PRIVATE KEY-----[\s\S]*?-----END [^-]+PRIVATE KEY-----/g, '[redacted private key]');
 }
@@ -193,6 +201,7 @@ async function installRelease(info, release, releaseRoot, installDir, homeDir, t
 
 export async function prepareRuntime() {
   const info = platformInfo();
+  assertExpectedTarget(info);
   fs.rmSync(workRoot, { recursive: true, force: true });
   const buildDir = path.join(workRoot, 'build');
   const installDir = path.join(workRoot, 'installed');
