@@ -71,13 +71,13 @@ setup flags:
                                         steps, which print copyable URLs
                              The loopback assistant always runs for the GitHub manifest callback.
   --no-browser               do not auto-open URLs; browser-only steps print copyable links
-  --verbose                  show raw engine diagnostics on stderr (retry counters, subprocess commands)
+  --verbose                  show full narration, key help and raw engine diagnostics on stderr
 
 update flags:
   --release-version X.Y.Z    target worker release (required)
   --ui web|terminal          interaction surface (default terminal)
   --no-browser               do not auto-open URLs; browser-only steps print copyable links
-  --verbose                  show raw engine diagnostics on stderr
+  --verbose                  show full narration, key help and raw engine diagnostics on stderr
 
 Notes:
   - Non-terminal stdin/stdout (pipes, CI, files) always gets plain output without ANSI sequences.
@@ -91,6 +91,16 @@ uninstall flags:
   --yes                      skip the typed confirmation
   --keep-local               keep the local state directory
 `
+
+// reportedError marks an error whose concise outcome and resume command were
+// already printed by runSetup/runUpdate. Run must not print it a second time.
+type reportedError struct{ err error }
+
+func (e *reportedError) Error() string         { return e.err.Error() }
+func (e *reportedError) Unwrap() error         { return e.err }
+func (e *reportedError) AlreadyReported() bool { return true }
+
+type alreadyReported interface{ AlreadyReported() bool }
 
 // Run executes the CLI and returns the process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -125,6 +135,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
+		}
+		var reported alreadyReported
+		if errors.As(err, &reported) && reported.AlreadyReported() {
+			return 1
 		}
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
@@ -179,6 +193,23 @@ func (c *commonFlags) releaseFetcher() release.Fetcher {
 	return f
 }
 
+// printCommandOutcome keeps recovery to two short lines. Terminal engine
+// failures have already been rendered by UI.Fail; web and early failures still
+// include their error text here. The complete key reminder is verbose-only.
+func printCommandOutcome(stdout, stderr io.Writer, ui *terminalui.UI, command, resume string, err error, verbose bool) {
+	if err != nil {
+		fmt.Fprintf(stderr, "\n%s stopped", command)
+		if !ui.ErrorShown(err) {
+			fmt.Fprintf(stderr, ": %v", err)
+		}
+		fmt.Fprintln(stderr)
+		fmt.Fprintf(stderr, "Rerun `%s` to resume; completed stages skip, ambiguous steps ask first.\n", resume)
+	} else {
+		fmt.Fprintf(stdout, "\n%s finished. Diagnostics: `mistral-review doctor`.\n", command)
+	}
+	printKeyFootnotesWithUI(ui, verbose)
+}
+
 func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -203,14 +234,14 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	// before either interaction mode starts, and drives the terminal mode.
 	termUI := terminalui.New(stdin, stdout)
 	termUI.SetVerbose(*verbose)
+	defer termUI.Flush()
 
-	printSetupBriefing(stdout, *uiMode)
+	termUI.SetupBriefing(*uiMode, keyCreationURL)
 	if *uiMode == "web" && !stdinIsTerminal(stdin) {
-		fmt.Fprintln(stdout, "Note: stdin is not a terminal. For a fully terminal-driven install use --ui terminal --no-browser")
-		fmt.Fprintln(stdout, "(browser-only steps print copyable URLs); over SSH, forward the loopback port or use terminal mode.")
+		termUI.PrintMuted("Note: stdin is not a terminal; use --ui terminal --no-browser for a fully terminal-driven install.")
 	}
 	if *noBrowser {
-		fmt.Fprintln(stdout, "Browser auto-open is disabled (--no-browser): every browser-only step below prints a copyable URL.")
+		termUI.PrintMuted("Browser auto-open is disabled; browser-only steps print copyable URLs.")
 	}
 	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
 	if err != nil {
@@ -266,25 +297,24 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	assistant.SetStatusFunc(stepStatusFunc(store, provision.SetupSteps))
 	assistant.SetAbortFunc(cancelSetup)
 	assistant.Start()
-	fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
 	if *uiMode == "web" {
+		fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
 		fmt.Fprintf(stdout, "Open %s in your browser to follow the setup.\n", assistant.URL())
 		if err := assistant.Open(assistant.URL()); err != nil {
 			fmt.Fprintf(stderr, "could not open the browser automatically: %v\n", err)
 		}
+	} else if *verbose {
+		// Terminal mode needs the loopback callback for GitHub, but its
+		// internal listener is not part of the default presentation.
+		termUI.PrintMuted("Loopback callback: " + assistant.URL())
 	}
 
 	err = engine.Setup(setupCtx, provision.SetupOptions{
 		ReleaseVersion: *version,
 		FromDisk:       *fromDisk,
 	})
-	printKeyFootnotes(stdout)
-	if err != nil {
-		fmt.Fprintf(stderr, "\nSetup stopped: %v\n", err)
-		fmt.Fprintf(stderr, "Rerun `mistral-review setup` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n")
-	} else {
-		fmt.Fprintf(stdout, "\nSetup finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
-	}
+	termUI.Flush()
+	printCommandOutcome(stdout, stderr, termUI, "Setup", "mistral-review setup", err, *verbose)
 	// Issue #7 lifecycle: an interactive web run keeps the loopback
 	// assistant alive in a bounded way after the engine returns, so the
 	// browser user sees the final page — the completion screen, or the
@@ -299,7 +329,10 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		assistant.Finish(err)
 		assistant.WaitClosed(ctx)
 	}
-	return err
+	if err != nil {
+		return &reportedError{err: err}
+	}
+	return nil
 }
 
 // keepAssistantForFinalPage reports whether the run should keep the loopback
@@ -369,6 +402,8 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 	termUI := terminalui.New(stdin, stdout)
 	termUI.SetVerbose(*verbose)
+	defer termUI.Flush()
+	termUI.UpdateBriefing(*uiMode, keyCreationURL)
 	// Update runs a subset of the setup stages, in this order.
 	termUI.SetSteps(updateSteps)
 	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
@@ -424,13 +459,9 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return err
 	}
 	err = engine.Update(updateCtx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
-	printKeyFootnotes(stdout)
-	if err != nil {
-		fmt.Fprintf(stderr, "\nUpdate stopped: %v\n", err)
-		fmt.Fprintf(stderr, "Rerun `mistral-review update --release-version %s` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n", *version)
-	} else {
-		fmt.Fprintf(stdout, "\nUpdate finished. Rerun `mistral-review doctor` anytime for read-only diagnostics.\n")
-	}
+	termUI.Flush()
+	resume := "mistral-review update --release-version " + *version
+	printCommandOutcome(stdout, stderr, termUI, "Update", resume, err, *verbose)
 	// Issue #7 lifecycle, same as setup: only when a browser actually
 	// loaded the assistant does the run keep it alive in a bounded way for
 	// the final page; automation without a browser exits immediately.
@@ -439,7 +470,10 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		assistant.Finish(err)
 		assistant.WaitClosed(ctx)
 	}
-	return err
+	if err != nil {
+		return &reportedError{err: err}
+	}
+	return nil
 }
 
 func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {

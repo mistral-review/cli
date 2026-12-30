@@ -194,10 +194,12 @@ func TestRunSetupBriefingAndStages(t *testing.T) {
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		"Mistral Review · Setup",
-		"Two authentications are involved",
+		"Mistral Review",
+		"Setup - terminal",
+		"Mode:",
+		"Key:",
 		"Billing:",
-		"Key lifetime:",
+		"process-only",
 		"MISTRAL_API_KEY is set",
 		"[1/11] Preflight",
 		"Confirm the deployment target",
@@ -207,6 +209,15 @@ func TestRunSetupBriefingAndStages(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "Two authentications are involved") {
+		t.Errorf("default briefing retained the long authentication wall:\n%s", out)
+	}
+	if got := strings.Count(out+stderr.String(), "target refused by user"); got != 1 {
+		t.Errorf("failure rendered %d times, want exactly once:\n%s%s", got, out, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Setup stopped") || !strings.Contains(stderr.String(), "Rerun `mistral-review setup`") {
+		t.Errorf("missing concise outcome/resume command:\n%s", stderr.String())
 	}
 	if strings.Contains(out, "\x1b") {
 		t.Errorf("non-TTY output contains ANSI sequences: %q", out)
@@ -373,7 +384,7 @@ func TestHelpMentionsModes(t *testing.T) {
 // authentication uses the GitHub App secrets.
 func TestBriefingDistinguishesRuntimeAuthentications(t *testing.T) {
 	var briefing bytes.Buffer
-	printSetupBriefing(&briefing, "terminal")
+	printSetupBriefing(&briefing, "terminal", true)
 	briefingText := briefing.String()
 
 	for _, want := range []string{
@@ -395,7 +406,7 @@ func TestBriefingDistinguishesRuntimeAuthentications(t *testing.T) {
 	}
 
 	var footnotes bytes.Buffer
-	printKeyFootnotes(&footnotes)
+	printKeyFootnotes(&footnotes, true)
 	footnotesText := footnotes.String()
 	if !strings.Contains(footnotesText, "GitHub App authentication") || !strings.Contains(footnotesText, "managed") {
 		t.Errorf("footnotes must name both runtime authentications:\n%s", footnotesText)

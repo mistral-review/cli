@@ -152,6 +152,16 @@ type UI struct {
 	// disable echo or consume input concurrently on the same terminal.
 	hiddenMu sync.Mutex
 
+	// failureMu protects the last rendered error so the CLI can deduplicate
+	// engine, outcome, and top-level error reporting.
+	failureMu   sync.Mutex
+	lastFailure string
+
+	// compactMu deduplicates short safety summaries for repeated engine
+	// narration; the full text remains available in verbose mode.
+	compactMu    sync.Mutex
+	compactShown map[string]bool
+
 	// onCancel is called when the user aborts an interactive prompt
 	// (Ctrl-C / esc). The entrypoint wires it to the setup context cancel
 	// func so the engine takes its interrupted (resumable) path.
@@ -171,12 +181,13 @@ type UI struct {
 func New(in io.Reader, out io.Writer) *UI {
 	mode := DetectMode(in, out)
 	u := &UI{
-		rawIn:  in,
-		in:     bufio.NewReader(in),
-		out:    newSyncWriter(out),
-		errOut: os.Stderr,
-		mode:   mode,
-		now:    time.Now,
+		rawIn:        in,
+		in:           bufio.NewReader(in),
+		out:          newSyncWriter(out),
+		errOut:       os.Stderr,
+		mode:         mode,
+		now:          time.Now,
+		compactShown: map[string]bool{},
 	}
 	u.color = mode != ModePlain && colorsEnabled(out)
 	if mode != ModePlain && !u.color {
@@ -187,7 +198,7 @@ func New(in io.Reader, out io.Writer) *UI {
 	u.width = 80
 	if f, ok := out.(*os.File); ok && term.IsTerminal(f.Fd()) {
 		if w, _, err := term.GetSize(f.Fd()); err == nil && w > 0 {
-			u.width = clamp(w, 40, 100)
+			u.width = clamp(w, 20, 120)
 		}
 	}
 	u.stages = newStageTracker(u)
@@ -252,8 +263,26 @@ func (u *UI) Mode() Mode { return u.mode }
 // cancelled by the user (Ctrl-C / esc).
 func (u *UI) SetOnCancel(f func()) { u.onCancel = f }
 
-// SetVerbose enables forwarding of raw engine log lines by LogWriter.
+// SetVerbose enables forwarding of raw engine log lines by LogWriter and
+// restores the full informational narration suppressed by the compact view.
 func (u *UI) SetVerbose(v bool) { u.verbose = v }
+
+// Verbose reports whether detailed narration was requested.
+func (u *UI) Verbose() bool { return u.verbose }
+
+// SetWidth overrides the detected terminal width. It is useful to embedders
+// and deterministic rendering tests; normal callers should use New's TTY
+// detection. Widths are kept within the supported 20-120 column range.
+func (u *UI) SetWidth(width int) {
+	if width > 0 {
+		u.width = clamp(width, 20, 120)
+	}
+}
+
+// Flush emits any buffered skipped-stage summary. The cli calls it after the
+// engine returns so a resume consisting entirely of completed stages still
+// produces one compact line.
+func (u *UI) Flush() { u.stages.flush() }
 
 // SetSteps overrides the stage order and total used by ReportStage and the
 // log bridge (default: provision.SetupSteps). The update command passes its
@@ -268,7 +297,7 @@ func (u *UI) Confirm(ctx context.Context, message string) (bool, error) {
 		return u.confirmInteractive(ctx, message)
 	}
 	for {
-		fmt.Fprintf(u.out, "%s [y/N] ", message)
+		u.writePrompt(message, " [y/N] ")
 		line, err := u.readLine(ctx)
 		if err != nil {
 			return false, err
@@ -299,9 +328,9 @@ func (u *UI) Ask(ctx context.Context, prompt, defaultValue string) (string, erro
 		return value, nil
 	}
 	if defaultValue != "" {
-		fmt.Fprintf(u.out, "%s [%s] ", prompt, defaultValue)
+		u.writePrompt(prompt, " ["+defaultValue+"] ")
 	} else {
-		fmt.Fprintf(u.out, "%s ", prompt)
+		u.writePrompt(prompt, " ")
 	}
 	line, err := u.readLine(ctx)
 	if err != nil {
@@ -314,15 +343,27 @@ func (u *UI) Ask(ctx context.Context, prompt, defaultValue string) (string, erro
 	return line, nil
 }
 
-// Show implements provision.UI. While a stage is active the message is
-// indented under its header so transcripts read as stage content.
+// Show implements provision.UI. Routine engine narration is condensed out of
+// the default transcript and remains available with --verbose. Skip prose is
+// always suppressed because the stage tracker renders one aggregate line;
+// warnings, safety instructions, and decisions are never filtered out.
 func (u *UI) Show(ctx context.Context, message string) {
-	message = strings.TrimRight(message, "\n")
-	if u.stages.active() != "" {
-		fmt.Fprintf(u.out, "  %s\n", strings.ReplaceAll(message, "\n", "\n  "))
+	message = strings.TrimRight(message, "\r\n")
+	trimmed := strings.TrimSpace(message)
+	if trimmed == "" || skippedShowPattern.MatchString(trimmed) {
 		return
 	}
-	fmt.Fprintln(u.out, message)
+	if strings.HasPrefix(message, "Setup summary\n") || trimmed == "Setup summary" {
+		u.showSetupSummary(message)
+		return
+	}
+	if u.showCompactDuplicate(message) {
+		return
+	}
+	if !u.verbose && !u.showByDefault(message) {
+		return
+	}
+	u.writeText(message, u.stageIndent(), u.messageColor(message), false)
 }
 
 // Manual implements provision.UI. The block is rendered with Lip Gloss
@@ -331,7 +372,7 @@ func (u *UI) Show(ctx context.Context, message string) {
 // flows keep working.
 func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 	u.renderManualBlock(step)
-	fmt.Fprintf(u.out, "Press Enter once done (%s), or type 'abort' to stop. ", step.ConfirmLabel)
+	u.writePrompt(fmt.Sprintf("Press Enter once done (%s), or type 'abort' to stop.", step.ConfirmLabel), " ")
 	line, err := u.readLine(ctx)
 	if err != nil {
 		return err
@@ -344,11 +385,7 @@ func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 
 // Fail implements provision.UI.
 func (u *UI) Fail(ctx context.Context, err error) {
-	if u.color {
-		fmt.Fprintf(u.out, "%s %v\n", lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")).Render("ERROR:"), err)
-		return
-	}
-	fmt.Fprintf(u.out, "ERROR: %v\n", err)
+	u.PrintError(err)
 }
 
 // Select is an optional typed widget (not part of provision.UI): it asks the
@@ -362,17 +399,18 @@ func (u *UI) Select(ctx context.Context, title string, options []string, default
 	if u.mode == ModeInteractive {
 		return u.selectInteractive(ctx, title, options, defaultValue)
 	}
-	fmt.Fprintln(u.out, title)
+	indent := u.stageIndent()
+	u.writeText(title, indent, colorAmber, true)
 	for i, o := range options {
-		fmt.Fprintf(u.out, "  %d. %s\n", i+1, o)
+		u.writeText(fmt.Sprintf("%d. %s", i+1, o), indent+"  ", colorText, false)
 	}
 	defIdx := indexOf(options, defaultValue)
 	for {
+		prompt := fmt.Sprintf("Enter a number 1-%d:", len(options))
 		if defIdx >= 0 {
-			fmt.Fprintf(u.out, "Enter a number 1-%d [%d]: ", len(options), defIdx+1)
-		} else {
-			fmt.Fprintf(u.out, "Enter a number 1-%d: ", len(options))
+			prompt = fmt.Sprintf("Enter a number 1-%d [%d]:", len(options), defIdx+1)
 		}
+		u.writePrompt(prompt, " ")
 		line, err := u.readLine(ctx)
 		if err != nil {
 			return "", err
@@ -403,16 +441,17 @@ func (u *UI) MultiSelect(ctx context.Context, title string, options []string, de
 	if u.mode == ModeInteractive {
 		return u.multiSelectInteractive(ctx, title, options, defaults)
 	}
-	fmt.Fprintln(u.out, title)
+	indent := u.stageIndent()
+	u.writeText(title, indent, colorAmber, true)
 	for i, o := range options {
 		mark := " "
 		if indexOf(defaults, o) >= 0 {
 			mark = "x"
 		}
-		fmt.Fprintf(u.out, "  %d. [%s] %s\n", i+1, mark, o)
+		u.writeText(fmt.Sprintf("%d. [%s] %s", i+1, mark, o), indent+"  ", colorText, false)
 	}
 	for {
-		fmt.Fprint(u.out, "Enter numbers comma-separated (empty keeps the shown selection, 'none' clears): ")
+		u.writePrompt("Enter numbers comma-separated (empty keeps the shown selection, 'none' clears):", " ")
 		line, err := u.readLine(ctx)
 		if err != nil {
 			return nil, err
@@ -453,7 +492,7 @@ func (u *UI) MultiSelect(ctx context.Context, title string, options []string, de
 // is never written to any output.
 func (u *UI) Hidden(ctx context.Context, prompt string) (string, error) {
 	if u.readSecret != nil {
-		fmt.Fprintf(u.out, "%s ", prompt)
+		u.writePrompt(prompt, " ")
 		return u.readSecret()
 	}
 	f, ok := u.rawIn.(*os.File)
@@ -494,20 +533,22 @@ func (u *UI) Note(ctx context.Context, kind, message string) {
 	if prefix == "" {
 		prefix = "INFO"
 	}
-	if u.color {
-		style := lipgloss.NewStyle().Bold(true)
-		switch kind {
-		case NoteSuccess:
-			style = style.Foreground(lipgloss.Color("2"))
-		case NoteWarning:
-			style = style.Foreground(lipgloss.Color("3"))
-		case NoteError:
-			style = style.Foreground(lipgloss.Color("1"))
-		}
-		fmt.Fprintf(u.out, "%s %s\n", style.Render(prefix), message)
+	color := colorMuted
+	switch kind {
+	case NoteSuccess:
+		color = colorOK
+	case NoteWarning:
+		color = colorAmber
+	case NoteError:
+		color = colorError
+	}
+	// Preserve the historic short plain form for scripts, but use the same
+	// wrapping path for color output and long messages.
+	if !u.color && !messageTooLong(message, u.width) {
+		fmt.Fprintf(u.out, "%s %s\n", prefix, message)
 		return
 	}
-	fmt.Fprintf(u.out, "%s %s\n", prefix, message)
+	u.writeLabel(prefix, message, color, false)
 }
 
 // ReportStage is an optional typed widget (not part of provision.UI): it

@@ -303,10 +303,13 @@ func TestManualConfirmAndAbort(t *testing.T) {
 		t.Errorf("Manual with abort = %v, want abort error", err)
 	}
 	outStr := out.String()
-	for _, want := range []string{"MANUAL STEP: Create the secrets", "1. Open Studio", "Open Studio: https://example.example/studio"} {
+	for _, want := range []string{"Manual: Create the secrets", "1. Open Studio", "2. Paste the values", "Open Studio: https://example.example/studio", "I created the secrets"} {
 		if !strings.Contains(outStr, want) {
 			t.Errorf("manual block missing %q:\n%s", want, outStr)
 		}
+	}
+	if strings.Contains(outStr, "MANUAL STEP") || strings.Contains(outStr, "===") {
+		t.Errorf("manual block retained heavy framing:\n%s", outStr)
 	}
 }
 
@@ -358,17 +361,22 @@ func TestStageTrackerRendering(t *testing.T) {
 	outStr := out.String()
 	for _, want := range []string{
 		"[1/11] Preflight",
-		"  Checking required tools.",
 		"OK   Preflight (1.5s)",
 		"[2/11] Configuration",
 		"ERROR Configuration (2.0s)",
-		"SKIP  Release (already completed)",
+		"Skipped: 1 completed: Release",
 		"[5/11] Deployment",
-		"STOP  Deployment (0.0s) — interrupted; rerun the command to resume",
+		"STOP  Deployment (0.0s) - interrupted; rerun the command to resume",
 	} {
 		if !strings.Contains(outStr, want) {
 			t.Errorf("stage output missing %q:\n%s", want, outStr)
 		}
+	}
+	if strings.Contains(outStr, "Checking required tools") {
+		t.Errorf("routine narration should be hidden unless verbose:\n%s", outStr)
+	}
+	if strings.Contains(outStr, "SKIP") {
+		t.Errorf("skipped stages should be aggregated, not repeated:\n%s", outStr)
 	}
 	if strings.Contains(outStr, "could not persist") {
 		t.Errorf("non-step log line should be suppressed by default:\n%s", outStr)
@@ -428,9 +436,9 @@ func TestSetStepsUpdateSubset(t *testing.T) {
 	}
 }
 
-// TestTranscriptNormalFlow is the golden transcript for a scripted normal
-// flow in plain mode: numbered stages, indented stage content, safe
-// defaults, concise markers. It doubles as the no-ANSI guarantee.
+// TestTranscriptNormalFlow checks a scripted normal flow in plain mode:
+// numbered stages, safe defaults, compact markers and no ANSI. Detailed
+// golden coverage for the new resume rendering lives in render_test.go.
 func TestTranscriptNormalFlow(t *testing.T) {
 	var out, logBuf bytes.Buffer
 	stdin := strings.NewReader("y\noctocat\n")
@@ -458,25 +466,26 @@ func TestTranscriptNormalFlow(t *testing.T) {
 	lw.Write([]byte("step config: done\n"))
 
 	lw.Write([]byte("step release: already done, skipping\n"))
+	u.Flush()
 
 	got := out.String()
-	// Plain-mode capture: typed input is not echoed (no TTY), and the
-	// prompt line is terminated by the UI itself.
-	want := strings.Join([]string{
-		"",
-		"[1/11] Preflight",
-		"  Checking required tools and authenticated sessions (read-only).",
-		"Confirm the deployment target: organization \"Test Org\", workspace \"Test Workspace\". [y/N] ",
-		"  OK   Preflight (1.2s)",
-		"",
-		"[2/11] Configuration",
-		"GitHub owner login (user or organization name) ",
-		"  OK   Configuration (0.3s)",
-		"  SKIP  Release (already completed)",
-		"",
-	}, "\n")
-	if got != want {
-		t.Errorf("transcript mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, want)
+	for _, want := range []string{
+		"> [1/11] Preflight",
+		"Confirm the deployment target",
+		"OK   Preflight (1.2s)",
+		"> [2/11] Configuration",
+		"GitHub owner login (user or organization name)",
+		"OK   Configuration (0.3s)",
+		"Skipped: 1 completed: Release",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("transcript missing %q:\n%s", want, got)
+		}
+	}
+	for _, unwanted := range []string{"Checking required tools", "SKIP", "already completed"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("transcript retained duplicated/routine text %q:\n%s", unwanted, got)
+		}
 	}
 	if strings.Contains(got, "\x1b") {
 		t.Errorf("transcript contains ANSI sequences: %q", got)

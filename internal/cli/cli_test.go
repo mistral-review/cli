@@ -94,6 +94,7 @@ type e2eServices struct {
 	relSrv            *httptest.Server
 	pemPEM            string
 	deploymentSecrets []json.RawMessage
+	deployed          bool
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
@@ -137,6 +138,18 @@ func newE2EServices(t *testing.T) *e2eServices {
 		count("triggers")
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	iMux.HandleFunc("/v1/secrets/workspaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		count("secret.put")
+		// Decode and discard the fake value. Never log or persist it.
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{}`)
+	})
 	// managedView returns the documented ManagedDeploymentResponse shape.
 	// PATCHed bindings are retained so a subsequent detail GET can verify the
 	// same read-back contract as the installed-process harness.
@@ -158,6 +171,31 @@ func newE2EServices(t *testing.T) *e2eServices {
 			"stopped":    false,
 		}
 	}
+	iMux.HandleFunc("/v1/workflows/deployments", func(w http.ResponseWriter, r *http.Request) {
+		count("deployment.list")
+		s.mu.Lock()
+		deployed := s.deployed
+		s.mu.Unlock()
+		deployments := []any{}
+		if deployed {
+			deployments = append(deployments, map[string]any{
+				"id":                  "dep-1",
+				"name":                "mistral-review-worker",
+				"created_at":          "2026-01-01T00:00:00Z",
+				"updated_at":          "2026-01-01T00:00:00Z",
+				"last_heartbeat":      "2026-01-01T00:00:00Z",
+				"is_active":           true,
+				"worker_count":        1,
+				"active_worker_count": 1,
+				"managed":             managedView(),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"deployments":  deployments,
+			"next_cursor":  nil,
+			"workspace_id": "ws-1",
+		})
+	})
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		count("deployment." + r.Method)
 		switch r.Method {
@@ -224,6 +262,12 @@ func (s *e2eServices) count(key string) int {
 	return s.counts[key]
 }
 
+func (s *e2eServices) markDeployed() {
+	s.mu.Lock()
+	s.deployed = true
+	s.mu.Unlock()
+}
+
 // writeE2EDeploymentBlock simulates the real deploy tool writing the
 // deployment target block into the extracted mistral.json.
 func writeE2EDeploymentBlock(t *testing.T, workDir string) {
@@ -264,6 +308,7 @@ func TestSetupEndToEnd(t *testing.T) {
 	deployFunc = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
 		deployCalls = append(deployCalls, org+"/"+workspace)
 		writeE2EDeploymentBlock(t, workDir)
+		services.markDeployed()
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
@@ -300,8 +345,7 @@ func TestSetupEndToEnd(t *testing.T) {
 		// github_app: no stdin; the test plays the browser over HTTP below
 		"y", // confirm derived bot login/keyword
 		"y", // confirm deploy
-		"y", // confirm the deploy created a NEW deployment
-		"",  // manual: secrets created in Studio
+		"y", // confirm automatic workspace secret writes
 		"y", // confirm bindings
 		"y", // confirm webhook creation
 		"y", // confirm trigger creation
@@ -482,6 +526,7 @@ func TestStatusPageConcurrentWithEngine(t *testing.T) {
 	newRunner = func() preflight.Runner { return fakeRunner{} }
 	deployFunc = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
 		writeE2EDeploymentBlock(t, workDir)
+		services.markDeployed()
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
@@ -492,7 +537,7 @@ func TestStatusPageConcurrentWithEngine(t *testing.T) {
 	stderr := &syncBuffer{}
 	stdin := strings.NewReader(strings.Join([]string{
 		"y", "", "octocat", "octocat/hello", "", "", "n", "octocat", "", "", "n",
-		"y", "y", "y", "", "y", "y", "y", "y", "", "n",
+		"y", "y", "y", "y", "y", "y", "y", "", "n",
 	}, "\n"))
 
 	done := make(chan int, 1)

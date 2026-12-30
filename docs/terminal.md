@@ -28,7 +28,7 @@ The terminal UI selects its display mode automatically:
 | --- | --- | --- |
 | `plain` | stdin or stdout is not a TTY, or `TERM=dumb` | Line-based prompts and output with no ANSI color sequences. |
 | `accessible` | TTY and `MISTRAL_REVIEW_ACCESSIBLE` is set | Line-based, screen-reader-friendly prompts on the TTY. |
-| `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and Lip Gloss styling; width is clamped to 40-100 columns. |
+| `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and warm Lip Gloss styling; width is clamped to 20-120 columns. |
 
 `NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default;
 confirmation defaults to **No**, and permissive or cost-incurring choices are
@@ -36,9 +36,28 @@ never implicit. Finite choices use selectors where the active UI supports
 them, with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
 current prompt through the setup context; rerun the same command to resume.
 
-`--verbose` forwards additional engine diagnostics to stderr. Use it only when
-the extra operational detail is appropriate; known credential values are
-redacted, but verbose output is not a place to paste or inspect secrets.
+The default transcript is intentionally compact. It shows the original pixel
+Mistral Review mark (warm amber/orange in interactive color mode, ASCII in
+plain/accessible/NO_COLOR modes), four short setup facts (mode, key handling,
+billing and authentication), the current stage and the actual decision. Routine
+engine narration is omitted rather than repeated. Explicit warnings, safety
+instructions, mandatory confirmations and recovery text remain visible;
+repeated rights/authentication/allowlist paragraphs collapse to one short
+reminder per topic.
+
+`--verbose` restores the full narration and key/authentication help and
+forwards additional engine diagnostics to stderr. Use it only when the extra
+operational detail is appropriate; known credential values are redacted, but
+verbose output is not a place to paste or inspect secrets. Ordinary prose wraps
+to the detected width. Copyable URLs, flags and commands are kept intact even
+when an unusually narrow terminal cannot fit the whole token on one line.
+
+Manual steps use a small `Manual` heading and compact lists, not a large framed
+wall. Blank separator instructions and duplicate lines/links are removed;
+every non-empty instruction, including PEM and safety notes, remains available.
+The confirmation label and abort path are always shown. Terminal mode does not
+print the internal loopback listener unless `--verbose` is requested; browser
+mode still prints its loopback URL.
 
 ## Stages and recovery
 
@@ -50,44 +69,44 @@ Webhook, Trigger, Hook URL, Install, Verify
 ```
 
 Update uses the subset `Preflight`, `Release`, `Deployment`, `Secrets`,
-`Verify`. Terminal stage markers are `OK`, `ERROR`, `STOP` (interrupted) and
-`SKIP` (already completed), with elapsed time when available.
+`Verify`. Terminal stage markers are `OK`, `ERROR` and `STOP` (interrupted),
+with elapsed time when available. Completed stages are buffered and rendered
+as one aggregate `Resume`/`Skipped` line before the next active stage or at run
+end; the default transcript does not print one `SKIP` line per stage. Interactive
+mode uses warm amber current-stage headers and quiet green/red status markers;
+plain and accessible modes retain ASCII markers.
 
 These transcripts are synthetic examples, not promises about live output or
 timing:
 
 ```text
-Mistral Review - Setup
-======================
-Interaction mode: terminal (--ui terminal).
-Billing: the target workspace may be billed for Mistral runtime usage.
-Automatic pull-request reviews are opt-in and can increase cost.
+||##  Mistral Review
+||#####  Setup - terminal
+Mode:    terminal; browser only for GitHub/Studio
+Key:     MISTRAL_API_KEY via env or hidden prompt; memory only, never stored/logged
+Billing: workspace usage is billed; mention-only default, auto PR reviews opt-in
+Auth:    CLI + key must share a workspace; runtime auth separate
+Details: --verbose or mistral-review help
 
-[1/11] Preflight
-  Checking required tools and authenticated sessions (read-only).
-  Mistral target before any creation - Organization: Example Org | Workspace: Example Workspace.
-Confirm the deployment target: organization "Example Org", workspace "Example Workspace". [y/N] y
+> [1/11] Preflight
+  Confirm the deployment target: organization "Example Org", workspace "Example Workspace". [y/N]
   OK   Preflight (2.1s)
-
-[3/11] Release
-  Downloading worker release v0.1.0 and verifying its SHA256.
-  OK   Release (1.2s)
 ```
 
 ```text
-[5/11] Deployment
-  Running: mistral apps deploy --organization <org> --workspace <workspace> --from-disk ...
-ERROR: deploy failed; raw output withheld because it may contain secrets.
-Setup stopped. Rerun `mistral-review setup` to resume; ambiguous steps require reconciliation.
+> [5/11] Deployment
+  ERROR: deploy failed; raw output withheld because it may contain secrets.
+  ERROR Deployment (1.2s)
+Setup stopped
+Rerun `mistral-review setup` to resume; completed stages skip, ambiguous steps ask first.
 ```
 
 ```text
-[1/11] Preflight
-  Step "preflight" already completed - skipping.
-  SKIP  Preflight (already completed)
-[2/11] Configuration
-  Step "config" already completed - skipping.
-  SKIP  Configuration (already completed)
+Key:     MISTRAL_API_KEY is set; value never displayed; memory only
+Resume: skipped 5: Preflight, Config, Release, GitHub App, Deploy
+
+> [6/11] Secrets
+  Confirm the exact workspace secret names before any write. [y/N]
 ```
 
 An interruption before a remote call is normally safe to retry. An interruption
@@ -214,7 +233,10 @@ billed to the workspace.
 
 Unit and simulated tests cover plain/accessible prompting, hidden-input
 refusal on non-TTY input, cancellation, stage rendering, redaction and resume
-behavior. The hidden-input path is additionally exercised against real
+behavior. Terminal regressions also cover five-stage resume coalescing,
+trailing flushes, 80/120-column wrapping, copyable URL/flag preservation,
+manual blank/duplicate removal, warning and confirmation visibility, warm
+pixel-mark colors, and wrapped-error deduplication. The hidden-input path is additionally exercised against real
 pseudo-terminals (PTYs) on macOS and Linux: echo state during and after the
 read, echo restoration on cancellation, absence of a stale reader afterwards,
 the `TERM=dumb` and redirected-stdout prompt paths, and a masked interactive
