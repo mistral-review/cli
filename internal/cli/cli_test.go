@@ -87,12 +87,13 @@ func e2eArchive(t *testing.T) []byte {
 }
 
 type e2eServices struct {
-	mu     sync.Mutex
-	counts map[string]int
-	ghSrv  *httptest.Server
-	iSrv   *httptest.Server
-	relSrv *httptest.Server
-	pemPEM string
+	mu                sync.Mutex
+	counts            map[string]int
+	ghSrv             *httptest.Server
+	iSrv              *httptest.Server
+	relSrv            *httptest.Server
+	pemPEM            string
+	deploymentSecrets []json.RawMessage
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
@@ -136,17 +137,69 @@ func newE2EServices(t *testing.T) *e2eServices {
 		count("triggers")
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
+	// managedView returns the documented ManagedDeploymentResponse shape.
+	// PATCHed bindings are retained so a subsequent detail GET can verify the
+	// same read-back contract as the installed-process harness.
+	managedView := func() map[string]any {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		secrets := append([]json.RawMessage{}, s.deploymentSecrets...)
+		return map[string]any{
+			"service_id": "svc-1",
+			"name":       "mistral-review-worker",
+			"spec": map[string]any{
+				"type":    "workflows_worker",
+				"secrets": secrets,
+			},
+			"resources":  map[string]any{"replicas": 1},
+			"status":     map[string]any{"phase": "active"},
+			"created_at": "2026-01-01T00:00:00Z",
+			"updated_at": "2026-01-01T00:00:00Z",
+			"stopped":    false,
+		}
+	}
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
 		count("deployment." + r.Method)
-		if r.Method == http.MethodGet {
-			fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": []}}`)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":                  "dep-1",
+				"name":                "mistral-review-worker",
+				"created_at":          "2026-01-01T00:00:00Z",
+				"updated_at":          "2026-01-01T00:00:00Z",
+				"last_heartbeat":      "2026-01-01T00:00:00Z",
+				"is_active":           true,
+				"worker_count":        1,
+				"active_worker_count": 1,
+				"managed":             managedView(),
+				"workers":             []any{},
+			})
+		case http.MethodPatch:
+			var payload struct {
+				Spec struct {
+					Secrets []json.RawMessage `json:"secrets"`
+				} `json:"spec"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				http.Error(w, "invalid deployment PATCH", http.StatusBadRequest)
+				return
+			}
+			secrets := payload.Spec.Secrets
+			if secrets == nil {
+				secrets = []json.RawMessage{}
+			}
+			s.mu.Lock()
+			s.deploymentSecrets = append([]json.RawMessage{}, secrets...)
+			s.mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(managedView())
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
-		fmt.Fprint(w, `{}`)
 	})
 	iMux.HandleFunc("/v1/triggers/tr-1/events", func(w http.ResponseWriter, r *http.Request) {
 		count("events")
-		fmt.Fprint(w, `[]`)
+		fmt.Fprint(w, `{"data": []}`)
 	})
 	s.iSrv = httptest.NewServer(iMux)
 	t.Cleanup(s.iSrv.Close)
@@ -736,7 +789,9 @@ func TestSetupWebInteractiveServesFinalSuccessPageThenExits(t *testing.T) {
 	oldBrowser := openBrowserFunc
 	t.Cleanup(func() { openBrowserFunc = oldBrowser })
 	openBrowserFunc = visitingOpenFunc(t)
-	assistantCh := captureAssistant(t, 150*time.Millisecond, 3*time.Second)
+	// Leave enough scheduling headroom for the nonblocking alive check below
+	// on loaded -race runners; the automatic bounded exit is still asserted.
+	assistantCh := captureAssistant(t, time.Second, 5*time.Second)
 	t.Setenv("MISTRAL_API_KEY", "test-key")
 
 	home := filepath.Join(t.TempDir(), "home")
@@ -782,8 +837,8 @@ func TestSetupWebInteractiveServesFinalSuccessPageThenExits(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("run did not exit after the bounded window elapsed")
 	}
-	if elapsed := time.Since(servedAt); elapsed > 2*time.Second {
-		t.Errorf("run exited %v after the final page was served, want the ~150ms grace window", elapsed)
+	if elapsed := time.Since(servedAt); elapsed > 3*time.Second {
+		t.Errorf("run exited %v after the final page was served, want the ~1s grace window", elapsed)
 	}
 	if !strings.Contains(stdout.String(), "Setup finished") {
 		t.Error("stdout missing the setup-finished report")

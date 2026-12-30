@@ -4,23 +4,42 @@ import { assertNoSensitiveText, redact } from './process.mjs';
 const contexts = new WeakMap();
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function isTransientPageError(error) {
+  return /navigating|changing the content|execution context|target closed|connection/i.test(String(error?.message ?? error));
+}
+
+async function settlePageAction(promise) {
+  try {
+    return await promise;
+  } catch (error) {
+    if (!isTransientPageError(error)) throw error;
+    return null;
+  }
+}
+
 async function capture(page, stack, state) {
   const deadline = Date.now() + 20_000;
   let lastError;
   while (Date.now() < deadline) {
+    let html;
+    let body;
     try {
-      const html = await page.content();
-      const body = await page.locator('body').innerText();
-      assertNoSensitiveText(html, stack, 'browser HTML');
-      state.html.push(html);
-      return body;
+      html = await page.content();
+      body = await page.locator('body').innerText();
     } catch (error) {
       lastError = error;
-      if (!/navigating|changing the content|execution context|target closed/i.test(error.message)) throw error;
+      if (!isTransientPageError(error)) throw error;
       await sleep(25);
+      continue;
     }
+    // Keep the leak assertion outside the transient-navigation catch: a
+    // sensitive-value failure must always fail the journey, never be retried
+    // or converted into an empty final page.
+    assertNoSensitiveText(html, stack, 'browser HTML');
+    state.html.push(html);
+    return body;
   }
-  throw lastError;
+  throw lastError ?? new Error('browser page capture did not complete');
 }
 
 export async function newBrowserContext(browser, stack) {
@@ -233,6 +252,41 @@ async function registrationFromPage(page) {
   return relative ? new URL(relative.replaceAll('&amp;', '&'), page.url()).toString() : null;
 }
 
+export async function capturePage(page, stack) {
+  return capture(page, stack, stateFor(page));
+}
+
+function closeForm(page) {
+  return page.locator('form[action*="/api/close"]');
+}
+
+// Dismiss the final page through its native Close form. The confirmation is
+// captured with the same sensitive-text checks as every other page; only a
+// transient navigation failure may be ignored while the process shuts down.
+export async function dismissViaClose(page, stack) {
+  const navigation = settlePageAction(page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 20_000 }));
+  await closeForm(page).locator('button[type="submit"], button:not([type])').first().click();
+  await navigation;
+  return capturePage(page, stack);
+}
+
+export async function waitForFinalPage(page, stack, assistantURL, timeout = 20_000) {
+  const deadline = Date.now() + timeout;
+  await settlePageAction(page.goto(assistantURL, { waitUntil: 'domcontentloaded', timeout: 5_000 }));
+  while (Date.now() < deadline) {
+    if (await closeForm(page).count()) return;
+    await settlePageAction(page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }));
+    await sleep(40);
+  }
+  const body = await page.locator('body').innerText().catch(() => '');
+  throw new Error(`final page with the close form never appeared\n${redact(body, stack)}`);
+}
+
+// Drive the installed web journey through native forms. A visited assistant
+// keeps serving its final page after the engine returns, so detect that page,
+// capture the outcome, and dismiss it explicitly instead of waiting for the
+// process to exit on its own. keepFinalPage leaves it up for lifecycle
+// assertions; all page captures retain the credential-leak checks.
 export async function driveWebSetup(page, stack, session, scenario = {}) {
   const state = stateFor(page);
   const assistantURL = session.assistantURL();
@@ -240,6 +294,7 @@ export async function driveWebSetup(page, stack, session, scenario = {}) {
   await openAssistant(page, stack, assistantURL);
   const prompts = [];
   let handledRegistration = null;
+  let finalText = '';
   const deadline = Date.now() + (scenario.timeout ?? 150_000);
   while (Date.now() < deadline) {
     if (session.exitCode !== null) break;
@@ -252,12 +307,9 @@ export async function driveWebSetup(page, stack, session, scenario = {}) {
     const form = responseForm(page);
     if (await form.count()) {
       // Capture the current prompt before answering it. In particular, the
-      // verification prompt is rendered after the engine appends its summary;
-      // the listener may close as soon as that prompt is answered.
-      await page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }).catch(() => {});
-      await capture(page, stack, state).catch((error) => {
-        if (!/navigating|connection|target closed/i.test(error.message)) throw error;
-      });
+      // verification prompt is rendered after the engine appends its summary.
+      await settlePageAction(page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }));
+      await capturePage(page, stack);
       const freshForm = responseForm(page);
       if (!await freshForm.count()) continue;
       const prompt = await readPrompt(freshForm);
@@ -267,21 +319,23 @@ export async function driveWebSetup(page, stack, session, scenario = {}) {
       if (result.url.includes('/api/respond')) throw new Error(`native form was rejected: ${redact(result.text, stack)}`);
       continue;
     }
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }).catch(() => {});
+    // No pending prompt: either the run is still working, or it ended and
+    // the assistant serves the final page with its close form.
+    if (await closeForm(page).count()) {
+      finalText = await capturePage(page, stack);
+      if (scenario.keepFinalPage) {
+        return { prompts, finalText, state, exit: { code: session.exitCode, signal: session.signal } };
+      }
+      await dismissViaClose(page, stack);
+      break;
+    }
+    await settlePageAction(page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }));
     await sleep(40);
   }
   if (session.exitCode === null) {
-    const exit = await session.waitForExit(1_000).catch(() => null);
+    const exit = await session.waitForExit(15_000).catch(() => null);
     if (!exit) throw new Error(`web journey did not finish\n${session.safeOutput()}`);
   }
-  if (session.exitCode === 0) {
-    await page.reload({ waitUntil: 'domcontentloaded', timeout: 5_000 }).catch(() => {});
-    await sleep(40);
-  }
-  const finalText = await capture(page, stack, state);
+  if (!finalText) finalText = await capturePage(page, stack);
   return { prompts, finalText, state, exit: { code: session.exitCode, signal: session.signal } };
-}
-
-export function browserState(page) {
-  return stateFor(page);
 }

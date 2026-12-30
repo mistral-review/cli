@@ -131,6 +131,7 @@ other production backdoors** in this harness.
 | Native web forms (#6, #10) | Clean Chromium and WebKit journeys using real form clicks/submissions with JavaScript disabled; target and cost consent; text inputs; manual confirmations; manifest callback; Abort. |
 | Stale and hostile submissions (#6, #10) | Two tabs holding the same `prompt_id`, a repeated/out-of-order submission, bad token, foreign origin, non-sensitive recovery and proof that the current prompt does not advance. |
 | Wizard journey and reporting (#7, #10) | Prompt transitions through all setup stages, automatic deployment identity, exact resource-creation counts, final review/doctor guidance and browser-content leak scans. |
+| Final-page lifecycle (#7) | A web run whose assistant home page was actually visited keeps serving its final outcome for a bounded window; the shared browser driver captures that page and dismisses it through the native Close form. Web automation with no visit exits without waiting; terminal mode never enters the window. |
 | Authentication and billing (#8) | Setup briefing, missing key, synthetic 403 invalid/insufficient key, rejected target, opt-out of automatic reviews, no provisioning-key persistence or worker binding. |
 | Terminal mode (#9) | Actual executable in plain non-TTY mode: clean setup, invalid input, refusal, manifest callback, interruption, verified resume, update, final status and read-only doctor. Unknown confirmations fail closed rather than receiving a guessed answer. |
 | Stable target and identity (#11, #13) | Display-name rename with the same workspace ID, changed workspace ID stopped before App/deploy/mutations, stable-ID deploy arguments, automatic created identity, same deployment ID on update, and interrupted-deploy reuse without a second App or deploy. |
@@ -206,9 +207,13 @@ change without updating the tests:
   (`stack.deploymentActive`) for the inactive-worker refusal journey. Automatic
   secret writes use the documented workspace-secret path and JSON
   `{ "value": "..." }` shape.
-- The actionable summary is rendered before the first-review confirmation.
-  This matters because the current CLI closes its listener immediately after
-  setup exits; a post-exit reload cannot be relied upon.
+- The actionable summary is rendered before the first-review confirmation,
+  and the shared driver captures every prompt before answering it. After the
+  engine returns, only a web run with an observed home-page visit enters the
+  bounded final-page window; the driver captures that outcome and uses the
+  native Close form rather than relying on a post-exit reload. Web automation
+  without a visit closes immediately, and terminal mode never enters the
+  window.
 
 Limits are explicit rather than silently skipped:
 
