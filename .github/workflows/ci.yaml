@@ -98,6 +98,34 @@ jobs:
       - name: Run compiled CLI, native browser, terminal and installed-artifact journeys
         run: pnpm --dir tests/e2e test
 
+  webui:
+    # Browser checks for the embedded loopback web assistant
+    # (tests/webui/browser-check.mjs) with its OWN separate npm dependencies
+    # (tests/webui/package.json + package-lock.json — npm, not the pnpm
+    # setup of tests/e2e). Ubuntu only: both Chromium and WebKit run there.
+    # The harness uses synthetic prompts on loopback: no real GitHub/Mistral
+    # credentials or cloud resources are used.
+    name: webui (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/webui/package.json
+      - name: Install the webui check dependencies from the frozen lockfile
+        working-directory: tests/webui
+        run: npm ci
+      - name: Install Chromium and WebKit with Linux dependencies
+        working-directory: tests/webui
+        run: npx playwright install --with-deps chromium webkit
+      - name: Run the webui browser checks
+        working-directory: tests/webui
+        run: node browser-check.mjs
+
   install-sh:
     # Same decoupling as the go job: check name stays `install.sh (macos-latest)`
     # (matrix.os) while the actual macOS runner is `macos-26-intel` (matrix.runner)

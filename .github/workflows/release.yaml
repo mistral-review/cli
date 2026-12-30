@@ -20,11 +20,22 @@
 #      vet and the race-enabled tests, then runs GoReleaser ONCE with
 #      --skip=publish (the release pipe is also disabled in .goreleaser.yaml)
 #      to produce the six archives + checksums.txt, verifies the asset names,
-#      the LICENSE/README.md/skill/SKILL.md entries and the checksums, runs
-#      the complete process/browser/terminal suite against the installed
-#      native release artifact, and only then hands the seven files to the
-#      publish job as a workflow artifact;
-#   4. the publish job (environment `release`, contents: write + packages:
+#      the LICENSE/README.md/skill/SKILL.md entries and the checksums, and
+#      hands the seven files to the rest of the workflow as a workflow
+#      artifact;
+#   4. the verify job (contents: read — read-only) is a six-leg matrix on
+#      standard GitHub-hosted runners only (linux amd64/arm64, windows
+#      amd64/arm64, macos amd64/arm64 — no paid larger runners). Each leg
+#      downloads the SAME uploaded artifact, installs its native archive
+#      with the repository's real installer and runs the journey suite
+#      against that installed binary, so every one of the six contracted
+#      artifacts is executed on its own OS/architecture before publication
+#      (Windows arm64 runs the terminal and release journeys only:
+#      Playwright ships no browsers for Windows arm64);
+#   5. the webui job (contents: read — read-only, Ubuntu) runs
+#      tests/webui/browser-check.mjs with its own separate npm dependencies
+#      against the checked-out release SHA;
+#   6. the publish job (environment `release`, contents: write + packages:
 #      write) performs NO checkout and executes NO repository code: it
 #      re-validates tag -> SHA through the GitHub API (annotated tags
 #      included) and the commit's containment in main, refuses to replace an
@@ -39,8 +50,9 @@
 # themselves. This workflow never depends on an approval happening.
 #
 # Artifacts: GoReleaser builds the archives ONCE (build job); the same bytes
-# go to the GitHub Release and, via ORAS, to the OCI mirror. No binary is
-# ever rebuilt for a second target. Contract: docs/release-contract.md.
+# are executed by the six verify legs on their native runners, then go to
+# the GitHub Release and, via ORAS, to the OCI mirror. No binary is ever
+# rebuilt for a second target. Contract: docs/release-contract.md.
 name: release
 
 on:
@@ -143,7 +155,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      checksums_sha256: ${{ steps.verify.outputs.checksums_sha256 }}
+      checksums_sha256: ${{ steps.dist-check.outputs.checksums_sha256 }}
     steps:
       # Check out the exact commit SHA resolved by the validate job — never a
       # tag or branch name (a branch and a tag can share the name vX.Y.Z).
@@ -169,7 +181,7 @@ jobs:
         # No GITHUB_TOKEN is passed: --skip=publish (and release.disable in
         # .goreleaser.yaml) means GoReleaser only writes dist/ and never
         # talks to the GitHub Releases API.
-      - id: verify
+      - id: dist-check
         name: Verify asset names, LICENSE entries and checksums
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -219,20 +231,7 @@ jobs:
           # Record the hash of checksums.txt itself so the publish job can
           # detect any tampering with the artifact transfer.
           echo "checksums_sha256=$(sha256sum checksums.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version-file: tests/e2e/package.json
-      - name: Install the pinned pnpm release for the e2e gate
-        run: npm install --global pnpm@11.25.0
-      - name: Install e2e dependencies from the frozen lockfile
-        run: pnpm --dir tests/e2e install --frozen-lockfile
-      - name: Install Chromium and WebKit for the release gate
-        run: pnpm --dir tests/e2e exec playwright install --with-deps chromium webkit
-      - name: Run all journeys against the installed native release artifact
-        env:
-          E2E_RELEASE_DIR: dist
-        run: pnpm --dir tests/e2e test
-      - name: Hand the exact release assets to the publish job
+      - name: Hand the exact release assets to the verify and publish jobs
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mistral-review-dist
@@ -247,9 +246,127 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  verify:
+    # Execution gate: the release used to execute only the Ubuntu native
+    # artifact. Each leg below downloads the SAME artifact uploaded by the
+    # build job, installs its native archive with the repository's real
+    # installer (install.sh / install.ps1, served loopback-only by the e2e
+    # harness) and runs the journey suite against that installed binary — on
+    # its own OS and architecture. All legs are read-only (contents: read)
+    # and run on standard GitHub-hosted runners only (no paid larger
+    # runners). The e2e harness selects the native asset for the leg's
+    # OS/architecture from the downloaded dist and refuses to substitute
+    # another binary; the release spec additionally requires all six
+    # contracted assets in dist on every leg.
+    name: verify (${{ matrix.target }})
+    needs: [validate, build]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux_amd64
+            runner: ubuntu-latest
+          - target: linux_arm64
+            # Standard hosted arm64 Linux.
+            runner: ubuntu-24.04-arm
+          - target: windows_amd64
+            runner: windows-latest
+          - target: windows_arm64
+            # Standard hosted arm64 Windows. Playwright ships no browser
+            # builds for Windows arm64, so this leg runs the terminal and
+            # release journeys only (conditional steps below).
+            runner: windows-11-arm
+          - target: darwin_amd64
+            # Standard hosted Intel x64 macOS (same pin as ci.yaml).
+            runner: macos-26-intel
+          - target: darwin_arm64
+            # Standard hosted Apple Silicon macOS, pinned to the macos-15
+            # label rather than the macos-latest alias (see the ci.yaml
+            # comment about hosted arm64 macOS capacity).
+            runner: macos-15
+    steps:
+      # Check out the exact commit SHA resolved by the validate job — the
+      # harness scripts, installers and stub are repository code, but this
+      # job is read-only (contents: read) and never publishes.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+      - name: Download the exact assets built by the build job
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mistral-review-dist
+          path: dist
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/e2e/package.json
+      - name: Install the pinned pnpm release
+        run: npm install --global pnpm@11.25.0
+      - name: Install e2e dependencies from the frozen lockfile
+        run: pnpm --dir tests/e2e install --frozen-lockfile
+      - name: Install Chromium and WebKit with Linux dependencies
+        if: runner.os == 'Linux'
+        run: pnpm --dir tests/e2e exec playwright install --with-deps chromium webkit
+      - name: Install Chromium and WebKit on macOS
+        if: runner.os == 'macOS'
+        run: pnpm --dir tests/e2e exec playwright install chromium webkit
+      - name: Install Chromium on Windows x64
+        if: runner.os == 'Windows' && matrix.target == 'windows_amd64'
+        run: pnpm --dir tests/e2e exec playwright install chromium
+      - name: Run all journeys against the installed release artifact
+        if: matrix.target != 'windows_arm64'
+        env:
+          E2E_RELEASE_DIR: dist
+        run: pnpm --dir tests/e2e test
+      - name: Run terminal and release journeys against the installed release artifact (no Playwright browsers on Windows arm64)
+        if: matrix.target == 'windows_arm64'
+        env:
+          E2E_RELEASE_DIR: dist
+        run: pnpm --dir tests/e2e test --project=terminal --project=release
+
+  webui:
+    # Browser checks for the embedded loopback web assistant
+    # (tests/webui/browser-check.mjs) with its OWN separate npm dependencies
+    # (tests/webui/package.json + package-lock.json — npm, not the pnpm
+    # setup of tests/e2e). Read-only; runs against the checked-out release
+    # SHA on Ubuntu, where both Chromium and WebKit are available. The
+    # harness uses synthetic prompts only: no credentials, no real upstream
+    # services.
+    name: webui browser checks (ubuntu-latest)
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/webui/package.json
+      - name: Install the webui check dependencies from the frozen lockfile
+        working-directory: tests/webui
+        run: npm ci
+      - name: Install Chromium and WebKit with Linux dependencies
+        working-directory: tests/webui
+        run: npx playwright install --with-deps chromium webkit
+      - name: Run the webui browser checks
+        working-directory: tests/webui
+        run: node browser-check.mjs
+
   publish:
     name: Publish GitHub Release + OCI mirror (no repo code executed)
-    needs: [validate, build]
+    needs: [validate, build, verify, webui]
     runs-on: ubuntu-latest
     # The environment applies whatever protection rules the repository
     # configures (required reviewers, wait timer). As of writing none are

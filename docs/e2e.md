@@ -3,9 +3,11 @@
 `tests/e2e` exercises the **compiled and installed CLI**, not in-process
 handlers. It covers the process, native-browser, terminal, resumption,
 credential-containment and installed-artifact requirements of issues #6–#13,
-with #10 as the release-gate umbrella. The web agent owns `internal/webui`,
-`tests/webui`, prompt presentation and representative screenshots; this suite
-owns process/browser journeys and does not duplicate those files.
+with #10 as the release-gate umbrella. Browser-level checks of the embedded
+web assistant itself (prompt presentation, representative screenshots) live
+in `tests/webui/browser-check.mjs` with their own separate npm dependencies;
+this suite covers the process/browser journeys of the installed CLI and does
+not duplicate those files.
 
 ## Run locally
 
@@ -109,20 +111,24 @@ other production backdoors** in this harness.
 | --- | --- |
 | Native web forms (#6, #10) | Clean Chromium and WebKit journeys using real form clicks/submissions with JavaScript disabled; target and cost consent; text inputs; manual confirmations; manifest callback; Abort. |
 | Stale and hostile submissions (#6, #10) | Two tabs holding the same `prompt_id`, a repeated/out-of-order submission, bad token, foreign origin, non-sensitive recovery and proof that the current prompt does not advance. |
-| Wizard journey and reporting (#7, #10) | Prompt transitions through all setup stages, automatic deployment identity, exact resource-creation counts, final review/doctor guidance and browser-content leak scans. Presentation screenshots remain with the web agent. |
+| Wizard journey and reporting (#7, #10) | Prompt transitions through all setup stages, automatic deployment identity, exact resource-creation counts, final review/doctor guidance and browser-content leak scans. |
 | Authentication and billing (#8) | Setup briefing, missing key, synthetic 403 invalid/insufficient key, rejected target, opt-out of automatic reviews, no provisioning-key persistence or worker binding. |
 | Terminal mode (#9) | Actual executable in plain non-TTY mode: clean setup, invalid input, refusal, manifest callback, interruption, verified resume, update, final status and read-only doctor. Unknown confirmations fail closed rather than receiving a guessed answer. |
 | Stable target and identity (#11, #13) | Display-name rename with the same workspace ID, changed workspace ID stopped before App/deploy/mutations, stable-ID deploy arguments, automatic created identity, same deployment ID on update, and interrupted-deploy reuse without a second App or deploy. |
 | Mutation freshness and active worker (#11–#13) | Request-log ordering proof that the secret PUT queue and the replacing binding PATCH are each preceded by a fresh deployment read (stable ID + confirmed workspace + active worker) that postdates the App creation; an inactive worker (`is_active=false` served coherently by list and detail) refuses all secret writes before any PUT/PATCH. |
 | Workspace secrets (#12) | Success journeys REQUIRE real fake `PUT /v1/secrets/workspaces/{confirmed-workspace-id}/{name}` writes (zero PUTs is a failure, not a skip): the exact per-install name set derived independently from the persisted namespace (`mistral-review-<32-hex>-<env-slug>`), byte-exact multiline PEM, exact derived values, and no duplicated write. The replacing deployment PATCH must preserve the unrelated binding and its unknown fields byte-faithfully and bind every required `secret:workspace:<name>` reference. Resume and update must send zero new secret PUTs/PATCHes. Failures and recovery: 403 rejection (no ownership recorded, recovery on rerun), 500 uncertain PUT (explicit reconciliation gate; refusal sends no retry), refused confirmation (no PUT/PATCH), 500 uncertain binding PATCH (reconciliation plus read-back re-verification), legacy fixed-prefix binding collision (fails closed before any write). Credential containment: the client secret is never sent, the webhook secret travels only in webhook creation and the GitHub hook-config PATCH, the PEM only in its own PUT, and the provisioning key only as a Mistral Bearer token. |
 | Resume and doctor (#10–#13) | Completed setup rerun performs no new requests; interrupted deploy resumes through the verified existing-deployment path; update preserves resource identities; doctor makes only GET requests and leaves state/credentials byte-identical. |
-| Release gate (#10) | Local release-equivalent archive installation, or native GoReleaser asset installation with `E2E_RELEASE_DIR=dist`; all six release assets are required in dist mode. |
+| Release gate (#10) | Local release-equivalent archive installation, or native GoReleaser asset installation with `E2E_RELEASE_DIR=dist`; all six release assets are required in dist mode. In the release workflow, each of the six artifacts is additionally installed and executed on its own OS/architecture by the verify matrix (see below). |
 
 ## CI and release enforcement
 
 `.github/workflows/ci.yaml` runs the suite on Ubuntu, macOS and Windows.
-Chromium runs on all three; WebKit runs on Ubuntu and macOS. Every action is
-pinned to a full commit SHA. The additional pin used by this suite is:
+Chromium runs on all three; WebKit runs on Ubuntu and macOS. The same
+workflow runs `tests/webui/browser-check.mjs` — the browser checks of the
+embedded web assistant, with its own separate npm dependencies
+(`tests/webui/package.json` + `package-lock.json`) — in a dedicated Ubuntu
+job. Every action is pinned to a full commit SHA. The additional pin used by
+this suite is:
 
 | Action | Tag | Commit |
 | --- | --- | --- |
@@ -132,20 +138,31 @@ Node is selected from `tests/e2e/package.json`; pnpm is pinned to 11.25.0 and
 Playwright to 1.66.1 with `pnpm-lock.yaml`.
 
 The manual release workflow keeps publication disabled until all of these
-finish in its **read-only build job**:
+finish:
 
 ```text
-build/vet/race tests
-  -> GoReleaser once with --skip=publish
-  -> asset names, entries and checksums
-  -> E2E_RELEASE_DIR=dist pnpm --dir tests/e2e test
-  -> artifact upload
-  -> isolated publish job
+read-only build job (Ubuntu):
+  build/vet/race tests
+    -> GoReleaser once with --skip=publish
+    -> asset names, entries and checksums
+    -> artifact upload (the seven dist files)
+read-only verify job — six legs on standard hosted runners
+  (linux amd64/arm64, windows amd64/arm64, macos amd64/arm64):
+    -> download the SAME uploaded artifact
+    -> install its native archive with the real installer
+    -> E2E_RELEASE_DIR=dist pnpm --dir tests/e2e test
+       (terminal + release journeys only on Windows arm64, where
+       Playwright ships no browsers)
+read-only webui job (Ubuntu):
+    -> tests/webui/browser-check.mjs with its own npm dependencies
+isolated publish job (no checkout, no repository code)
 ```
 
-A browser, terminal, process, installation or leak-check failure therefore
-blocks artifact upload and publication. The publish job still performs no
-checkout and executes no repository code.
+Every one of the six contracted artifacts is therefore installed and
+executed on its own OS/architecture before publication — not only the Ubuntu
+native one. A browser, terminal, process, installation or leak-check failure
+on any leg blocks publication. The publish job still performs no checkout
+and executes no repository code.
 
 ## Integration contracts and current limits
 
@@ -174,17 +191,24 @@ change without updating the tests:
 
 Limits are explicit rather than silently skipped:
 
-- Native execution covers the current runner OS/architecture. Non-native
-  release binaries are checksum/asset-checked but not executed; arm64 execution
-  requires an arm64 runner. WebKit is not available on Windows.
+- Local runs execute the native binary for the current OS/architecture only;
+  non-native archives are checksum/asset-checked but not executed locally.
+  The release workflow's verify matrix executes all six artifacts on
+  standard hosted runners for their own OS/architecture (`ubuntu-latest`,
+  `ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`, `macos-26-intel`,
+  `macos-15`). WebKit is not available on Windows, and Playwright ships no
+  browsers at all for Windows arm64, so that leg runs the terminal and
+  release journeys only. Hosted arm64 macOS capacity has been flaky in the
+  past (see the `ci.yaml` runner comment): an allocation failure on the
+  darwin_arm64 leg blocks publication until the workflow is re-dispatched.
 - The interrupted-deploy journey delivers SIGINT to the CLI process; Windows
   has no POSIX signal delivery to spawned processes, so that single journey is
   skipped on Windows runners (the resume/reuse contract it proves still runs
   there through the other journeys).
 - Terminal coverage uses real processes with plain non-TTY stdin/stdout. The
   interactive Huh TTY presentation and real SSH/terminal behavior need separate
-  coverage; unit/widget tests owned by the terminal workstream do not prove an
-	actual packaged TTY journey.
+  coverage; the Go unit/widget tests do not prove an actual packaged TTY
+  journey.
 - No real GitHub/Mistral account, disposable cloud workspace, paid deployment,
   live release dispatch or publication is used. Live API schema and billing
   validation remain separate authorized release checks.
@@ -192,8 +216,6 @@ Limits are explicit rather than silently skipped:
   Studio secret fallback: `assertAutomaticSecretProvisioning` requires
   successful fake `PUT /v1/secrets/workspaces/...` writes and the exact
   expected per-install name set, so a missing engine integration is a test
-  failure rather than a skipped check. The integration report accompanying
-  each review records the true status; it must not claim the automatic path
-  was tested while the fallback is still in use.
-- Representative screenshots are owned by the web agent's `tests/webui` work,
+  failure rather than a skipped check.
+- Representative screenshots are produced by `tests/webui/browser-check.mjs`,
   not by this process suite.
