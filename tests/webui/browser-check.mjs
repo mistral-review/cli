@@ -27,19 +27,26 @@
 // Usage:
 //   node browser-check.mjs [--screenshots DIR] [--tag NAME] [--headed]
 //
-// The script starts the Go harness (tests/webui/harness) as a subprocess,
-// drives both browsers against it, and reports pass/fail per check.
+// The script compiles the Go harness (tests/webui/harness) once in a temporary
+// directory, runs that binary for each scenario, drives both browsers against
+// it, and reports pass/fail per check.
 // Screenshots are named {browser}-{scenario}[-mobile]-{tag}.png (default
 // tag: "after"; the pre-redesign captures used "before").
 
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 import { dirname, join } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import process from 'node:process';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const cliRoot = join(__dirname, '..', '..');
+const buildTimeoutMs = 120_000;
+const startTimeoutMs = 30_000;
+const stopTimeoutMs = 5_000;
+const activeHarnesses = new Set();
+let harnessBinary = null;
 
 const args = process.argv.slice(2);
 const screenshotsDir = args.includes('--screenshots')
@@ -56,41 +63,314 @@ if (screenshotsDir) {
 // Harness process management
 // ---------------------------------------------------------------------------
 
-function startHarness(scenario) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn('go', ['run', './tests/webui/harness', '-scenario', scenario], {
-      cwd: cliRoot,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    const timer = setTimeout(() => {
-      proc.kill('SIGTERM');
-      reject(new Error(`harness (${scenario}) did not start within 30s\nstdout: ${stdout}\nstderr: ${stderr}`));
-    }, 30_000);
+function spawnManaged(command, args, options) {
+  // A separate process group lets cleanup reach any compiler or harness
+  // descendants, rather than signaling only the immediate wrapper.
+  const grouped = process.platform !== 'win32';
+  const proc = spawn(command, args, { ...options, detached: grouped });
+  let stdout = '';
+  let stderr = '';
+  let stdinError = null;
+  let result = null;
 
-    proc.stdout.on('data', (chunk) => {
-      stdout += chunk.toString();
-      const lines = stdout.split('\n');
-      const urlLine = lines.find((l) => l.startsWith('http://127.0.0.1:'));
-      const tokenLine = lines.find((l) => l.startsWith('token='));
-      if (urlLine && tokenLine) {
-        clearTimeout(timer);
-        resolve({
-          proc,
-          url: urlLine.trim(),
-          token: tokenLine.replace('token=', '').trim(),
-          stderr: () => stderr,
-        });
+  proc.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+  proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+  proc.stdin?.on('error', (error) => { stdinError = error; });
+
+  let spawnError = null;
+  const completion = new Promise((resolve) => {
+    proc.on('error', (error) => {
+      spawnError = error;
+      // A kill/reporting error does not prove that a spawned process exited.
+      // Wait for close whenever a pid exists so cleanup can still reap it.
+      if (!proc.pid) {
+        resolve({ error });
       }
     });
-    proc.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-    proc.on('error', (err) => { clearTimeout(timer); reject(err); });
+    proc.once('close', (code, signal) => resolve({ code, signal, error: spawnError }));
   });
+  completion.then((value) => { result = value; });
+
+  return {
+    proc,
+    completion,
+    grouped,
+    result: () => result,
+    stdout: () => stdout,
+    stderr: () => stderr,
+    stdinError: () => stdinError,
+  };
 }
 
-function stopHarness(h) {
-  h.proc.kill('SIGTERM');
+async function waitForCompletion(child, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      child.completion,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function signalManaged(child, signal) {
+  if (!child.proc.pid || child.result()) {
+    return;
+  }
+  try {
+    if (child.grouped) {
+      try {
+        process.kill(-child.proc.pid, signal);
+      } catch (error) {
+        if (error.code !== 'ESRCH') {
+          throw error;
+        }
+        child.proc.kill(signal);
+      }
+    } else {
+      child.proc.kill(signal);
+    }
+  } catch (error) {
+    if (error.code !== 'ESRCH') {
+      throw error;
+    }
+  }
+}
+
+function processFailure(label, child, result) {
+  const status = result.error
+    ? result.error.message
+    : `exit code ${result.code ?? 'unknown'}${result.signal ? `, signal ${result.signal}` : ''}`;
+  return new Error(`${label}: ${status}\nstdout:\n${child.stdout()}\nstderr:\n${child.stderr()}`);
+}
+
+async function terminateManaged(child, label, timeoutMs = stopTimeoutMs) {
+  if (child.result()) {
+    return child.result();
+  }
+
+  let signalError = null;
+  try {
+    signalManaged(child, 'SIGTERM');
+  } catch (error) {
+    signalError = error;
+  }
+
+  let result = await waitForCompletion(child, timeoutMs);
+  if (result === null) {
+    try {
+      signalManaged(child, 'SIGKILL');
+    } catch (error) {
+      signalError = error;
+    }
+    result = await waitForCompletion(child, timeoutMs);
+    if (result === null) {
+      throw new Error(`${label} did not exit within ${timeoutMs}ms after SIGTERM and SIGKILL`);
+    }
+    throw processFailure(`${label} required SIGKILL after the SIGTERM timeout`, child, result);
+  }
+  if (signalError) {
+    throw signalError;
+  }
+  return result;
+}
+
+async function buildHarness() {
+  const dir = mkdtempSync(join(tmpdir(), 'mistral-review-webui-'));
+  const binary = join(dir, process.platform === 'win32' ? 'harness.exe' : 'harness');
+
+  try {
+    const child = spawnManaged('go', ['build', '-o', binary, './tests/webui/harness'], {
+      cwd: cliRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const result = await waitForCompletion(child, buildTimeoutMs);
+    if (result === null) {
+      const timeoutError = new Error(
+        `harness build did not finish within ${buildTimeoutMs}ms\nstdout:\n${child.stdout()}\nstderr:\n${child.stderr()}`,
+      );
+      try {
+        await terminateManaged(child, 'harness build cleanup');
+      } catch (cleanupError) {
+        throw new AggregateError([timeoutError, cleanupError], 'harness build timeout and cleanup failed');
+      }
+      throw timeoutError;
+    }
+    if (result.error || result.code !== 0) {
+      throw processFailure('harness build failed', child, result);
+    }
+    return { dir, binary };
+  } catch (error) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'harness build and temporary-directory cleanup failed');
+    }
+    throw error;
+  }
+}
+
+async function startHarness(scenario) {
+  if (!harnessBinary) {
+    throw new Error('harness binary has not been built');
+  }
+
+  const child = spawnManaged(harnessBinary, ['-scenario', scenario], {
+    cwd: cliRoot,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const h = {
+    scenario,
+    child,
+    proc: child.proc,
+    url: null,
+    token: null,
+    stderr: child.stderr,
+    stopPromise: null,
+    cleanupReported: false,
+  };
+  activeHarnesses.add(h);
+
+  let timer;
+  let settled = false;
+  let resolveReady;
+  let rejectReady;
+  const ready = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  const failStartup = (error) => {
+    if (settled) {
+      return;
+    }
+    settled = true;
+    clearTimeout(timer);
+    rejectReady(error);
+  };
+  timer = setTimeout(() => {
+    failStartup(new Error(
+      `harness (${scenario}) did not start within ${startTimeoutMs}ms\nstdout:\n${child.stdout()}\nstderr:\n${child.stderr()}`,
+    ));
+  }, startTimeoutMs);
+
+  child.proc.stdout.on('data', () => {
+    if (settled) {
+      return;
+    }
+    const lines = child.stdout().split(/\r?\n/);
+    const urlLine = lines.find((line) => line.startsWith('http://127.0.0.1:'));
+    const tokenLine = lines.find((line) => line.startsWith('token='));
+    if (!urlLine || !tokenLine) {
+      return;
+    }
+    try {
+      const url = new URL(urlLine.trim());
+      if (
+        url.protocol !== 'http:' ||
+        url.hostname !== '127.0.0.1' ||
+        !url.port ||
+        url.username ||
+        url.password ||
+        url.pathname !== '/' ||
+        url.search ||
+        url.hash
+      ) {
+        throw new Error(`harness (${scenario}) reported a non-loopback or invalid URL: ${urlLine.trim()}`);
+      }
+      const token = tokenLine.slice('token='.length).trim();
+      if (!token) {
+        throw new Error(`harness (${scenario}) reported an empty token`);
+      }
+      h.url = url.origin;
+      h.token = token;
+      settled = true;
+      clearTimeout(timer);
+      resolveReady(h);
+    } catch (error) {
+      failStartup(error);
+    }
+  });
+  child.completion.then((result) => {
+    failStartup(processFailure(`harness (${scenario}) exited before readiness`, child, result));
+  });
+
+  try {
+    return await ready;
+  } catch (error) {
+    try {
+      const result = await terminateManaged(child, `harness (${scenario}) startup cleanup`);
+      if (result.error || (result.code !== 0 && result.signal !== 'SIGTERM')) {
+        throw processFailure(`harness (${scenario}) startup cleanup failed`, child, result);
+      }
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], `harness (${scenario}) startup and cleanup failed`);
+    } finally {
+      if (child.result()) {
+        activeHarnesses.delete(h);
+      }
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function stopHarness(h) {
+  if (!h.stopPromise) {
+    h.stopPromise = (async () => {
+      const existing = h.child.result();
+      if (existing) {
+        throw processFailure(`harness (${h.scenario}) exited before cleanup`, h.child, existing);
+      }
+
+      let stdinError = null;
+      try {
+        h.proc.stdin.end();
+      } catch (error) {
+        stdinError = error;
+      }
+      let result = await waitForCompletion(h.child, stopTimeoutMs);
+      let requiredSignal = false;
+      if (result === null) {
+        requiredSignal = true;
+        result = await terminateManaged(h.child, `harness (${h.scenario})`);
+      }
+      if (result.error || result.code !== 0) {
+        throw processFailure(`harness (${h.scenario}) shutdown failed`, h.child, result);
+      }
+      if (stdinError || h.child.stdinError()) {
+        throw stdinError || h.child.stdinError();
+      }
+      if (requiredSignal) {
+        throw new Error(`harness (${h.scenario}) did not exit after stdin closed; SIGTERM was required`);
+      }
+    })();
+  }
+
+  try {
+    await h.stopPromise;
+  } catch (error) {
+    // Record cleanup failures as checks so they cannot replace the original
+    // scenario error or disappear behind a successful summary.
+    if (!h.cleanupReported) {
+      h.cleanupReported = true;
+      check(`harness/${h.scenario}: clean shutdown`, false, error.message);
+    }
+    if (!h.child.result()) {
+      h.stopPromise = null;
+    }
+  } finally {
+    if (h.child.result()) {
+      activeHarnesses.delete(h);
+    }
+  }
+}
+
+async function stopAllHarnesses() {
+  await Promise.all([...activeHarnesses].map((h) => stopHarness(h)));
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +380,9 @@ function stopHarness(h) {
 const results = [];
 function check(name, ok, detail = '') {
   results.push({ name, ok, detail });
+  if (!ok) {
+    process.exitCode = 1;
+  }
   const icon = ok ? 'PASS' : 'FAIL';
   console.log(`  [${icon}] ${name}${detail ? ` — ${detail}` : ''}`);
 }
@@ -128,8 +411,27 @@ async function shot(page, name) {
 // ---------------------------------------------------------------------------
 
 async function runBrowserChecks(browserType, browserName) {
-  console.log(`\n=== ${browserName} ===`);
   const browser = await browserType.launch({ headless: !headed });
+  let failure = null;
+  try {
+    await runBrowserChecksWithBrowser(browser, browserName);
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    await browser.close();
+  } catch (error) {
+    failure = failure
+      ? new AggregateError([failure, error], `${browserName} checks and browser cleanup failed`)
+      : error;
+  }
+  if (failure) {
+    throw failure;
+  }
+}
+
+async function runBrowserChecksWithBrowser(browser, browserName) {
+  console.log(`\n=== ${browserName} ===`);
   const context = await browser.newContext({
     javaScriptEnabled: false, // native HTML forms only
     viewport: { width: 1280, height: 720 },
@@ -178,7 +480,7 @@ async function runBrowserChecks(browserType, browserName) {
         stderr.includes('confirm result') ? stderr.match(/confirm result[^\n]*/)?.[0] : 'no result line',
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -209,7 +511,7 @@ async function runBrowserChecks(browserType, browserName) {
         stderr.includes('ask result') ? stderr.match(/ask result[^\n]*/)?.[0] : 'no result line',
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -232,7 +534,7 @@ async function runBrowserChecks(browserType, browserName) {
         `landed on ${page.url()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -278,7 +580,7 @@ async function runBrowserChecks(browserType, browserName) {
         `before=${promptId} after=${promptIdAfter}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -313,7 +615,7 @@ async function runBrowserChecks(browserType, browserName) {
         `got ${resp2.status()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -347,7 +649,7 @@ async function runBrowserChecks(browserType, browserName) {
         `got ${respGood.status()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -384,7 +686,7 @@ async function runBrowserChecks(browserType, browserName) {
         `before=${promptId} after=${promptIdAfter}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -443,7 +745,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-recovery-page-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -465,7 +767,7 @@ async function runBrowserChecks(browserType, browserName) {
         `got ${resp.status()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -487,7 +789,7 @@ async function runBrowserChecks(browserType, browserName) {
         `got ${resp.status()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -504,7 +806,7 @@ async function runBrowserChecks(browserType, browserName) {
         `got ${resp.status()}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -532,7 +834,7 @@ async function runBrowserChecks(browserType, browserName) {
       await shot(page, `${browserName}-idle-${tag}.png`);
       check(`${browserName}/idle: working page renders`, true);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -567,7 +869,7 @@ async function runBrowserChecks(browserType, browserName) {
         h.stderr().includes('abort requested'),
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -594,7 +896,7 @@ async function runBrowserChecks(browserType, browserName) {
         `status=${art.status()} type=${art.headers()['content-type']}`,
       );
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -619,7 +921,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-welcome-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -640,7 +942,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-success-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -688,7 +990,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-closing-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -721,7 +1023,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-failed-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -754,7 +1056,7 @@ async function runBrowserChecks(browserType, browserName) {
       );
       await shot(page, `${browserName}-update-failed-${tag}.png`);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
 
@@ -775,11 +1077,9 @@ async function runBrowserChecks(browserType, browserName) {
       await shot(page, `${browserName}-${scenario}-mobile-${tag}.png`);
       check(`${browserName}/mobile: ${scenario} renders at 390px`, true);
     } finally {
-      stopHarness(h);
+      await stopHarness(h);
     }
   }
-
-  await browser.close();
 }
 
 // ---------------------------------------------------------------------------
@@ -787,27 +1087,60 @@ async function runBrowserChecks(browserType, browserName) {
 // ---------------------------------------------------------------------------
 
 async function main() {
-  const { chromium, webkit } = await import('playwright');
+  let build = null;
+  let failure = null;
+  try {
+    const { chromium, webkit } = await import('playwright');
 
-  console.log('WebUI browser checks (issues #6, #7 and #10)');
-  console.log(`Screenshots: ${screenshotsDir || '(disabled)'} (tag: ${tag})`);
-  console.log(`Mode: ${headed ? 'headed' : 'headless'}, JavaScript disabled`);
+    console.log('WebUI browser checks (issues #6, #7 and #10)');
+    console.log(`Screenshots: ${screenshotsDir || '(disabled)'} (tag: ${tag})`);
+    console.log(`Mode: ${headed ? 'headed' : 'headless'}, JavaScript disabled`);
 
-  await runBrowserChecks(chromium, 'chromium');
-  await runBrowserChecks(webkit, 'webkit');
+    build = await buildHarness();
+    harnessBinary = build.binary;
+    await runBrowserChecks(chromium, 'chromium');
+    await runBrowserChecks(webkit, 'webkit');
+  } catch (error) {
+    failure = error;
+  }
+
+  try {
+    await stopAllHarnesses();
+  } catch (error) {
+    failure = failure
+      ? new AggregateError([failure, error], 'browser checks and harness cleanup failed')
+      : error;
+  }
+
+  if (build) {
+    try {
+      rmSync(build.dir, { recursive: true, force: true });
+    } catch (error) {
+      failure = failure
+        ? new AggregateError([failure, error], 'browser checks and temporary-directory cleanup failed')
+        : error;
+    }
+  }
 
   const failed = results.filter((r) => !r.ok);
-  console.log(`\n=== Summary: ${results.length - failed.length}/${results.length} passed ===`);
-  if (failed.length > 0) {
-    console.log('Failed checks:');
-    for (const f of failed) {
-      console.log(`  - ${f.name}${f.detail ? `: ${f.detail}` : ''}`);
+  if (results.length > 0 && !failure) {
+    console.log(`\n=== Summary: ${results.length - failed.length}/${results.length} passed ===`);
+    if (failed.length > 0) {
+      console.log('Failed checks:');
+      for (const f of failed) {
+        console.log(`  - ${f.name}${f.detail ? `: ${f.detail}` : ''}`);
+      }
     }
-    process.exit(1);
+  }
+  if (failure) {
+    throw failure;
+  }
+  if (failed.length > 0) {
+    process.exitCode = 1;
   }
 }
 
 main().catch((err) => {
   console.error(err);
-  process.exit(1);
+  process.exitCode = 1;
 });
