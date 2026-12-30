@@ -213,7 +213,60 @@ func Run(ctx context.Context, deps Deps) *Report {
 			add("bot login", StatusOK, wantLogin, "")
 		}
 	}
+
+	// --- Target and deployment identity (issues #11/#13) ---------------------
+	// Recorded stable IDs vs the live CLI target and the API key workspace.
+	// Read-only: one CLI context read and at most one GET to the
+	// deployments list. Unverifiable sources produce WARN notes, never
+	// failures and never guesses.
+	recOrgName, recWsName := answerString(st, "organization"), answerString(st, "workspace")
+	switch {
+	case st.WorkspaceID != "":
+		add("target identity", StatusOK, "confirmed workspace id "+st.WorkspaceID+" recorded (organization id "+st.OrganizationID+")", "")
+	case recWsName != "":
+		add("target identity", StatusWarn, "target recorded by display name only ("+recWsName+"): no stable workspace ID, so a rename cannot be detected automatically", "rerun `mistral-review setup` to migrate the target to stable IDs (completed steps are preserved)")
+	}
+	if st.WorkspaceID != "" && deps.Mistral != nil && deps.Mistral.APIKey != "" {
+		keyID, err := deps.Mistral.KeyWorkspaceID(ctx)
+		switch {
+		case err == nil && keyID != "" && keyID != st.WorkspaceID:
+			add("target identity", StatusFail, "MISTRAL_API_KEY now acts in workspace id "+keyID+" but the installation is recorded in workspace id "+st.WorkspaceID, "restore the original key, or rerun setup to re-confirm the target explicitly")
+		case err == nil && keyID == st.WorkspaceID:
+			add("target identity", StatusOK, "MISTRAL_API_KEY still acts in the recorded workspace id "+keyID, "")
+		case err == nil:
+			add("target identity", StatusWarn, "the deployments API returned no workspace_id; the key workspace is unverified", "check the key in Mistral Console")
+		default:
+			add("target identity", StatusWarn, "the key workspace could not be verified: "+firstLine(err.Error()), "check MISTRAL_API_KEY and the network")
+		}
+	}
+	if recWsName != "" || recOrgName != "" {
+		if t, err := preflight.MistralTarget(deps.Runner); err == nil && t != nil {
+			if recWsName != "" && t.WorkspaceName != "" && t.WorkspaceName != recWsName {
+				add("target identity", StatusWarn, "the current CLI target workspace is "+t.WorkspaceName+" but the recorded target is "+recWsName+" (renamed or switched context)", "rerun `mistral-review setup` to re-confirm the target explicitly")
+			}
+			if recOrgName != "" && t.OrganizationName != "" && t.OrganizationName != recOrgName {
+				add("target identity", StatusWarn, "the current CLI target organization is "+t.OrganizationName+" but the recorded organization is "+recOrgName, "rerun `mistral-review setup` to re-confirm the target explicitly")
+			}
+		}
+	}
+	switch {
+	case st.Resources.DeploymentID != "":
+		add("deployment identity", StatusOK, "deployment "+st.Resources.DeploymentName+" recorded with stable id "+st.Resources.DeploymentID, "")
+	case st.Resources.DeploymentName != "":
+		add("deployment identity", StatusWarn, "deployment "+st.Resources.DeploymentName+" recorded by name only (no stable id)", "rerun setup with a reachable deployments API to record the stable ID automatically")
+	}
 	return r
+}
+
+// answerString reads one string answer from the persisted config
+// defensively (the answers are stored as a JSON object on disk).
+func answerString(st *state.State, key string) string {
+	answers, ok := st.Config["answers"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	s, _ := answers[key].(string)
+	return s
 }
 
 // Write renders the report as text. It contains no secret values by
