@@ -9,12 +9,21 @@
 //   Issue #10 — every form carries the pending prompt's identifier; stale,
 //               repeated and out-of-order submissions are rejected without
 //               consuming the pending prompt; abort validates the identifier.
+//   Issue #7  — the redesigned assistant renders on the embedded stylesheet
+//               (welcome, waiting, prompt, completion states), auto-refreshes
+//               the status same-origin without JavaScript only while idle,
+//               serves its assets same-origin under the strict CSP, refuses
+//               malformed answers BEFORE consuming the prompt, and refuses a
+//               stale nonempty abort identifier even with no prompt pending
+//               while still honoring an intentional abort while idle.
 //
 // Usage:
-//   node browser-check.mjs [--screenshots DIR] [--headed]
+//   node browser-check.mjs [--screenshots DIR] [--tag NAME] [--headed]
 //
 // The script starts the Go harness (tests/webui/harness) as a subprocess,
 // drives both browsers against it, and reports pass/fail per check.
+// Screenshots are named {browser}-{scenario}[-mobile]-{tag}.png (default
+// tag: "after"; the pre-redesign captures used "before").
 
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -29,6 +38,7 @@ const args = process.argv.slice(2);
 const screenshotsDir = args.includes('--screenshots')
   ? args[args.indexOf('--screenshots') + 1]
   : null;
+const tag = args.includes('--tag') ? args[args.indexOf('--tag') + 1] : 'after';
 const headed = args.includes('--headed');
 
 if (screenshotsDir) {
@@ -95,6 +105,17 @@ async function getPendingPromptId(page, baseURL) {
   return match ? match[1] : null;
 }
 
+async function getHomeHTML(page, baseURL) {
+  const resp = await page.request.get(baseURL + '/');
+  return { resp, html: await resp.text() };
+}
+
+async function shot(page, name) {
+  if (screenshotsDir) {
+    await page.screenshot({ path: join(screenshotsDir, name), fullPage: true });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Browser checks
 // ---------------------------------------------------------------------------
@@ -118,10 +139,14 @@ async function runBrowserChecks(browserType, browserName) {
       const promptId = await getPendingPromptId(page, h.url);
       check(`${browserName}/confirm: prompt_id rendered in form`, promptId !== null, promptId || 'missing');
 
-      // Capture BEFORE screenshot.
-      if (screenshotsDir) {
-        await page.screenshot({ path: join(screenshotsDir, `${browserName}-confirm-before.png`), fullPage: true });
-      }
+      await shot(page, `${browserName}-confirm-${tag}.png`);
+
+      // The prompt page must not auto-refresh while the user must act.
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/confirm: no auto-refresh while a prompt is pending`,
+        !html.includes('http-equiv="refresh"'),
+      );
 
       // Native form submission: click Confirm. Under the old no-referrer
       // policy this carried "Origin: null" and was rejected. Under
@@ -157,9 +182,7 @@ async function runBrowserChecks(browserType, browserName) {
       await page.goto(h.url + '/');
       await page.waitForSelector('text=Action required');
 
-      if (screenshotsDir) {
-        await page.screenshot({ path: join(screenshotsDir, `${browserName}-ask-before.png`), fullPage: true });
-      }
+      await shot(page, `${browserName}-ask-${tag}.png`);
 
       await page.fill('#answer-value', 'synthetic-owner');
       const [response] = await Promise.all([
@@ -190,9 +213,7 @@ async function runBrowserChecks(browserType, browserName) {
       await page.goto(h.url + '/');
       await page.waitForSelector('text=Action required');
 
-      if (screenshotsDir) {
-        await page.screenshot({ path: join(screenshotsDir, `${browserName}-manual-before.png`), fullPage: true });
-      }
+      await shot(page, `${browserName}-manual-${tag}.png`);
 
       const [response] = await Promise.all([
         page.waitForNavigation({ waitUntil: 'load' }),
@@ -240,9 +261,7 @@ async function runBrowserChecks(browserType, browserName) {
         !body.includes(h.token),
       );
 
-      if (screenshotsDir) {
-        await page.screenshot({ path: join(screenshotsDir, `${browserName}-recovery-stale.png`), fullPage: true });
-      }
+      await shot(page, `${browserName}-recovery-stale-${tag}.png`);
 
       // The pending prompt must still be answerable.
       const promptIdAfter = await getPendingPromptId(page, h.url);
@@ -325,6 +344,102 @@ async function runBrowserChecks(browserType, browserName) {
     }
   }
 
+  // --- Scenario: malformed answer refused BEFORE consuming (issue #7) ---
+  {
+    const h = await startHarness('confirm');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Action required');
+      const promptId = await getPendingPromptId(page, h.url);
+
+      const resp = await page.request.post(h.url + '/api/respond', {
+        form: { answer: 'maybe', token: h.token, prompt_id: promptId },
+        headers: { Origin: h.url },
+      });
+      check(
+        `${browserName}/malformed: unexpected answer rejected with 400`,
+        resp.status() === 400,
+        `got ${resp.status()}`,
+      );
+      const body = await resp.text();
+      check(
+        `${browserName}/malformed: recovery page explains the incomplete submission`,
+        body.includes('incomplete'),
+      );
+      check(
+        `${browserName}/malformed: recovery page does not leak the token`,
+        !body.includes(h.token),
+      );
+      const promptIdAfter = await getPendingPromptId(page, h.url);
+      check(
+        `${browserName}/malformed: pending prompt not consumed`,
+        promptIdAfter === promptId,
+        `before=${promptId} after=${promptIdAfter}`,
+      );
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: browser-driven stale form lands on the recovery page ---
+  {
+    const h = await startHarness('stale');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Action required');
+      const firstId = await getPendingPromptId(page, h.url);
+
+      // Answer the first prompt through the API; the engine registers the
+      // second prompt, and the browser page still shows the first form.
+      const respAnswer = await page.request.post(h.url + '/api/respond', {
+        form: { answer: 'yes', token: h.token, prompt_id: firstId },
+        headers: { Origin: h.url },
+        maxRedirects: 0,
+      });
+      check(
+        `${browserName}/stalepage: first prompt answered through the API`,
+        respAnswer.status() === 303,
+        `got ${respAnswer.status()}`,
+      );
+
+      // Wait until the second prompt is pending.
+      let secondId = firstId;
+      for (let i = 0; i < 50 && secondId === firstId; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        secondId = await getPendingPromptId(page, h.url);
+      }
+      check(
+        `${browserName}/stalepage: second prompt registered`,
+        secondId !== firstId && secondId !== null,
+        `first=${firstId} second=${secondId}`,
+      );
+
+      // Submit the stale first form in the browser: native navigation to
+      // the recovery page (HTTP 409).
+      const [resp] = await Promise.all([
+        page.waitForNavigation({ waitUntil: 'load' }),
+        page.click('button:has-text("Confirm")'),
+      ]);
+      check(
+        `${browserName}/stalepage: stale form refused with 409 in the browser`,
+        resp !== null && resp.status() === 409,
+        resp ? `got ${resp.status()}` : 'no response',
+      );
+      const content = await page.content();
+      check(
+        `${browserName}/stalepage: recovery page rendered in the browser`,
+        content.includes('no longer current'),
+      );
+      check(
+        `${browserName}/stalepage: recovery page does not leak the token`,
+        !content.includes(h.token),
+      );
+      await shot(page, `${browserName}-recovery-page-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
   // --- Scenario: bad origin rejected (CSRF still enforced) ---
   {
     const h = await startHarness('confirm');
@@ -386,16 +501,156 @@ async function runBrowserChecks(browserType, browserName) {
     }
   }
 
-  // --- Scenario: idle page (no pending prompt) screenshot ---
+  // --- Scenario: idle page (waiting state) renders and auto-refreshes ---
   {
     const h = await startHarness('idle');
     try {
       await page.goto(h.url + '/');
       await page.waitForSelector('text=Working');
-      if (screenshotsDir) {
-        await page.screenshot({ path: join(screenshotsDir, `${browserName}-idle-before.png`), fullPage: true });
-      }
+      const { resp, html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/idle: waiting page auto-refreshes same-origin`,
+        html.includes('http-equiv="refresh"'),
+      );
+      check(
+        `${browserName}/idle: stylesheet served same-origin`,
+        html.includes('/assets/setup.css'),
+      );
+      const csp = resp.headers()['content-security-policy'] || '';
+      check(
+        `${browserName}/idle: CSP allows same-origin fonts and images`,
+        csp.includes("font-src 'self'") && csp.includes("img-src 'self'") && !csp.includes('unsafe-inline'),
+        csp.slice(0, 120),
+      );
+      await shot(page, `${browserName}-idle-${tag}.png`);
       check(`${browserName}/idle: working page renders`, true);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: abort identifier rules while idle (issue #7) ---
+  {
+    const h = await startHarness('idle');
+    try {
+      // Nonempty identifier with no prompt pending: stale, refused.
+      const respStale = await page.request.post(h.url + '/api/abort', {
+        form: { token: h.token, prompt_id: 'stale-id-from-an-old-page' },
+        headers: { Origin: h.url },
+      });
+      check(
+        `${browserName}/abort-idle: stale nonempty id refused with 409`,
+        respStale.status() === 409,
+        `got ${respStale.status()}`,
+      );
+
+      // Intentional abort while idle: empty identifier, honored.
+      const respIdle = await page.request.post(h.url + '/api/abort', {
+        form: { token: h.token },
+        headers: { Origin: h.url },
+      });
+      check(
+        `${browserName}/abort-idle: intentional idle abort honored (200)`,
+        respIdle.status() === 200,
+        `got ${respIdle.status()}`,
+      );
+      await new Promise((r) => setTimeout(r, 300));
+      check(
+        `${browserName}/abort-idle: abort handler ran`,
+        h.stderr().includes('abort requested'),
+      );
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: embedded assets served same-origin (issue #7) ---
+  {
+    const h = await startHarness('idle');
+    try {
+      const css = await page.request.get(h.url + '/assets/setup.css');
+      check(
+        `${browserName}/assets: stylesheet served with text/css`,
+        css.status() === 200 && (css.headers()['content-type'] || '').includes('text/css'),
+        `status=${css.status()} type=${css.headers()['content-type']}`,
+      );
+      const font = await page.request.get(h.url + '/assets/fonts/bourrasque.woff2');
+      check(
+        `${browserName}/assets: display font served with font/woff2`,
+        font.status() === 200 && (font.headers()['content-type'] || '').includes('font/woff2'),
+        `status=${font.status()} type=${font.headers()['content-type']}`,
+      );
+      const art = await page.request.get(h.url + '/assets/art/logo.svg');
+      check(
+        `${browserName}/assets: windsock logo served with image/svg+xml`,
+        art.status() === 200 && (art.headers()['content-type'] || '').includes('image/svg+xml'),
+        `status=${art.status()} type=${art.headers()['content-type']}`,
+      );
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: welcome state (issue #7) ---
+  {
+    const h = await startHarness('welcome');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Set up Mistral Review');
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/welcome: explains the two sign-ins`,
+        html.includes('Two sign-ins, two different jobs'),
+      );
+      check(
+        `${browserName}/welcome: auto-refreshes while waiting for the first prompt`,
+        html.includes('http-equiv="refresh"'),
+      );
+      check(
+        `${browserName}/welcome: no prompt identifier rendered`,
+        !html.includes('name="prompt_id"'),
+      );
+      await shot(page, `${browserName}-welcome-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: completion state (issue #7) ---
+  {
+    const h = await startHarness('success');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Setup complete');
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/success: completion summarizes next commands`,
+        html.includes('mistral-review doctor') && html.includes('mistral-review uninstall'),
+      );
+      check(
+        `${browserName}/success: no auto-refresh once complete`,
+        !html.includes('http-equiv="refresh"'),
+      );
+      await shot(page, `${browserName}-success-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Mobile viewport screenshots (issue #7: responsive) ---
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const [scenario, selector] of [
+    ['confirm', 'text=Action required'],
+    ['idle', 'text=Working'],
+    ['welcome', 'text=Set up Mistral Review'],
+    ['success', 'text=Setup complete'],
+  ]) {
+    const h = await startHarness(scenario);
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector(selector);
+      await shot(page, `${browserName}-${scenario}-mobile-${tag}.png`);
+      check(`${browserName}/mobile: ${scenario} renders at 390px`, true);
     } finally {
       stopHarness(h);
     }
@@ -411,8 +666,8 @@ async function runBrowserChecks(browserType, browserName) {
 async function main() {
   const { chromium, webkit } = await import('playwright');
 
-  console.log('WebUI browser checks (issues #6 and #10)');
-  console.log(`Screenshots: ${screenshotsDir || '(disabled)'}`);
+  console.log('WebUI browser checks (issues #6, #7 and #10)');
+  console.log(`Screenshots: ${screenshotsDir || '(disabled)'} (tag: ${tag})`);
   console.log(`Mode: ${headed ? 'headed' : 'headless'}, JavaScript disabled`);
 
   await runBrowserChecks(chromium, 'chromium');

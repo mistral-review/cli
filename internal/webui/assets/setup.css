@@ -762,6 +762,14 @@ main:focus {
 	line-height: 2.25rem;
 }
 
+/* Small label above a card title (for example "Action required"). */
+.card__eyebrow {
+	font-size: 1rem;
+	font-weight: 700;
+	line-height: 1.4;
+	color: var(--slate);
+}
+
 .card__lead {
 	max-width: 36rem;
 }
@@ -1264,6 +1272,51 @@ main:focus {
 
 .logs__pre:focus-visible {
 	outline-offset: -4px;
+}
+
+/* Generic disclosure (same pattern as the diagnostics log) for secondary
+   content such as the credentials-and-costs explainer. */
+
+.disclosure {
+	border-top: var(--dot) solid var(--ink);
+	border-bottom: var(--dot) solid var(--ink);
+}
+
+.disclosure__summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	padding-block: 0.875rem;
+	font-size: 1.125rem;
+	font-weight: 700;
+	line-height: 1.4;
+	list-style: none;
+	cursor: pointer;
+}
+
+.disclosure__summary::-webkit-details-marker {
+	display: none;
+}
+
+.disclosure__summary::after {
+	content: '';
+	flex: none;
+	width: 20px;
+	height: 20px;
+	background:
+		linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat,
+		linear-gradient(currentColor 0 0) 50% 50% / 4px 20px no-repeat;
+}
+
+.disclosure[open] .disclosure__summary::after {
+	background: linear-gradient(currentColor 0 0) 50% 50% / 20px 4px no-repeat;
+}
+
+.disclosure__body {
+	display: grid;
+	gap: 0.75rem;
+	padding-bottom: 1.25rem;
 }
 
 /* Command blocks ------------------------------------------------------------ */

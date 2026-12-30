@@ -13,10 +13,18 @@
 //     prompt, so stale, repeated or out-of-order submissions (double
 //     clicks, multiple tabs, reload/back) never advance a different
 //     confirmation. The abort form carries the same identifier when a
-//     prompt is pending;
+//     prompt is pending; a nonempty abort identifier is refused when no
+//     prompt is pending (it can only come from a stale page), while an
+//     intentional abort while idle — empty identifier, no prompt — is
+//     still honored;
+//   - a submission whose answer does not match the pending prompt's kind
+//     (for example a confirm answered with something other than yes/no,
+//     or an ask without its value field) is refused BEFORE the prompt is
+//     consumed, so a malformed form never advances the setup;
 //   - the GitHub manifest callback state is random, single-use, expiring
 //     after one hour and compared in constant time;
-//   - strict CSP (no scripts, no external resources), nosniff,
+//   - strict CSP (no scripts, no external resources; styles, fonts and
+//     images are served same-origin from the embedded assets), nosniff,
 //     same-origin referrer policy, frame-ancestors 'none';
 //   - no credential value is ever rendered into a page: the assistant only
 //     talks to the loopback server, and the engine talks directly to
@@ -50,6 +58,9 @@ import (
 //go:embed templates
 var templatesFS embed.FS
 
+//go:embed assets
+var assetsFS embed.FS
+
 // ErrStateExpired is returned when a manifest callback state has expired.
 var ErrStateExpired = errors.New("webui: manifest state expired")
 
@@ -60,6 +71,12 @@ var ErrStateInvalid = errors.New("webui: invalid or already-used manifest state"
 const (
 	maxLogLines = 200
 	maxLogLine  = 500
+
+	// statusRefreshSeconds is the meta-refresh interval of the idle pages
+	// (welcome and waiting): the no-JavaScript, same-origin way to update
+	// the status automatically. Pages with a pending prompt or a finished
+	// setup never auto-refresh.
+	statusRefreshSeconds = 10
 )
 
 // prompt is one blocking interaction request from the engine.
@@ -92,6 +109,7 @@ const (
 	recoveryStalePrompt recoveryReason = "stale_prompt"
 	recoveryNoPrompt   recoveryReason = "no_prompt"
 	recoveryBadForm    recoveryReason = "bad_form"
+	recoveryBadAnswer  recoveryReason = "bad_answer"
 )
 
 type manifestEntry struct {
@@ -123,6 +141,7 @@ type Server struct {
 	ln         net.Listener
 	baseURL    string
 	token      string
+	startedAt  time.Time
 	pending    *prompt
 	logLines   []string
 	states     map[string]*manifestEntry
@@ -157,6 +176,7 @@ func New() (*Server, error) {
 		ln:        ln,
 		baseURL:   "http://" + ln.Addr().String(),
 		token:     hex.EncodeToString(tokenBuf),
+		startedAt: time.Now(),
 		states:    map[string]*manifestEntry{},
 		regs:      map[string]*registration{},
 		now:       time.Now,
@@ -209,6 +229,11 @@ func (s *Server) Start() {
 	mux.HandleFunc("/api/abort", s.handleAbort)
 	mux.HandleFunc("/github/manifest/register", s.handleRegister)
 	mux.HandleFunc("/github/manifest/callback", s.handleCallback)
+	// Embedded static assets (stylesheet, fonts, pixel art), served
+	// same-origin only. The embed FS contains only the assets directory,
+	// and http.FileServer cleans ".." elements, so no request can escape
+	// the embedded tree.
+	mux.Handle("/assets/", http.FileServer(http.FS(assetsFS)))
 	srv := &http.Server{
 		Handler:           s.secure(mux),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -420,7 +445,7 @@ func (s *Server) secure(next http.Handler) http.Handler {
 			http.Error(w, "forbidden: unexpected Host header", http.StatusForbidden)
 			return
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; form-action 'self' https://github.com; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		// same-origin (not no-referrer): a native form POST from the assistant
 		// page to itself must carry a matching Origin header. Under no-referrer
@@ -433,12 +458,121 @@ func (s *Server) secure(next http.Handler) http.Handler {
 	})
 }
 
+// stageDef maps the engine's internal step identifiers to one user-facing
+// stage of the step indicator (issue #7). Steps not listed here are ignored
+// by the indicator; the execution order stays the engine's.
+type stageDef struct {
+	id    string
+	label string
+	mode  string // "auto" or "manual" (only the user can perform it)
+	steps []string
+}
+
+// stageTable is the presentation order of the setup stages.
+var stageTable = []stageDef{
+	{id: "preflight", label: "Preflight", mode: "auto", steps: []string{provision.StepPreflight}},
+	{id: "config", label: "Configuration", mode: "manual", steps: []string{provision.StepConfig}},
+	{id: "github_app", label: "GitHub App", mode: "manual", steps: []string{provision.StepGitHubApp}},
+	{id: "deploy", label: "Deployment", mode: "auto", steps: []string{provision.StepRelease, provision.StepDeploy}},
+	{id: "secrets", label: "Secrets", mode: "auto", steps: []string{provision.StepSecrets}},
+	{id: "webhook", label: "Webhook & trigger", mode: "auto", steps: []string{provision.StepWebhook, provision.StepTrigger, provision.StepHookURL}},
+	{id: "install", label: "Installation", mode: "manual", steps: []string{provision.StepInstall}},
+	{id: "verify", label: "Verification", mode: "auto", steps: []string{provision.StepVerify}},
+}
+
+// stageView is one rendered row of the step indicator.
+type stageView struct {
+	ID        string
+	Label     string
+	Mode      string // "auto" | "manual"
+	ModeLabel string // "Automatic" | "You"
+	State     string // "done" | "current" | "error" | "upcoming"
+	StateText string
+	Current   bool // renders aria-current="step"
+}
+
+// normalizeStatus maps the engine's status strings onto the indicator
+// states. Unknown statuses are treated as upcoming.
+func normalizeStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "completed", "complete", "ok", "success", "succeeded":
+		return "done"
+	case "in_progress", "in-progress", "current", "running", "active", "working":
+		return "current"
+	case "error", "failed", "failure":
+		return "error"
+	default:
+		return "upcoming"
+	}
+}
+
+// buildStages aggregates the engine's step statuses into the user-facing
+// stages. A stage is done only when all its steps are done; any error
+// dominates, then any in-progress step, then any pending one.
+func buildStages(steps []StepView) []stageView {
+	status := make(map[string]string, len(steps))
+	for _, s := range steps {
+		status[s.ID] = normalizeStatus(s.Status)
+	}
+	rank := map[string]int{"done": 0, "upcoming": 1, "current": 2, "error": 3}
+	stages := make([]stageView, 0, len(stageTable))
+	currentMarked := false
+	for _, def := range stageTable {
+		state := "done"
+		for _, id := range def.steps {
+			st, ok := status[id]
+			if !ok {
+				st = "upcoming"
+			}
+			if rank[st] > rank[state] {
+				state = st
+			}
+		}
+		sv := stageView{ID: def.id, Label: def.label, Mode: def.mode, State: state}
+		if def.mode == "manual" {
+			sv.ModeLabel = "You"
+		} else {
+			sv.ModeLabel = "Automatic"
+		}
+		switch state {
+		case "done":
+			sv.StateText = "Done"
+		case "current":
+			if def.mode == "manual" {
+				sv.StateText = "Waiting for you"
+			} else {
+				sv.StateText = "In progress"
+			}
+		case "error":
+			sv.StateText = "Failed — action needed"
+		default:
+			sv.StateText = "Upcoming"
+		}
+		if !currentMarked && (state == "current" || state == "error") {
+			sv.Current = true
+			currentMarked = true
+		}
+		stages = append(stages, sv)
+	}
+	return stages
+}
+
+// homeData is the view model of the assistant home page. State drives which
+// card the template renders: "welcome" (nothing has happened yet), "waiting"
+// (the engine is running a step), "prompt" (a prompt is pending) or "done"
+// (every stage completed).
 type homeData struct {
-	BaseURL string
-	Token   string
-	Steps   []StepView
-	Pending *pendingView
-	Log     []string
+	BaseURL        string
+	Token          string
+	Stages         []stageView
+	HasStages      bool
+	StageSummary   string // "Step 3 of 8 · Deployment", or the completion line
+	Pending        *pendingView
+	Log            []string
+	LogCount       int
+	State          string
+	Elapsed        string
+	RefreshSeconds int
 }
 
 type pendingView struct {
@@ -447,6 +581,23 @@ type pendingView struct {
 	Message      string
 	DefaultValue string
 	Manual       *provision.ManualStep
+}
+
+// humanizeDuration renders a duration as a short elapsed-time label.
+func humanizeDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	total := int(d.Seconds())
+	h, m, sec := total/3600, (total%3600)/60, total%60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%d h %02d min", h, m)
+	case m > 0:
+		return fmt.Sprintf("%d min %02d s", m, sec)
+	default:
+		return fmt.Sprintf("%d s", sec)
+	}
 }
 
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
@@ -459,19 +610,77 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	data := homeData{BaseURL: s.baseURL, Token: s.token, Log: append([]string(nil), s.logLines...)}
+	data := homeData{
+		BaseURL:  s.baseURL,
+		Token:    s.token,
+		Log:      append([]string(nil), s.logLines...),
+		LogCount: len(s.logLines),
+		Elapsed:  humanizeDuration(s.now().Sub(s.startedAt)),
+	}
 	if s.statusFunc != nil {
-		data.Steps = s.statusFunc()
+		if steps := s.statusFunc(); len(steps) > 0 {
+			data.Stages = buildStages(steps)
+			data.HasStages = true
+		}
 	}
 	if s.pending != nil {
-		pv := &pendingView{
+		data.Pending = &pendingView{
 			ID:           s.pending.id,
 			Kind:         s.pending.kind,
 			Message:      s.pending.message,
 			DefaultValue: s.pending.defaultValue,
 			Manual:       s.pending.manual,
 		}
-		data.Pending = pv
+	}
+	// Page state machine. A pending prompt always wins; then a fully
+	// completed stage list; then anything that shows ongoing work (known
+	// stages or engine log lines); otherwise the welcome screen.
+	allDone := data.HasStages && len(data.Stages) > 0
+	if allDone {
+		for _, st := range data.Stages {
+			if st.State != "done" {
+				allDone = false
+				break
+			}
+		}
+	}
+	switch {
+	case data.Pending != nil:
+		data.State = "prompt"
+	case allDone:
+		data.State = "done"
+	case data.HasStages || data.LogCount > 0:
+		data.State = "waiting"
+	default:
+		data.State = "welcome"
+	}
+	if data.State == "waiting" || data.State == "welcome" {
+		data.RefreshSeconds = statusRefreshSeconds
+	}
+	if data.HasStages {
+		// The summary names the stage the indicator marks as current; when
+		// no stage is in progress or failed (between two steps), it names
+		// the first stage that is not done yet.
+		idx := -1
+		for i, st := range data.Stages {
+			if st.Current {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			for i, st := range data.Stages {
+				if st.State != "done" {
+					idx = i
+					break
+				}
+			}
+		}
+		if idx >= 0 {
+			data.StageSummary = fmt.Sprintf("Step %d of %d · %s", idx+1, len(data.Stages), data.Stages[idx].Label)
+		} else {
+			data.StageSummary = fmt.Sprintf("All %d stages complete", len(data.Stages))
+		}
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -516,6 +725,15 @@ func (s *Server) handleRespond(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		s.renderRecovery(w, recoveryStalePrompt)
 		return
+	case !validAnswer(p.kind, answer, r.Form):
+		// The identifier matches, but the answer does not fit the pending
+		// prompt's kind (for example a confirm answered with something
+		// other than yes/no, or an ask without its value field). Refuse
+		// BEFORE consuming the prompt: a malformed form must never advance
+		// the setup, and the legitimate form can still be submitted.
+		s.mu.Unlock()
+		s.renderRecovery(w, recoveryBadAnswer)
+		return
 	default:
 		// Valid submission for the currently pending prompt: consume it.
 		s.pending = nil
@@ -523,6 +741,26 @@ func (s *Server) handleRespond(w http.ResponseWriter, r *http.Request) {
 	}
 	p.reply <- promptReply{confirmed: answer == "yes", value: value}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// validAnswer reports whether an answer payload matches the pending prompt's
+// kind. It runs after the prompt identifier check and before the prompt is
+// consumed.
+func validAnswer(kind, answer string, form url.Values) bool {
+	switch kind {
+	case "confirm":
+		return answer == "yes" || answer == "no"
+	case "manual":
+		// A manual step has a single confirmation action; anything else
+		// (including a refusal) is malformed and must not consume it.
+		return answer == "yes"
+	case "ask":
+		// The value field must be present; an empty value is a well-formed
+		// answer (the engine validates the content).
+		return answer == "yes" && form.Has("value")
+	default:
+		return false
+	}
 }
 
 // actionRequestFailure returns the reason a state-changing request is
@@ -548,8 +786,11 @@ func (s *Server) actionRequestFailure(r *http.Request) recoveryReason {
 // current setup step.
 func (s *Server) renderRecovery(w http.ResponseWriter, reason recoveryReason) {
 	status := http.StatusForbidden
-	if reason == recoveryStalePrompt || reason == recoveryNoPrompt {
+	switch reason {
+	case recoveryStalePrompt, recoveryNoPrompt:
 		status = http.StatusConflict
+	case recoveryBadAnswer, recoveryBadForm:
+		status = http.StatusBadRequest
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
@@ -569,7 +810,10 @@ func (s *Server) renderRecovery(w http.ResponseWriter, reason recoveryReason) {
 // running setup from the assistant page. The engine context is cancelled and
 // the current step remains resumable. When a prompt is pending, the form must
 // present its identifier: an abort submitted from a stale page (double click,
-// another tab, reload/back) is refused without side effects.
+// another tab, reload/back) is refused without side effects. When no prompt
+// is pending, a nonempty identifier is still refused — it can only come from
+// a stale page — while an intentional abort while idle (empty identifier) is
+// honored.
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/abort" {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -589,9 +833,18 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	}
 	promptID := r.Form.Get("prompt_id")
 	s.mu.Lock()
-	if s.pending != nil && subtle.ConstantTimeCompare([]byte(promptID), []byte(s.pending.id)) != 1 {
-		// Stale abort: the page this form was rendered from no longer
-		// reflects the current prompt. Refuse without side effects.
+	p := s.pending
+	switch {
+	case p != nil && subtle.ConstantTimeCompare([]byte(promptID), []byte(p.id)) != 1:
+		// A prompt is pending: the abort must present its exact identifier
+		// (an empty or wrong one means the page is stale). Refuse without
+		// side effects.
+		s.mu.Unlock()
+		s.renderRecovery(w, recoveryStalePrompt)
+		return
+	case p == nil && promptID != "":
+		// No prompt is pending, yet the form carries a nonempty identifier:
+		// it can only come from a stale page. Refuse without side effects.
 		s.mu.Unlock()
 		s.renderRecovery(w, recoveryStalePrompt)
 		return

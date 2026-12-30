@@ -8,9 +8,13 @@
 //	go run ./tests/webui/harness -scenario ask
 //	go run ./tests/webui/harness -scenario manual
 //	go run ./tests/webui/harness -scenario idle
+//	go run ./tests/webui/harness -scenario welcome
+//	go run ./tests/webui/harness -scenario success
+//	go run ./tests/webui/harness -scenario stale
 //
-// The scenario drives which synthetic prompt is pending. All data is
-// synthetic: no credentials, no real upstream services.
+// The scenario drives which synthetic prompt is pending and which step
+// statuses the status page shows. All data is synthetic: no credentials,
+// no real upstream services.
 package main
 
 import (
@@ -26,8 +30,24 @@ import (
 	"github.com/mistral-review/cli/internal/webui"
 )
 
+// statusFunc returns a status provider over the full setup step list,
+// with the given statuses overridden (default "pending").
+func statusFunc(overrides map[string]string) func() []webui.StepView {
+	return func() []webui.StepView {
+		steps := make([]webui.StepView, 0, len(provision.SetupSteps))
+		for _, id := range provision.SetupSteps {
+			status := "pending"
+			if v, ok := overrides[id]; ok {
+				status = v
+			}
+			steps = append(steps, webui.StepView{ID: id, Status: status})
+		}
+		return steps
+	}
+}
+
 func main() {
-	scenario := flag.String("scenario", "confirm", "confirm|ask|manual|idle|recovery")
+	scenario := flag.String("scenario", "confirm", "confirm|ask|manual|idle|welcome|success|stale|recovery")
 	flag.Parse()
 
 	s, err := webui.New()
@@ -38,27 +58,53 @@ func main() {
 	s.Start()
 	defer s.Close()
 
-	s.SetStatusFunc(func() []webui.StepView {
-		return []webui.StepView{
-			{ID: "preflight", Status: "done"},
-			{ID: "config", Status: "done"},
-			{ID: "release", Status: "in_progress"},
-			{ID: "github_app", Status: "pending"},
+	// Step statuses per scenario: a plausible point in the setup journey.
+	// The welcome scenario installs no status provider at all (the engine
+	// has not reported anything yet).
+	var statuses map[string]string
+	switch *scenario {
+	case "confirm", "stale", "recovery":
+		statuses = map[string]string{
+			"preflight": "done", "config": "done", "release": "done",
+			"github_app": "done", "deploy": "in_progress",
 		}
-	})
+	case "ask":
+		statuses = map[string]string{"preflight": "done", "config": "in_progress"}
+	case "manual":
+		statuses = map[string]string{
+			"preflight": "done", "config": "done", "release": "done",
+			"github_app": "done", "deploy": "done", "secrets": "in_progress",
+		}
+	case "idle":
+		statuses = map[string]string{
+			"preflight": "done", "config": "done", "github_app": "done", "release": "in_progress",
+		}
+	case "success":
+		statuses = map[string]string{}
+		for _, id := range provision.SetupSteps {
+			statuses[id] = "done"
+		}
+	case "welcome":
+		statuses = nil
+	}
+	if statuses != nil {
+		s.SetStatusFunc(statusFunc(statuses))
+	}
 	s.SetAbortFunc(func() {
 		fmt.Fprintln(os.Stderr, "harness: abort requested")
 	})
 
-	s.Show(context.Background(), "harness: synthetic log line one")
-	s.Show(context.Background(), "harness: synthetic log line two")
+	if *scenario != "welcome" {
+		s.Show(context.Background(), "harness: synthetic log line one")
+		s.Show(context.Background(), "harness: synthetic log line two")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	go func() {
 		switch *scenario {
-		case "confirm":
+		case "confirm", "recovery":
 			ok, err := s.Confirm(ctx, "Confirm the deployment target: organization \"acme-org\", workspace \"production\".")
 			fmt.Fprintf(os.Stderr, "harness: confirm result=%v err=%v\n", ok, err)
 		case "ask":
@@ -81,13 +127,20 @@ func main() {
 				ConfirmLabel: "I created all the secrets listed above in Secrets Manager",
 			})
 			fmt.Fprintf(os.Stderr, "harness: manual result err=%v\n", err)
-		case "idle":
-			// No pending prompt: the page shows the "Working" section.
+		case "stale":
+			// Two sequential prompts: after the first is answered (for
+			// example through the API), the page still shows the first
+			// form, and submitting it must be refused as stale.
+			ok, err := s.Confirm(ctx, "First confirmation: organization \"acme-org\".")
+			fmt.Fprintf(os.Stderr, "harness: first confirm result=%v err=%v\n", ok, err)
+			if err == nil {
+				ok2, err2 := s.Confirm(ctx, "Second confirmation: workspace \"production\".")
+				fmt.Fprintf(os.Stderr, "harness: second confirm result=%v err=%v\n", ok2, err2)
+			}
+		case "idle", "welcome", "success":
+			// No pending prompt: the page shows the waiting, welcome or
+			// completion state depending on the installed status provider.
 			select {}
-		case "recovery":
-			// Trigger a recovery page by answering with a stale prompt id.
-			ok, err := s.Confirm(ctx, "Confirm the deployment target: organization \"acme-org\", workspace \"production\".")
-			fmt.Fprintf(os.Stderr, "harness: confirm result=%v err=%v\n", ok, err)
 		}
 	}()
 

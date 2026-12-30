@@ -701,6 +701,14 @@ func waitForPending(t *testing.T, s *Server) {
 	}
 }
 
+// noRedirectClient returns a client that does not follow redirects, so
+// tests can assert the 303 status of a successful submission.
+func noRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
 // pendingPromptID returns the identifier of the currently pending prompt.
 func pendingPromptID(t *testing.T, s *Server) string {
 	t.Helper()
@@ -1062,5 +1070,467 @@ func TestAllFormsCarryPromptID(t *testing.T) {
 	select {
 	case <-confirmResult:
 	case <-time.After(2 * time.Second):
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Malformed-answer validation (issue #7 hardening)
+// ---------------------------------------------------------------------------
+
+// TestMalformedAnswerRejectedBeforeConsuming proves that a submission whose
+// answer does not match the pending prompt's kind is refused with a recovery
+// page BEFORE the prompt is consumed: the legitimate form can still be
+// submitted afterwards.
+func TestMalformedAnswerRejectedBeforeConsuming(t *testing.T) {
+	cases := []struct {
+		name  string
+		kind  string
+		start func(s *Server, result chan<- string)
+		form  func(promptID, token string) url.Values
+	}{
+		{
+			name: "confirm with unexpected answer",
+			kind: "confirm",
+			start: func(s *Server, result chan<- string) {
+				ok, _ := s.Confirm(context.Background(), "Proceed?")
+				result <- fmt.Sprintf("%v", ok)
+			},
+			form: func(promptID, token string) url.Values {
+				return url.Values{"answer": {"maybe"}, "token": {token}, "prompt_id": {promptID}}
+			},
+		},
+		{
+			name: "confirm with missing answer",
+			kind: "confirm",
+			start: func(s *Server, result chan<- string) {
+				ok, _ := s.Confirm(context.Background(), "Proceed?")
+				result <- fmt.Sprintf("%v", ok)
+			},
+			form: func(promptID, token string) url.Values {
+				return url.Values{"token": {token}, "prompt_id": {promptID}}
+			},
+		},
+		{
+			name: "manual with refusal answer",
+			kind: "manual",
+			start: func(s *Server, result chan<- string) {
+				err := s.Manual(context.Background(), provision.ManualStep{
+					Title: "Do the thing", Instructions: []string{"step one"}, ConfirmLabel: "Done",
+				})
+				result <- fmt.Sprintf("%v", err)
+			},
+			form: func(promptID, token string) url.Values {
+				return url.Values{"answer": {"no"}, "token": {token}, "prompt_id": {promptID}}
+			},
+		},
+		{
+			name: "ask without value field",
+			kind: "ask",
+			start: func(s *Server, result chan<- string) {
+				v, _ := s.Ask(context.Background(), "Your name?", "default")
+				result <- v
+			},
+			form: func(promptID, token string) url.Values {
+				return url.Values{"answer": {"yes"}, "token": {token}, "prompt_id": {promptID}}
+			},
+		},
+		{
+			name: "ask with refusal answer",
+			kind: "ask",
+			start: func(s *Server, result chan<- string) {
+				v, _ := s.Ask(context.Background(), "Your name?", "default")
+				result <- v
+			},
+			form: func(promptID, token string) url.Values {
+				return url.Values{"answer": {"no"}, "value": {"x"}, "token": {token}, "prompt_id": {promptID}}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			result := make(chan string, 1)
+			go tc.start(s, result)
+			waitForPending(t, s)
+			promptID := pendingPromptID(t, s)
+
+			resp, err := noRedirectClient().PostForm(s.URL()+"/api/respond", tc.form(promptID, s.Token()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("malformed answer status = %d, want 400", resp.StatusCode)
+			}
+			if !strings.Contains(string(body), "incomplete") {
+				t.Error("recovery page does not explain the malformed submission")
+			}
+			if strings.Contains(string(body), s.Token()) {
+				t.Error("recovery page leaks the session token")
+			}
+
+			// The pending prompt must NOT have been consumed.
+			if got := pendingPromptID(t, s); got != promptID {
+				t.Fatalf("pending prompt consumed by malformed submission: got %q, want %q", got, promptID)
+			}
+
+			// The legitimate submission still works.
+			var valid url.Values
+			switch tc.kind {
+			case "confirm":
+				valid = url.Values{"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {promptID}}
+			case "manual":
+				valid = url.Values{"answer": {"yes"}, "token": {s.Token()}, "prompt_id": {promptID}}
+			case "ask":
+				valid = url.Values{"answer": {"yes"}, "value": {"octocat"}, "token": {s.Token()}, "prompt_id": {promptID}}
+			}
+			resp, err = noRedirectClient().PostForm(s.URL()+"/api/respond", valid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusSeeOther {
+				t.Errorf("legitimate submit status = %d, want 303", resp.StatusCode)
+			}
+			select {
+			case <-result:
+			case <-time.After(2 * time.Second):
+				t.Fatal("prompt never answered after malformed attempt")
+			}
+		})
+	}
+}
+
+// TestAskEmptyValueAccepted proves that an ask submitted with a present but
+// empty value field is well-formed (the engine validates the content) and
+// consumes the prompt.
+func TestAskEmptyValueAccepted(t *testing.T) {
+	s := newTestServer(t)
+	result := make(chan string, 1)
+	go func() {
+		v, _ := s.Ask(context.Background(), "Your name?", "default")
+		result <- v
+	}()
+	waitForPending(t, s)
+	promptID := pendingPromptID(t, s)
+
+	resp, err := noRedirectClient().PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"yes"}, "value": {""}, "token": {s.Token()}, "prompt_id": {promptID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Errorf("empty-value ask status = %d, want 303", resp.StatusCode)
+	}
+	select {
+	case v := <-result:
+		if v != "" {
+			t.Errorf("ask result = %q, want empty", v)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask never answered")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Abort identifier rules (issue #7 hardening)
+// ---------------------------------------------------------------------------
+
+// TestAbortStaleNonemptyIDWithoutPending proves that an abort carrying a
+// nonempty prompt identifier while NO prompt is pending is refused (it can
+// only come from a stale page), while the intentional abort while idle —
+// empty identifier — keeps working.
+func TestAbortStaleNonemptyIDWithoutPending(t *testing.T) {
+	s := newTestServer(t)
+	aborted := make(chan struct{}, 1)
+	s.SetAbortFunc(func() { aborted <- struct{}{} })
+
+	// Nonempty prompt_id, no pending prompt: refused, handler not called.
+	resp, err := http.PostForm(s.URL()+"/api/abort", url.Values{
+		"token": {s.Token()}, "prompt_id": {"stale-id-from-an-old-page"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Errorf("abort with nonempty id and no pending status = %d, want 409", resp.StatusCode)
+	}
+	select {
+	case <-aborted:
+		t.Fatal("abort handler called despite stale nonempty id")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Intentional abort while idle: empty identifier, no pending prompt.
+	resp, err = http.PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("intentional idle abort status = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case <-aborted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abort handler not called for intentional idle abort")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Embedded assets (issue #7)
+// ---------------------------------------------------------------------------
+
+// TestAssetsServedSameOrigin proves the embedded stylesheet, fonts and pixel
+// art are served same-origin with correct content types, behind the same
+// Host validation as the rest of the assistant.
+func TestAssetsServedSameOrigin(t *testing.T) {
+	s := newTestServer(t)
+	cases := []struct {
+		path        string
+		wantType    string
+		wantContain string
+	}{
+		{"/assets/setup.css", "text/css", "--sun:"},
+		{"/assets/fonts/bourrasque.woff2", "font/woff2", ""},
+		{"/assets/fonts/atkinson-hyperlegible-next.woff2", "font/woff2", ""},
+		{"/assets/art/logo.svg", "image/svg+xml", "<svg"},
+		{"/assets/art/windsock-gust.png", "image/png", ""},
+	}
+	for _, tc := range cases {
+		resp, err := http.Get(s.URL() + tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s status = %d, want 200", tc.path, resp.StatusCode)
+			continue
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, tc.wantType) {
+			t.Errorf("GET %s Content-Type = %q, want prefix %q", tc.path, ct, tc.wantType)
+		}
+		if tc.wantContain != "" && !strings.Contains(string(body), tc.wantContain) {
+			t.Errorf("GET %s body missing %q", tc.path, tc.wantContain)
+		}
+	}
+
+	// Host validation applies to assets too.
+	req, _ := http.NewRequest(http.MethodGet, s.URL()+"/assets/setup.css", nil)
+	req.Host = "evil.example.com"
+	resp, err := (&http.Client{}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("asset with evil Host status = %d, want 403", resp.StatusCode)
+	}
+}
+
+// TestAssetsPathTraversalBlocked proves that cleaned paths cannot escape the
+// embedded assets tree. A raw request is used so the client cannot normalize
+// the path before it reaches the server.
+func TestAssetsPathTraversalBlocked(t *testing.T) {
+	s := newTestServer(t)
+	addr := s.ln.Addr().String()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, err = fmt.Fprintf(conn, "GET /assets/../templates/home.html HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := string(raw)
+	if strings.Contains(head, " 200 ") {
+		t.Errorf("traversal request returned 200: %.200s", head)
+	}
+	if strings.Contains(head, "skip-link") {
+		t.Error("traversal request leaked template content")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Home page states and design integration (issue #7)
+// ---------------------------------------------------------------------------
+
+// TestHomePageWelcomeState proves the fresh assistant renders the welcome
+// screen on the shared stylesheet with automatic same-origin status refresh
+// and no prompt identifier anywhere.
+func TestHomePageWelcomeState(t *testing.T) {
+	s := newTestServer(t)
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html := string(body)
+	for _, want := range []string{
+		`<link rel="stylesheet" href="/assets/setup.css">`,
+		`<meta http-equiv="refresh"`,
+		"Set up Mistral Review",
+		"Two sign-ins, two different jobs",
+		`/assets/art/logo.svg`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("welcome page missing %q", want)
+		}
+	}
+	if strings.Contains(html, `name="prompt_id"`) {
+		t.Error("welcome page carries a prompt_id")
+	}
+}
+
+// TestHomePagePromptStateNoRefresh proves that a page with a pending prompt
+// does not auto-refresh (the user is acting) and renders the action card.
+func TestHomePagePromptStateNoRefresh(t *testing.T) {
+	s := newTestServer(t)
+	confirmResult := make(chan bool, 1)
+	go func() {
+		ok, _ := s.Confirm(context.Background(), "Proceed?")
+		confirmResult <- ok
+	}()
+	waitForPending(t, s)
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html := string(body)
+	if strings.Contains(html, `<meta http-equiv="refresh"`) {
+		t.Error("prompt page auto-refreshes while the user must act")
+	}
+	for _, want := range []string{"Action required", "Please confirm", "Proceed?", "Abort setup"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("prompt page missing %q", want)
+		}
+	}
+	// Clean up.
+	http.PostForm(s.URL()+"/api/respond", url.Values{
+		"answer": {"no"}, "token": {s.Token()}, "prompt_id": {pendingPromptID(t, s)},
+	})
+	select {
+	case <-confirmResult:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+// TestHomePageStageIndicator proves the engine's internal step identifiers
+// are aggregated into the user-facing stages with states, modes and a
+// current marker.
+func TestHomePageStageIndicator(t *testing.T) {
+	s := newTestServer(t)
+	s.SetStatusFunc(func() []StepView {
+		return []StepView{
+			{ID: "preflight", Status: "done"},
+			{ID: "config", Status: "done"},
+			{ID: "release", Status: "done"},
+			{ID: "deploy", Status: "in_progress"},
+			{ID: "github_app", Status: "done"},
+			{ID: "secrets", Status: "pending"},
+			{ID: "webhook", Status: "pending"},
+			{ID: "trigger", Status: "pending"},
+			{ID: "hook_url", Status: "pending"},
+			{ID: "install", Status: "pending"},
+			{ID: "verify", Status: "pending"},
+		}
+	})
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html := string(body)
+	for _, want := range []string{
+		"Preflight", "Configuration", "GitHub App", "Deployment", "Secrets",
+		"Webhook &amp; trigger", "Installation", "Verification",
+		`aria-current="step"`,
+		"Step 4 of 8",
+		"In progress",
+		"Automatic",
+		"Working",
+		"Elapsed:",
+		`<meta http-equiv="refresh"`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("stage page missing %q", want)
+		}
+	}
+	// The current stage is Deployment (release done, deploy in progress).
+	if !strings.Contains(html, `step--current`) {
+		t.Error("no current stage rendered")
+	}
+}
+
+// TestHomePageDoneState proves a fully completed stage list renders the
+// completion screen without auto-refresh and without an abort form.
+func TestHomePageDoneState(t *testing.T) {
+	s := newTestServer(t)
+	s.SetStatusFunc(func() []StepView {
+		steps := []StepView{}
+		for _, id := range []string{"preflight", "config", "release", "github_app", "deploy", "secrets", "webhook", "trigger", "hook_url", "install", "verify"} {
+			steps = append(steps, StepView{ID: id, Status: "done"})
+		}
+		return steps
+	})
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	html := string(body)
+	for _, want := range []string{"Setup complete", "All 8 stages complete", "mistral-review doctor", "mistral-review uninstall"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("done page missing %q", want)
+		}
+	}
+	if strings.Contains(html, `<meta http-equiv="refresh"`) {
+		t.Error("done page auto-refreshes")
+	}
+	if strings.Contains(html, "Abort setup") {
+		t.Error("done page still offers abort")
+	}
+}
+
+// TestCSPAllowsSameOriginAssets proves the CSP permits the same-origin
+// stylesheet, fonts and images while still blocking everything else.
+func TestCSPAllowsSameOriginAssets(t *testing.T) {
+	s := newTestServer(t)
+	resp, err := http.Get(s.URL() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	csp := resp.Header.Get("Content-Security-Policy")
+	for _, want := range []string{
+		"default-src 'none'",
+		"style-src 'self'",
+		"font-src 'self'",
+		"img-src 'self'",
+		"form-action 'self' https://github.com",
+		"frame-ancestors 'none'",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP missing %q: %s", want, csp)
+		}
+	}
+	if strings.Contains(csp, "unsafe-inline") {
+		t.Errorf("CSP still allows unsafe-inline: %s", csp)
 	}
 }
