@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Mistral Review — local setup assistant</title>
+<title>Mistral Review — local {{.Kind}} assistant</title>
 {{if .RefreshSeconds}}<meta http-equiv="refresh" content="{{.RefreshSeconds}}">{{end}}
 <link rel="stylesheet" href="/assets/setup.css">
 </head>
@@ -22,7 +22,7 @@
   </div>
 </header>
 <main id="main" class="wrap main">
-{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error"))}}<h1 class="visually-hidden">Mistral Review local setup assistant</h1>{{end}}
+{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error"))}}<h1 class="visually-hidden">Mistral Review local {{.Kind}} assistant</h1>{{end}}
 
 {{if .HasStages}}
 <nav class="steps-nav" aria-label="Setup progress">
@@ -101,6 +101,16 @@
 {{end}}
 
 {{if eq .State "welcome"}}
+{{if eq .Kind "update"}}
+<div class="page-head">
+  <h1>Update Mistral Review</h1>
+  <p class="page-head__lede">This assistant updates the Mistral Review worker to a new release on the existing installation. It runs on your machine and talks to GitHub and Mistral directly.</p>
+</div>
+<section class="card" aria-labelledby="welcome-wait">
+  <h2 class="card__title" id="welcome-wait">Waiting for the installer</h2>
+  <p>The update starts on its own and preserves the GitHub App, configuration, secrets, webhook and trigger; only the worker release is replaced. This page refreshes itself every {{.RefreshSeconds}} seconds and shows the first question as soon as one is asked.</p>
+</section>
+{{else}}
 <div class="page-head">
   <h1>Set up Mistral Review</h1>
   <p class="page-head__lede">This assistant installs the Mistral Review worker for your GitHub repositories. It runs on your machine and talks to GitHub and Mistral directly.</p>
@@ -135,22 +145,35 @@
   <p>The installer starts on its own. This page refreshes itself every {{.RefreshSeconds}} seconds and shows the first question as soon as one is asked.</p>
 </section>
 {{end}}
+{{end}}
 
 {{if eq .State "done"}}
 <div class="page-head">
-  <h1>Setup complete</h1>
+  <h1>{{.Noun}} complete</h1>
+{{if eq .Kind "update"}}
+  <p class="page-head__lede">The worker release is updated and verified on the same target. Here is what to do next.</p>
+{{else}}
   <p class="page-head__lede">Mistral Review is installed and verified. Here is what to do next.</p>
+{{end}}
 </div>
 <div class="notice notice--success" role="status">
   <p class="notice__title">All stages complete</p>
   <p>{{.StageSummary}}. The worker runs in your Mistral workspace and reviews pull requests on the selected repositories.</p>
 </div>
 <section class="card" aria-labelledby="done-next">
+{{if eq .Kind "update"}}
+  <h2 class="card__title" id="done-next">After the update</h2>
+  <ol class="steps-list">
+    <li>Open a pull request on a selected repository: the updated worker opens a review with its verdict.</li>
+    <li>Mention the bot in a comment to ask for a re-review.</li>
+  </ol>
+{{else}}
   <h2 class="card__title" id="done-next">Make your first review</h2>
   <ol class="steps-list">
     <li>Open a pull request on a selected repository: the bot opens a review with its verdict.</li>
     <li>Mention the bot in a comment to ask for a re-review.</li>
   </ol>
+{{end}}
   <div class="notice notice--cost">
     <p class="notice__title">Reviews may be billed to your workspace</p>
     <p>Automatic reviews are opt-in and can be changed at any time with <code>mistral-review config</code>.</p>
@@ -171,17 +194,17 @@
 
 {{if eq .State "error"}}
 <div class="page-head">
-  <h1>Setup stopped</h1>
-  <p class="page-head__lede">The installer stopped before finishing. Nothing is lost: the setup stays resumable on this computer.</p>
+  <h1>{{.Noun}} stopped</h1>
+  <p class="page-head__lede">The installer stopped before finishing. Nothing is lost: the {{.Kind}} stays resumable on this computer.</p>
 </div>
 <div class="notice notice--error" role="alert">
-  <p class="notice__title">{{if .Final.Aborted}}Setup aborted{{else}}The setup failed{{end}}</p>
+  <p class="notice__title">{{if .Final.Aborted}}{{.Noun}} aborted{{else}}The {{.Kind}} failed{{end}}</p>
   <p>{{.Final.Message}}</p>
 </div>
 <section class="card" aria-labelledby="error-resume">
-  <h2 class="card__title" id="error-resume">Resume the setup</h2>
+  <h2 class="card__title" id="error-resume">Resume the {{.Kind}}</h2>
   <p>Rerun the same command. Completed steps are skipped; a step that may have reached a remote service before stopping fires a duplicate guard that asks before retrying, so nothing is created twice silently.</p>
-  <div class="command"><pre><code>mistral-review setup</code></pre></div>
+  <div class="command"><pre><code>{{.ResumeCommand}}</code></pre></div>
   <p>To see what already exists without changing anything, run <code>mistral-review doctor</code> (read-only).</p>
 </section>
 {{end}}
@@ -227,13 +250,13 @@
 
 {{if or (eq .State "prompt") (eq .State "waiting")}}
 <section class="card card--cream" aria-labelledby="stop-heading">
-  <h2 class="card__title" id="stop-heading">Stop the setup</h2>
-  <p>Abort the running setup. The current step stops and stays resumable: rerun <code>mistral-review setup</code> and completed steps are skipped.</p>
+  <h2 class="card__title" id="stop-heading">Stop the {{.Kind}}</h2>
+  <p>Abort the running {{.Kind}}. The current step stops and stays resumable: rerun <code>{{.ResumeCommand}}</code> and completed steps are skipped.</p>
   <form method="post" action="/api/abort" class="form">
     <input type="hidden" name="token" value="{{.Token}}">
     {{if .Pending}}<input type="hidden" name="prompt_id" value="{{.Pending.ID}}">{{end}}
     <div class="form__actions">
-      <button class="btn btn--danger" type="submit">Abort setup</button>
+      <button class="btn btn--danger" type="submit">Abort {{.Kind}}</button>
     </div>
   </form>
 </section>
@@ -242,7 +265,7 @@
 <footer class="footer">
   <div class="wrap footer__inner">
     <p>Served by the installer on your loopback interface only ({{.BaseURL}}). No credential is displayed on this page or sent to any website: the installer talks directly to api.github.com and api.mistral.ai from your machine.</p>
-    <p class="footer__meta">Mistral Review · local setup assistant</p>
+    <p class="footer__meta">Mistral Review · local {{.Kind}} assistant</p>
   </div>
 </footer>
 </body>

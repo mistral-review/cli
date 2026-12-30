@@ -35,6 +35,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -47,6 +48,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,8 +89,10 @@ const (
 	//   - the user presses "Close the assistant" on the final page;
 	//   - finalHardCap after Finish, whatever happened — the process never
 	//     hangs indefinitely waiting for a browser that may not exist.
-	// Terminal mode and automation never enter this window at all (the CLI
-	// closes the assistant immediately), so they see no extra delay.
+	// The CLI enters this window only when a browser actually loaded the
+	// assistant home page (Server.Visited): terminal mode and automation
+	// without a browser close the assistant immediately, so they see no
+	// extra delay.
 	finalGraceAfterServe = 2 * time.Minute
 	finalHardCap         = 15 * time.Minute
 )
@@ -179,6 +183,20 @@ type Server struct {
 	closeOnce  sync.Once
 	templates  *template.Template
 
+	// kind names the command driving the assistant ("setup" by default,
+	// "update" for `mistral-review update`): the final pages, the abort
+	// button and the resume instructions name the right command.
+	// resumeCommand is the full rerun command rendered on the final pages.
+	kind          string
+	resumeCommand string
+	// visited records that the assistant home page has actually been served
+	// to a browser. The CLI uses it — not stdin being a terminal — to
+	// distinguish an interactive web run (keep the bounded final-page
+	// window) from automation (exit promptly): a piped stdin with a real
+	// browser connected still gets the final page, and a terminal stdin
+	// without any browser never waits.
+	visited bool
+
 	// Lifecycle after the setup run ends (issue #7). final is nil while the
 	// run is live; Finish records the outcome and starts the bounded
 	// shutdown. finalServed fires when the final page is first rendered;
@@ -219,12 +237,42 @@ func New() (*Server, error) {
 		now:          time.Now,
 		closed:       make(chan struct{}),
 		templates:    tmpl,
-		finalServed:  make(chan struct{}),
-		userClosed:   make(chan struct{}),
-		finalGrace:   finalGraceAfterServe,
-		finalHardCap: finalHardCap,
+		finalServed:   make(chan struct{}),
+		userClosed:    make(chan struct{}),
+		finalGrace:    finalGraceAfterServe,
+		finalHardCap:  finalHardCap,
+		kind:          "setup",
+		resumeCommand: "mistral-review setup",
 	}
 	return s, nil
+}
+
+// SetRunInfo tells the assistant which command drives it ("setup" or
+// "update") and the full command to rerun shown on the final pages. The
+// defaults are the setup run; an unknown kind falls back to "setup" so a
+// misconfigured caller can never render another command's instructions.
+func (s *Server) SetRunInfo(kind, resumeCommand string) {
+	if kind != "update" {
+		kind = "setup"
+	}
+	if resumeCommand == "" {
+		resumeCommand = "mistral-review " + kind
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.kind = kind
+	s.resumeCommand = resumeCommand
+}
+
+// Visited reports whether the assistant home page has been served at least
+// once — the signal that a browser actually loaded the assistant UI. Only
+// the home page counts: automation that simulates the GitHub manifest
+// callback over plain loopback HTTP must not be mistaken for an active
+// browser.
+func (s *Server) Visited() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.visited
 }
 
 // SetStatusFunc installs the status provider for the home page.
@@ -266,10 +314,11 @@ func (s *Server) SetFinalWindow(graceAfterServe, hardCap time.Duration) {
 	s.finalHardCap = hardCap
 }
 
-// Finish records the terminal outcome of the setup run and starts the
+// Finish records the terminal outcome of the run and starts the
 // bounded shutdown (issue #7 lifecycle). It is called once the engine has
-// returned, and only on interactive web runs: terminal mode and automation
-// close the assistant immediately instead.
+// returned, and only on interactive web runs where a browser actually
+// loaded the assistant: terminal mode and automation close the assistant
+// immediately instead.
 //
 // After Finish the home page renders the final state — the completion
 // screen on success, or the error screen with resume instructions on
@@ -593,6 +642,17 @@ var stageTable = []stageDef{
 	{id: "verify", label: "Verification", mode: "auto", steps: []string{provision.StepVerify}},
 }
 
+// updateStageTable is the presentation order of an update run: only the
+// stages `mistral-review update` actually re-runs (mirrors the step order of
+// provision.Engine.Update). Setup-only stages must not appear as forever
+// "upcoming" on an update page.
+var updateStageTable = []stageDef{
+	{id: "preflight", label: "Preflight", mode: "auto", steps: []string{provision.StepPreflight}},
+	{id: "deploy", label: "Deployment", mode: "auto", steps: []string{provision.StepRelease, provision.StepDeploy}},
+	{id: "secrets", label: "Secrets", mode: "auto", steps: []string{provision.StepSecrets}},
+	{id: "verify", label: "Verification", mode: "auto", steps: []string{provision.StepVerify}},
+}
+
 // stageView is one rendered row of the step indicator.
 type stageView struct {
 	ID        string
@@ -624,17 +684,17 @@ func normalizeStatus(status string) string {
 }
 
 // buildStages aggregates the engine's step statuses into the user-facing
-// stages. A stage is done only when all its steps are done; any error
-// dominates, then any in-progress step, then any pending one.
-func buildStages(steps []StepView) []stageView {
+// stages of the given table. A stage is done only when all its steps are
+// done; any error dominates, then any in-progress step, then any pending one.
+func buildStages(steps []StepView, table []stageDef) []stageView {
 	status := make(map[string]string, len(steps))
 	for _, s := range steps {
 		status[s.ID] = normalizeStatus(s.Status)
 	}
 	rank := map[string]int{"done": 0, "upcoming": 1, "current": 2, "error": 3}
-	stages := make([]stageView, 0, len(stageTable))
+	stages := make([]stageView, 0, len(table))
 	currentMarked := false
-	for _, def := range stageTable {
+	for _, def := range table {
 		state := "done"
 		for _, id := range def.steps {
 			st, ok := status[id]
@@ -693,6 +753,13 @@ type homeData struct {
 	State          string
 	Elapsed        string
 	RefreshSeconds int
+	// Kind is the driving command ("setup" or "update"); Noun its
+	// capitalized form ("Setup"/"Update") and ResumeCommand the full rerun
+	// command rendered on the final pages, so an update run never shows
+	// setup instructions.
+	Kind          string
+	Noun          string
+	ResumeCommand string
 }
 
 // finalView is the rendered outcome of a finished run.
@@ -736,16 +803,32 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	// A legitimate render of the home page means a browser actually loaded
+	// the assistant UI: record the visit (the CLI's interactive-vs-automation
+	// signal) before anything else.
+	s.visited = true
+	kind := s.kind
+	noun := "Setup"
+	if kind == "update" {
+		noun = "Update"
+	}
 	data := homeData{
-		BaseURL:  s.baseURL,
-		Token:    s.token,
-		Log:      append([]string(nil), s.logLines...),
-		LogCount: len(s.logLines),
-		Elapsed:  humanizeDuration(s.now().Sub(s.startedAt)),
+		BaseURL:       s.baseURL,
+		Token:         s.token,
+		Log:           append([]string(nil), s.logLines...),
+		LogCount:      len(s.logLines),
+		Elapsed:       humanizeDuration(s.now().Sub(s.startedAt)),
+		Kind:          kind,
+		Noun:          noun,
+		ResumeCommand: s.resumeCommand,
 	}
 	if s.statusFunc != nil {
 		if steps := s.statusFunc(); len(steps) > 0 {
-			data.Stages = buildStages(steps)
+			table := stageTable
+			if kind == "update" {
+				table = updateStageTable
+			}
+			data.Stages = buildStages(steps, table)
 			data.HasStages = true
 		}
 	}
@@ -936,12 +1019,17 @@ func (s *Server) renderRecovery(w http.ResponseWriter, reason recoveryReason) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
+	s.mu.Lock()
+	kind := s.kind
+	s.mu.Unlock()
 	data := struct {
 		BaseURL string
 		Reason  string
+		Kind    string
 	}{
 		BaseURL: s.baseURL,
 		Reason:  string(reason),
+		Kind:    kind,
 	}
 	if err := s.templates.ExecuteTemplate(w, "recovery.html", data); err != nil {
 		http.Error(w, "template error", http.StatusInternalServerError)
@@ -998,8 +1086,14 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "no abort handler installed")
 		return
 	}
-	go f()
+	// Write and flush the confirmation BEFORE invoking the handler: the
+	// cancellation can unwind the engine and exit the process immediately,
+	// and an unflushed response would be lost.
 	fmt.Fprintln(w, "abort requested; the current step will stop and stay resumable. You can close this page.")
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	go f()
 }
 
 // handleClose implements the "Close the assistant" button of the final
@@ -1009,8 +1103,10 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 // Origin (CSRF); it is refused while the run is still live (no final outcome
 // recorded), because no page renders the close form before then. Closing
 // never consumes or advances a prompt, so no prompt identifier is involved.
-// The confirmation page is written BEFORE the shutdown is signaled, so the
-// response is delivered even though the process exits right after.
+// The confirmation page is rendered into a buffer, written with an explicit
+// Content-Length and FLUSHED before the shutdown is signaled: the process
+// may exit as soon as the shutdown completes, and an unflushed response
+// would be lost mid-delivery.
 func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/api/close" {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -1026,6 +1122,12 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	fin := s.final != nil
+	kind := s.kind
+	noun := "Setup"
+	if kind == "update" {
+		noun = "Update"
+	}
+	resumeCommand := s.resumeCommand
 	s.mu.Unlock()
 	if !fin {
 		// The setup is still running: the close form is only rendered on
@@ -1033,10 +1135,25 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request) {
 		s.renderRecovery(w, recoveryNotFinal)
 		return
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.templates.ExecuteTemplate(w, "closing.html", struct{ BaseURL string }{BaseURL: s.baseURL}); err != nil {
+	var page bytes.Buffer
+	if err := s.templates.ExecuteTemplate(&page, "closing.html", struct {
+		BaseURL       string
+		Kind          string
+		Noun          string
+		ResumeCommand string
+	}{BaseURL: s.baseURL, Kind: kind, Noun: noun, ResumeCommand: resumeCommand}); err != nil {
 		http.Error(w, "template error", http.StatusInternalServerError)
 		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(page.Len()))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(page.Bytes())
+	// Flush the complete confirmation response BEFORE signaling the
+	// shutdown, so the browser receives it even though the process exits
+	// right after.
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
 	}
 	s.userClosedOnce.Do(func() { close(s.userClosed) })
 }

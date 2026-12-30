@@ -20,7 +20,9 @@
 //               with its keyboard-operable close form (native POST, same
 //               origin), and a failed run renders the error page with the
 //               engine message, the failed stage and the resume command;
-//               neither auto-refreshes nor offers abort.
+//               neither auto-refreshes nor offers abort. A failed UPDATE run
+//               renders the update copy (update resume command, update
+//               stages only), never setup instructions.
 //
 // Usage:
 //   node browser-check.mjs [--screenshots DIR] [--tag NAME] [--headed]
@@ -718,6 +720,39 @@ async function runBrowserChecks(browserType, browserName) {
         html.includes('Failed — action needed'),
       );
       await shot(page, `${browserName}-failed-${tag}.png`);
+    } finally {
+      stopHarness(h);
+    }
+  }
+
+  // --- Scenario: failed UPDATE run (final page names the update, not setup) ---
+  {
+    const h = await startHarness('update-failed');
+    try {
+      await page.goto(h.url + '/');
+      await page.waitForSelector('text=Update stopped');
+      const { html } = await getHomeHTML(page, h.url);
+      check(
+        `${browserName}/update-failed: error page names the update`,
+        html.includes('Update stopped') && html.includes('The update failed'),
+      );
+      check(
+        `${browserName}/update-failed: resume command is the update command`,
+        html.includes('mistral-review update --release-version 0.1.1') && !html.includes('Resume the setup'),
+      );
+      check(
+        `${browserName}/update-failed: indicator shows the update stages only`,
+        html.includes('Verification') && !html.includes('GitHub App'),
+      );
+      check(
+        `${browserName}/update-failed: close form rendered`,
+        html.includes('/api/close'),
+      );
+      check(
+        `${browserName}/update-failed: no auto-refresh on the error page`,
+        !html.includes('http-equiv="refresh"'),
+      );
+      await shot(page, `${browserName}-update-failed-${tag}.png`);
     } finally {
       stopHarness(h);
     }

@@ -12,6 +12,7 @@
 //	go run ./tests/webui/harness -scenario success
 //	go run ./tests/webui/harness -scenario finished
 //	go run ./tests/webui/harness -scenario failed
+//	go run ./tests/webui/harness -scenario update-failed
 //	go run ./tests/webui/harness -scenario stale
 //
 // The scenario drives which synthetic prompt is pending and which step
@@ -49,7 +50,7 @@ func statusFunc(overrides map[string]string) func() []webui.StepView {
 }
 
 func main() {
-	scenario := flag.String("scenario", "confirm", "confirm|ask|manual|idle|welcome|success|finished|failed|stale|recovery")
+	scenario := flag.String("scenario", "confirm", "confirm|ask|manual|idle|welcome|success|finished|failed|update-failed|stale|recovery")
 	flag.Parse()
 
 	s, err := webui.New()
@@ -100,6 +101,14 @@ func main() {
 		statuses = map[string]string{
 			"preflight": "done", "config": "done", "release": "done",
 			"github_app": "done", "deploy": "failed",
+		}
+	case "update-failed":
+		// An UPDATE run that stopped at the deployment step: the final
+		// page must name the update, its resume command and the update
+		// stages only — never setup instructions.
+		s.SetRunInfo("update", "mistral-review update --release-version 0.1.1")
+		statuses = map[string]string{
+			"preflight": "done", "release": "done", "deploy": "failed",
 		}
 	case "welcome":
 		statuses = nil
@@ -154,7 +163,7 @@ func main() {
 				ok2, err2 := s.Confirm(ctx, "Second confirmation: workspace \"production\".")
 				fmt.Fprintf(os.Stderr, "harness: second confirm result=%v err=%v\n", ok2, err2)
 			}
-		case "idle", "welcome", "success", "finished", "failed":
+		case "idle", "welcome", "success", "finished", "failed", "update-failed":
 			// No pending prompt: the page shows the waiting, welcome,
 			// completion or final state depending on the installed status
 			// provider and the recorded outcome.
@@ -172,6 +181,8 @@ func main() {
 		s.Finish(nil)
 	case "failed":
 		s.Finish(fmt.Errorf("step deploy: synthetic failure (harness)"))
+	case "update-failed":
+		s.Finish(fmt.Errorf("step deploy: synthetic update failure (harness)"))
 	}
 
 	fmt.Println(s.URL())

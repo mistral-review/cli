@@ -25,10 +25,10 @@
   <h1 class="card__title" id="closing-heading">The assistant is closed</h1>
   <div class="notice notice--success" role="status">
     <p class="notice__title">Local server shut down</p>
-    <p>The installer exits on its own now. You can close this tab. To check the installation later, or to resume a stopped setup, run the commands below on this computer.</p>
+    <p>The installer exits on its own now. You can close this tab. To check the installation later, or to resume a stopped {{.Kind}}, run the commands below on this computer.</p>
   </div>
   <div class="command"><pre><code>mistral-review doctor</code></pre></div>
-  <div class="command"><pre><code>mistral-review setup</code></pre></div>
+  <div class="command"><pre><code>{{.ResumeCommand}}</code></pre></div>
 </section>
 <p class="status-line__hint">Served locally by the Mistral Review installer on your loopback interface only ({{.BaseURL}}). No credential or personal data is displayed on this page.</p>
 </main>

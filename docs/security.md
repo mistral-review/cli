@@ -80,13 +80,40 @@ are not a substitute for keeping the assistant loopback-only.
 
 ## Final-page lifecycle
 
-On an interactive web run, the assistant can keep serving the final success or
-error page for a bounded period after the engine returns, so the browser does
-not immediately lose the result. It then closes itself, or closes earlier when
-the user chooses **Close the assistant**. Terminal mode and non-interactive
-automation close the assistant immediately instead. The final page is a status
-report, not proof of live review delivery; use the resume and doctor commands
-printed there.
+On a web run where a browser actually loaded the assistant home page, the
+assistant keeps serving the final success or error page for a bounded period
+after the engine returns, so the browser does not immediately lose the
+result. It then closes itself, or closes earlier when the user chooses
+**Close the assistant**. The window is gated on an observed browser visit
+(the home page being served), not on stdin being a terminal: a piped stdin
+with a connected browser still gets the final page, and a run no browser ever
+connected to — automation, CI, or a terminal stdin with `--no-browser` —
+exits immediately and never waits out the window. Terminal mode never enters
+the window at all. The final page is a status report, not proof of live review
+delivery; use the resume and doctor commands printed there.
+
+Both `setup` and `update` web runs use this lifecycle, and the final pages
+name the command that actually ran: an update run renders its own outcome,
+its own resume command (`mistral-review update --release-version X.Y.Z`) and
+only the stages an update re-runs — never setup instructions.
+
+### Close endpoint security
+
+- `POST /api/close` requires the same per-session token and Origin validation
+  as every state-changing endpoint; a wrong token or foreign origin is
+  refused with `403` and leaves the server running.
+- It is accepted only after a final outcome was recorded (the run finished or
+  stopped); before that it is refused with `409`, because no legitimate page
+  renders the close form earlier.
+- Closing never consumes, answers or advances a prompt, and involves no
+  prompt identifier: it only ends the bounded shutdown window.
+- The confirmation page is rendered into a buffer, written with an explicit
+  `Content-Length` and flushed BEFORE the shutdown is signaled, so the
+  browser receives the complete response even though the process exits
+  immediately after.
+- The shutdown remains bounded regardless: grace period after the final page
+  was served once, then a hard cap from the run's end. A user who walks away
+  never leaves the process hanging.
 
 ## Credential handling
 

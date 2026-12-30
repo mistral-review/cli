@@ -50,8 +50,8 @@
   </div>
 {{else if eq .Reason "not_final"}}
   <div class="notice notice--warning" role="alert">
-    <p class="notice__title">The setup is still running.</p>
-    <p>The assistant can only be closed from its final page, once the setup has finished or stopped. No action was taken.</p>
+    <p class="notice__title">The {{.Kind}} is still running.</p>
+    <p>The assistant can only be closed from its final page, once the {{.Kind}} has finished or stopped. No action was taken.</p>
   </div>
 {{else}}
   <div class="notice notice--error" role="alert">

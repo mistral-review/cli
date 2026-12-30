@@ -43,6 +43,10 @@ only):
   - a failed run renders the error page with the engine's message, the
     failed stage marked in the indicator, the resume command
     (`mistral-review setup`) and the close form;
+  - a failed UPDATE run renders the update copy instead: the error page
+    names the update, its resume command
+    (`mistral-review update --release-version 0.1.1`) and the update stages
+    only — never setup instructions;
   - neither final page auto-refreshes nor offers the abort form;
   - the shutdown is bounded (grace after the final page was served, hard
     cap from the run's end) and never entered at all by terminal mode or
@@ -62,6 +66,8 @@ only):
   `welcome`, `success` (completion state derived from the stage list),
   `finished` (completion state recorded via `Finish`, with the close form),
   `failed` (error state recorded via `Finish`, with the resume instructions),
+  `update-failed` (an update run's error state: update copy, update resume
+  command and update stages only),
   `stale` (two sequential prompts, for the browser-driven stale-form check),
   `recovery` (alias of `confirm`).
 - `browser-check.mjs` — Playwright script that starts the harness as a

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1951,4 +1952,242 @@ func TestWaitClosedReturnsOnContextDone(t *testing.T) {
 	}
 	// The server itself is still alive: only the wait was interrupted.
 	assertStillServing(t, s)
+}
+
+// ---------------------------------------------------------------------------
+// Visit signal and run kinds (setup vs update)
+// ---------------------------------------------------------------------------
+
+// TestVisitedSignal proves the visit tracking that gates the final-page
+// window: only a served home page counts — assets, API endpoints, refused
+// submissions and manifest callback simulations over plain HTTP must not
+// mark a browser as connected.
+func TestVisitedSignal(t *testing.T) {
+	s := newTestServer(t)
+	if s.Visited() {
+		t.Fatal("fresh server reports a visit")
+	}
+	for _, path := range []string{"/assets/setup.css", "/api/close", "/github/manifest/callback?code=x&state=y", "/nonexistent"} {
+		resp, err := freshClient().Get(s.URL() + path)
+		if err != nil {
+			t.Fatalf("get %s: %v", path, err)
+		}
+		resp.Body.Close()
+	}
+	if s.Visited() {
+		t.Fatal("non-home requests marked the server as visited")
+	}
+	resp, err := freshClient().PostForm(s.URL()+"/api/respond", url.Values{"token": {"wrong"}})
+	if err != nil {
+		t.Fatalf("post respond: %v", err)
+	}
+	resp.Body.Close()
+	if s.Visited() {
+		t.Fatal("a refused API POST marked the server as visited")
+	}
+	code, _ := getHome(t, s)
+	if code != http.StatusOK {
+		t.Fatalf("home status = %d, want 200", code)
+	}
+	if !s.Visited() {
+		t.Fatal("home page render did not mark the visit")
+	}
+}
+
+// TestUpdateStageTableCoversUpdateSteps proves the update indicator covers
+// exactly the steps `mistral-review update` re-runs (mirrors
+// provision.Engine.Update; internal/cli lists the same steps for the
+// terminal UI and the status provider), so no setup-only stage appears as
+// forever upcoming on an update page.
+func TestUpdateStageTableCoversUpdateSteps(t *testing.T) {
+	want := []string{
+		provision.StepPreflight, provision.StepRelease, provision.StepDeploy,
+		provision.StepSecrets, provision.StepVerify,
+	}
+	covered := map[string]int{}
+	for _, def := range updateStageTable {
+		if len(def.steps) == 0 {
+			t.Errorf("stage %q has no steps", def.id)
+		}
+		for _, id := range def.steps {
+			covered[id]++
+		}
+	}
+	for _, id := range want {
+		if covered[id] != 1 {
+			t.Errorf("step %q covered %d times, want exactly 1", id, covered[id])
+		}
+	}
+	if len(covered) != len(want) {
+		t.Errorf("update stage table covers %v, want exactly %v", covered, want)
+	}
+}
+
+// TestUpdateRunInfoRendersUpdateCopy proves an update run renders update
+// copy everywhere: the error page names the update, its resume command and
+// the update stages only — never setup instructions.
+func TestUpdateRunInfoRendersUpdateCopy(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.SetRunInfo("update", "mistral-review update --release-version 0.1.1")
+	s.SetStatusFunc(func() []StepView {
+		return []StepView{
+			{ID: provision.StepPreflight, Status: state.StatusDone},
+			{ID: provision.StepRelease, Status: state.StatusDone},
+			{ID: provision.StepDeploy, Status: state.StatusFailed},
+			{ID: provision.StepSecrets, Status: state.StatusPending},
+			{ID: provision.StepVerify, Status: state.StatusPending},
+		}
+	})
+	s.Finish(errors.New("step deploy: synthetic failure"))
+
+	_, html := getHome(t, s)
+	for _, want := range []string{
+		"Update stopped",
+		"The update failed",
+		"step deploy: synthetic failure",
+		"Resume the update",
+		"mistral-review update --release-version 0.1.1",
+		`action="/api/close"`,
+		// The indicator shows the update stages only.
+		"Preflight", "Deployment", "Secrets", "Verification",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("update error page missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		"Setup stopped", "The setup failed", "Resume the setup",
+		"Configuration", "GitHub App", "Webhook", "Installation",
+	} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("update error page shows setup copy %q", unwanted)
+		}
+	}
+	if strings.Contains(html, `http-equiv="refresh"`) {
+		t.Error("update error page auto-refreshes")
+	}
+}
+
+// TestUpdateFinishSuccessRendersUpdateDonePage proves a successful update
+// renders the update completion copy, not the setup one.
+func TestUpdateFinishSuccessRendersUpdateDonePage(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.SetRunInfo("update", "mistral-review update --release-version 0.1.1")
+	s.Finish(nil)
+
+	_, html := getHome(t, s)
+	for _, want := range []string{"Update complete", "After the update", `action="/api/close"`} {
+		if !strings.Contains(html, want) {
+			t.Errorf("update done page missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"Setup complete", "Make your first review"} {
+		if strings.Contains(html, unwanted) {
+			t.Errorf("update done page shows setup copy %q", unwanted)
+		}
+	}
+}
+
+// TestUpdateAbortButtonNamesUpdate proves the abort form of a live update
+// run names the update and its resume command.
+func TestUpdateAbortButtonNamesUpdate(t *testing.T) {
+	s := newTestServer(t)
+	s.SetRunInfo("update", "mistral-review update --release-version 0.1.1")
+	confirmDone := make(chan struct{})
+	go func() {
+		_, _ = s.Confirm(context.Background(), "Proceed with the update?")
+		close(confirmDone)
+	}()
+	waitForPending(t, s)
+
+	_, html := getHome(t, s)
+	for _, want := range []string{"Stop the update", "Abort update", "mistral-review update --release-version 0.1.1"} {
+		if !strings.Contains(html, want) {
+			t.Errorf("update prompt page missing %q", want)
+		}
+	}
+	if strings.Contains(html, "Abort setup") {
+		t.Error("update prompt page shows the setup abort label")
+	}
+	s.Close() // fails the pending prompt
+	<-confirmDone
+}
+
+// TestSetRunInfoFallsBackToSetup proves an unknown kind can never render
+// another command's instructions: it falls back to the setup copy.
+func TestSetRunInfoFallsBackToSetup(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour)
+	s.SetRunInfo("publish", "")
+	s.Finish(nil)
+
+	_, html := getHome(t, s)
+	if !strings.Contains(html, "Setup complete") {
+		t.Error("unknown kind did not fall back to the setup copy")
+	}
+	if strings.Contains(html, "publish") {
+		t.Error("unknown kind leaked into the page")
+	}
+}
+
+// TestCloseResponseCompleteBeforeShutdown proves the close confirmation is
+// written as one complete, explicitly-sized response BEFORE the shutdown is
+// signaled: the process may exit immediately after, and a chunked or
+// unflushed response could be cut mid-delivery.
+func TestCloseResponseCompleteBeforeShutdown(t *testing.T) {
+	s := newTestServer(t)
+	s.SetFinalWindow(time.Hour, time.Hour) // only the close click ends it
+	s.Finish(nil)
+
+	resp, err := freshClient().PostForm(s.URL()+"/api/close", url.Values{"token": {s.Token()}})
+	if err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d, want 200", resp.StatusCode)
+	}
+	if cl := resp.Header.Get("Content-Length"); cl == "" {
+		t.Error("close response has no Content-Length (a chunked response can be cut by the immediate shutdown)")
+	} else if cl != strconv.Itoa(len(body)) {
+		t.Errorf("Content-Length = %s, body is %d bytes", cl, len(body))
+	}
+	if !strings.HasSuffix(strings.TrimSpace(string(body)), "</html>") {
+		t.Error("close response body is truncated (missing </html>)")
+	}
+	if !strings.Contains(string(body), "The assistant is closed") {
+		t.Error("close response missing the confirmation copy")
+	}
+	waitClosedWithin(t, s, 3*time.Second)
+}
+
+// TestAbortResponseFlushedBeforeHandlerRuns proves the abort confirmation is
+// written and flushed BEFORE the abort handler is invoked: the handler
+// cancels the run context, which can unwind the engine and exit the process
+// immediately.
+func TestAbortResponseFlushedBeforeHandlerRuns(t *testing.T) {
+	s := newTestServer(t)
+	ran := make(chan struct{})
+	s.SetAbortFunc(func() { close(ran) })
+
+	resp, err := freshClient().PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
+	if err != nil {
+		t.Fatalf("abort: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("abort status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "abort requested") {
+		t.Errorf("abort response = %q", body)
+	}
+	select {
+	case <-ran:
+	case <-time.After(2 * time.Second):
+		t.Fatal("abort handler never ran")
+	}
 }
