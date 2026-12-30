@@ -64,11 +64,27 @@ create resources to work around a refusal.
    rights, and the fact that preflight cannot prove every permission.
    Explain workspace billing and automatic-review costs before asking for
    consent. `gh`, `git` and `curl` are not required by the CLI itself.
+
+   **Version gate — hidden key prompt (CLI > v0.1.0):** on a CLI newer than
+   the published v0.1.0, an absent key can be collected once through the
+   hidden local terminal prompt before either UI starts. On the released
+   **v0.1.0** there is no hidden prompt: instruct the user to provide the key
+   through safe shell input themselves (for example
+   `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY` in bash/zsh, so the key
+   is neither echoed nor stored in shell history) before running setup. Never
+   ask for the key in chat, a browser form or a command-line argument.
 8. **Choose the interaction mode and run setup:**
    - `mistral-review setup` - web wizard (default).
    - `mistral-review setup --ui terminal` - terminal prompts.
    - `mistral-review setup --ui terminal --no-browser` - copyable URLs without
      automatic browser opening, useful when appropriate over SSH.
+
+   **Version note — prefer `--ui terminal` on the released v0.1.0:** the web
+   wizard experience described in this guide (setup briefing, stage indicator,
+   recovery and closing pages) matches CLI builds newer than the published
+   **v0.1.0**. On v0.1.0, prefer `--ui terminal` and provide `MISTRAL_API_KEY`
+   through safe shell input (see step 7); the terminal flow and the manual
+   Studio steps are identical across versions.
 
    The loopback assistant always runs for the GitHub manifest callback. A
    browser is still required for GitHub App creation/installation and any
@@ -134,6 +150,12 @@ displayed or committed.
 
 ## Web assistant experience
 
+> **Version gate (CLI > v0.1.0):** this section describes the web assistant of
+> CLI builds newer than the published **v0.1.0** (setup briefing, stage
+> indicator, recovery and closing pages). The released v0.1.0 web assistant is
+> simpler; on v0.1.0 prefer `--ui terminal` (see step 8) rather than expecting
+> the experience documented here.
+
 The web wizard is a guided interface over the same engine, not a second
 installer:
 
@@ -172,10 +194,11 @@ in [terminal.md](terminal.md).
 - Checks the **Mistral CLI** on `PATH`, its version, `mistral whoami --json`,
   and the deploy flags exposed by `mistral apps deploy --help`. Unreadable
   help is reported as unverified, not as proof that a flag is missing.
-- Requires `MISTRAL_API_KEY` for management API calls. The entrypoint can
-  collect an absent key through a hidden local terminal prompt before either
-  UI starts; non-terminal input refuses that prompt and gives environment
-  guidance.
+- Requires `MISTRAL_API_KEY` for management API calls. On a CLI newer than
+  the published v0.1.0, the entrypoint can collect an absent key through a
+  hidden local terminal prompt before either UI starts; non-terminal input
+  refuses that prompt and gives environment guidance. On v0.1.0 the key must
+  already be exported in the environment (safe shell input, see step 7).
 - Resolves the CLI session target and the API key workspace when live sources
   provide stable IDs. The key belongs to one workspace; the CLI session and
   the key must identify the same workspace before resources are created.
@@ -274,6 +297,13 @@ The external CLI remains in use. The direct REST alternative and its required
 validation are documented in [deployment-identity.md](deployment-identity.md).
 
 ### 6. `secrets` - workspace secrets and bindings
+
+> **Version gate — automatic secrets (CLI > v0.1.0):** the automatic
+> namespaced flow below requires a CLI newer than the published **v0.1.0**
+> (which only has the manual Studio flow) AND a confirmed stable workspace ID
+> recorded at run time. On v0.1.0 — or on any CLI without a confirmed stable
+> workspace ID — the secrets step is the manual Studio flow: the CLI prints
+> the exact secret names and you create them in Secrets Manager yourself.
 
 The integrated path and the legacy path are deliberately different:
 
@@ -421,11 +451,24 @@ App JWT signability, GitHub webhook configuration, installation visibility,
 bot login coherence, stable target/deployment identity, and workspace-secret
 metadata.
 
-Doctor reports name-only/legacy recordings, cross-workspace mismatches,
-corrupt metadata, uncertain or rejected write intents, and unverified binding
-records as warnings or failures with hints. Every remote call is a `GET`;
-nothing is modified. It does not display secret values or prove end-to-end
-review delivery.
+For workspace-secret metadata, doctor claims ownership only for records that
+pass per-record validation: the record namespace against the installation
+namespace, the map key against the recorded name, the expected env var and its
+derived name, the workspace ID against the confirmed workspace, and metadata
+coherence. Validated records are counted with a created/updated distinction
+and the full (non-secret) namespace is displayed; legacy, mismatched,
+malformed or unverifiable records are reported as ambiguous **without echoing
+their content**, and uncertain, in-progress or rejected intents are reported
+by status only. Doctor reports name-only/legacy recordings, cross-workspace
+mismatches, corrupt metadata, uncertain or rejected write intents, and
+unverified binding records as warnings or failures with hints. Every remote
+call is a `GET`; nothing is modified. It does not display secret values or
+prove end-to-end review delivery.
+
+> **Version gate (CLI > v0.1.0):** the workspace-secret metadata checks and
+> stable target/deployment identity checks require a CLI newer than the
+> published **v0.1.0**. On v0.1.0, doctor covers the local and GitHub-side
+> checks only; verify secrets and identities manually in Studio.
 
 ## `uninstall`
 
@@ -434,13 +477,22 @@ shared / ambiguous / local), asks for typed confirmation (the App slug), and
 preserves pre-existing and shared resources. `--yes` skips the typed
 confirmation; `--keep-local` retains local state.
 
-For namespaced automatic secrets, the ownership model treats only successful
-matching-namespace operations as installer-written. Uninstall presents the
-recorded operations for manual verification; write/binding intents and legacy
-fixed-prefix records are ambiguous manual-verification items, never
-automatically adopted or deleted. Inventory labels are not proof of ownership:
-verify the exact name, namespace and resource in Studio. Remote deletion remains
-a **manual** GitHub/Studio checklist; no delete API endpoint is called.
+For namespaced automatic secrets, the ownership model claims a secret only
+when its record passes the same per-record validation doctor uses (namespace,
+key/name, expected env and derived name, workspace ID, metadata coherence).
+Validated records are listed by name with a **created** or **updated** origin
+(an update is a new version of an installer-owned name, never mislabeled as a
+creation). Write/binding intents and legacy, mismatched, malformed or
+unverifiable records are aggregated as ambiguous manual-verification items
+**without their content**, and no deletion is suggested for them; they are
+never automatically adopted or deleted. Inventory labels are not proof of
+ownership: verify the exact name, namespace and resource in Studio. Remote
+deletion remains a **manual** GitHub/Studio checklist; no delete API endpoint
+is called.
+
+> **Version gate (CLI > v0.1.0):** the namespaced secret inventory requires a
+> CLI newer than the published **v0.1.0**. On v0.1.0, uninstall lists the
+> other resources and the local wipe only; verify secrets manually in Studio.
 
 Local wiping is surgical: it removes only installer-named state, credentials,
 temporary files, downloaded worker archives and version-shaped work

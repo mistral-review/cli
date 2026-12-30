@@ -121,6 +121,13 @@ environment. A prompted key is cleared from the process environment on exit;
 a key you exported yourself is not cleared for you. Cleanup commands for
 supported shells are in [docs/terminal.md](docs/terminal.md#provisioning-key).
 
+> **Version gate — hidden key prompt:** the hidden local prompt requires a CLI
+> newer than the published **v0.1.0** (the only released version at the time of
+> writing; build from `main` or wait for the next release). On v0.1.0, provide
+> the key through **safe shell input** before running setup — for example
+> `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY` in bash/zsh, so the key is
+> neither echoed nor stored in your shell history — then run the command.
+
 ## Choose web or terminal mode
 
 ```bash
@@ -147,6 +154,15 @@ The web wizard's stage indicator, no-JavaScript status updates, diagnostics and
 final/resume guidance are described in
 [docs/provisioning.md](docs/provisioning.md#web-assistant-experience).
 
+> **Version note — prefer `--ui terminal` on the released v0.1.0:** the
+> web-wizard experience described in these docs (setup briefing, stage
+> indicator, recovery and closing pages) matches CLI builds newer than the
+> published **v0.1.0**. If you run v0.1.0, prefer
+> `mistral-review setup --ui terminal` and provide `MISTRAL_API_KEY` through
+> safe shell input (see the version gate above); the terminal flow and the
+> manual Studio steps are the same across versions, so nothing in these docs
+> promises a v0.1.0 web experience it does not have.
+
 ## What setup does
 
 The setup order is:
@@ -171,6 +187,14 @@ current compatibility path retains the manual Studio flow for legacy or
 degraded installations. Legacy fixed-prefix secrets and bindings are never
 silently adopted or overwritten. See
 [docs/workspace-secrets.md](docs/workspace-secrets.md).
+
+> **Version gate — automatic secrets and stable IDs:** namespaced automatic
+> secret writes and stable workspace/deployment ID recording require a CLI
+> newer than the published **v0.1.0**. On v0.1.0 the secrets step is the manual
+> Studio flow: the CLI prints the exact secret names and values to create in
+> Secrets Manager, and no stable IDs are recorded. The automatic path also
+> requires a confirmed stable workspace ID at run time; without one, even a
+> newer CLI falls back to the manual flow.
 
 The deployment step records stable workspace/deployment identities when the
 live APIs provide them, revalidates the target on resume, and asks for an
@@ -250,15 +274,23 @@ identity mismatches, legacy/name-only recordings, namespaced secret ownership,
 and uncertain or rejected secret intents without displaying values. A successful
 doctor result is not proof that a review was delivered.
 
-Uninstall makes no remote delete calls. The ownership model treats only
-successful matching-namespace operations as installer-written; recorded
-operations are presented for manual verification, while ambiguous intents and
-legacy records remain manual-verification items. Inventory labels are not proof
-of ownership: verify the exact name, namespace and resource in Studio.
-Pre-existing/shared resources are preserved, and the manual GitHub/Studio
-deletion checklist is printed. Local removal is limited to installer-owned
-files and refuses dangerous store paths; `--keep-local` retains the state
-directory.
+Uninstall makes no remote delete calls. The ownership model claims a workspace
+secret only when its record passes per-record validation: the record namespace
+against the installation namespace, the map key against the recorded name, the
+expected env var and its derived name, the workspace ID against the confirmed
+workspace, and metadata coherence. Validated records are listed by name with a
+created/updated origin; ambiguous intents and legacy, mismatched, malformed or
+unverifiable records are aggregated without their content, and no deletion is
+suggested for them. Inventory labels are not proof of ownership: verify the
+exact name, namespace and resource in Studio. Pre-existing/shared resources are
+preserved, and the manual GitHub/Studio deletion checklist is printed. Local
+removal is limited to installer-owned files and refuses dangerous store paths;
+`--keep-local` retains the state directory.
+
+> **Version gate — secret inventory in doctor/uninstall:** the namespaced
+> workspace-secret inventory and its per-record ownership validation require a
+> CLI newer than the published **v0.1.0**. On v0.1.0, doctor and uninstall do
+> not read workspace-secret metadata; verify secrets manually in Studio.
 
 ## Status and limits
 

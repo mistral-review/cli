@@ -156,8 +156,8 @@ func MissingRights() []string {
 		"GitHub: your account must be allowed to create GitHub Apps. On an organization, an owner may need to allow app creation in the org settings.",
 		"GitHub: you must be able to install the app on the selected repositories (organization installations may require an owner approval).",
 		"Mistral: the target workspace needs access to Workflows, managed deployments, Webhooks, Triggers and Secrets Manager; the workspace is billed for model usage.",
-		"Mistral: API calls (webhook, trigger, secret bindings) require MISTRAL_API_KEY in the environment; create a key in Mistral Console if it is absent. A `mistral login` session alone may not be enough.",
-		"Mistral Studio manual steps: creating workspace secrets in Secrets Manager and installing the GitHub App in the browser cannot be automated; the installer guides you through them.",
+		"Mistral: API calls (webhook, trigger, secret bindings, automatic workspace-secret writes) require MISTRAL_API_KEY; create a key in Mistral Console if it is absent. A `mistral login` session alone may not be enough. The key can be exported in the environment or, on an interactive terminal, collected once through the CLI's hidden local prompt before either UI starts; non-terminal input refuses that prompt and automation must provide the key through the environment.",
+		"Mistral Studio manual steps: installing the GitHub App in the browser always remains manual. Creating workspace secrets in Secrets Manager is automated only when a confirmed stable workspace ID is recorded (per-install namespace, explicit confirmation of the exact names); without one — and for legacy fixed-prefix secrets — the installer guides you through the manual Studio flow and never adopts or overwrites existing secrets silently.",
 	}
 }
 

@@ -216,10 +216,12 @@ func Run(ctx context.Context, deps Deps) *Report {
 	}
 
 	// --- Workspace secrets inventory (issue #12) ----------------------------
-	// Read-only view of the per-install namespaced secret metadata. Only
-	// successful Operations are ownership records; intents are ambiguous or
-	// rejected attempts, never ownership. Legacy records (empty namespace)
-	// surface as warnings. No value is ever displayed.
+	// Read-only view of the per-install namespaced secret metadata. Ownership
+	// is claimed ONLY for records that pass per-record validation (namespace,
+	// key/name, expected env, workspace ID and metadata coherence — see
+	// ClassifyOwnership). Legacy, mismatched, malformed or unverifiable
+	// records are reported as ambiguous without echoing their content and are
+	// never counted as owned. No value is ever displayed.
 	if meta, metaErr := provision.ReadWorkspaceSecretMetadata(st.Config); metaErr != nil {
 		add("workspace secrets", StatusFail, "workspace secret metadata is corrupted: "+firstLine(metaErr.Error()), "reconcile the state file explicitly before rerunning setup")
 	} else if meta.Namespace == "" && len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil {
@@ -229,36 +231,72 @@ func Run(ctx context.Context, deps Deps) *Report {
 			add("workspace secrets", StatusWarn, "no automatic workspace secret metadata recorded (legacy manual install or secrets step not yet run)", "rerun `mistral-review setup` to provision secrets automatically with a per-install namespace")
 		}
 	} else {
-		if meta.Namespace == "" {
-			add("workspace secrets", StatusWarn, "legacy fixed-prefix secret metadata without a per-install namespace; not adopted automatically", "reconcile the fixed-prefix secrets in Studio > Secrets Manager and migrate the state explicitly")
-		} else {
-			add("workspace secrets", StatusOK, fmt.Sprintf("per-install namespace %s… recorded (%d successful write(s))", meta.Namespace[:8], len(meta.Operations)), "")
-		}
-		// Surface uncertain or rejected write intents as warnings: they are
-		// NOT ownership records and require explicit reconciliation.
-		uncertainCount, rejectedCount := 0, 0
-		for _, intent := range meta.WriteIntents {
-			switch intent.Status {
-			case provision.SecretIntentUncertain:
-				uncertainCount++
-			case provision.SecretIntentRejected:
-				rejectedCount++
+		class := ClassifyOwnership(meta, st.WorkspaceID, st.Resources.DeploymentName)
+		if class.Namespace == "" {
+			// Legacy fixed-prefix metadata (or an invalid namespace, which
+			// ClassifyOwnership withholds): no record is claimable and no
+			// record content is displayed.
+			bindingNote := ""
+			if meta.Binding != nil {
+				bindingNote = ", binding record present"
 			}
-		}
-		if uncertainCount > 0 {
-			add("workspace secrets", StatusWarn, fmt.Sprintf("%d uncertain write intent(s): a previous PUT may have applied; not marked owned", uncertainCount), "verify the exact secret names in Studio > Secrets Manager, then rerun setup to reconcile explicitly")
-		}
-		if rejectedCount > 0 {
-			add("workspace secrets", StatusWarn, fmt.Sprintf("%d rejected write intent(s): the API definitely refused; not owned", rejectedCount), "fix the cause (e.g. Developer workspace role) and rerun setup")
-		}
-		// Binding record status.
-		switch {
-		case meta.Binding != nil && meta.Binding.Verified:
-			add("workspace secret bindings", StatusOK, fmt.Sprintf("verified binding record for deployment %q (%d env vars)", meta.Binding.Deployment, len(meta.Binding.EnvVars)), "")
-		case meta.Binding != nil:
-			add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding record for deployment %q is NOT verified", meta.Binding.Deployment), "reconcile the deployment bindings in Studio > Deployments")
-		case meta.BindingIntent != nil:
-			add("workspace secret bindings", StatusWarn, fmt.Sprintf("ambiguous binding intent for deployment %q (status %s): a previous PATCH may have applied", meta.BindingIntent.Deployment, meta.BindingIntent.Status), "verify the deployment bindings in Studio, then rerun setup to reconcile explicitly")
+			if meta.BindingIntent != nil {
+				bindingNote += ", binding intent present"
+			}
+			add("workspace secrets", StatusWarn, fmt.Sprintf("legacy workspace-secret metadata without a valid per-install namespace (%d operation record(s), %d write intent(s)%s); no record is claimed as owned and no record content is displayed", len(meta.Operations), len(meta.WriteIntents), bindingNote), "reconcile the fixed-prefix secrets and bindings in Studio > Secrets Manager / Deployments and migrate the state explicitly")
+		} else {
+			switch {
+			case len(class.Owned) > 0:
+				created, updated := 0, 0
+				for _, owned := range class.Owned {
+					if owned.Kind == provision.SecretOpUpdated {
+						updated++
+					} else {
+						created++
+					}
+				}
+				// The full namespace is displayed (it is deliberately not a
+				// secret); it is never sliced, so short or malformed
+				// namespaces cannot panic or be misread.
+				add("workspace secrets", StatusOK, fmt.Sprintf("per-install namespace %s recorded; %d owned secret record(s) passed per-record validation (%d created, %d updated)", class.Namespace, len(class.Owned), created, updated), "")
+			case len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil:
+				add("workspace secrets", StatusWarn, fmt.Sprintf("per-install namespace %s is recorded but no secret operation is recorded yet", class.Namespace), "rerun `mistral-review setup` to complete the secrets step")
+			}
+			if n := RejectedTotal(class.RejectedOperations); n > 0 {
+				add("workspace secrets", StatusWarn, fmt.Sprintf("%d operation record(s) failed ownership validation (%s); not claimed as owned and their content is withheld", n, DescribeRejections(class.RejectedOperations)), "verify the exact names in Studio > Secrets Manager and reconcile the state explicitly; no deletion is suggested for unvalidated records")
+			}
+			// Coherent write intents are described by status only; they are
+			// never ownership records. Rejected intents are counted without
+			// content.
+			for _, status := range []provision.WorkspaceSecretIntentStatus{provision.SecretIntentUncertain, provision.SecretIntentInProgress, provision.SecretIntentRejected} {
+				if count := class.IntentCounts[status]; count > 0 {
+					switch status {
+					case provision.SecretIntentRejected:
+						add("workspace secrets", StatusWarn, fmt.Sprintf("%d rejected write intent(s): the API definitely refused; not owned", count), "fix the cause (e.g. Developer workspace role) and rerun setup")
+					default:
+						add("workspace secrets", StatusWarn, fmt.Sprintf("%d %s write intent(s): a previous PUT may have applied; not marked owned", count, status), "verify the exact secret names in Studio > Secrets Manager, then rerun setup to reconcile explicitly")
+					}
+				}
+			}
+			if n := RejectedTotal(class.RejectedIntents); n > 0 {
+				add("workspace secrets", StatusWarn, fmt.Sprintf("%d write intent record(s) failed coherence validation (%s); not claimed and their content is withheld", n, DescribeRejections(class.RejectedIntents)), "verify the current secrets in Studio > Secrets Manager and reconcile the state explicitly")
+			}
+			// Binding record status, gated on coherence validation.
+			switch {
+			case class.Binding.Rejection != "":
+				add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding record failed coherence validation (%s); not claimed and its content is withheld", class.Binding.Rejection), "verify the deployment bindings in Studio > Deployments and reconcile the state explicitly")
+			case class.Binding.Present && class.Binding.Verified:
+				add("workspace secret bindings", StatusOK, fmt.Sprintf("verified binding record for deployment %q (%d env vars); namespace, workspace and deployment coherence validated", st.Resources.DeploymentName, len(meta.Binding.EnvVars)), "")
+			case class.Binding.Present:
+				add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding record for deployment %q is NOT verified", st.Resources.DeploymentName), "reconcile the deployment bindings in Studio > Deployments")
+			}
+			if class.BindingIntent.Present {
+				if class.BindingIntent.Coherent {
+					add("workspace secret bindings", StatusWarn, fmt.Sprintf("ambiguous binding intent (status %s) for the recorded deployment: a previous PATCH may have applied", class.BindingIntent.Status), "verify the deployment bindings in Studio, then rerun setup to reconcile explicitly")
+				} else {
+					add("workspace secret bindings", StatusWarn, fmt.Sprintf("binding intent record failed coherence validation (%s); not claimed and its content is withheld", class.BindingIntent.Rejection), "verify the deployment bindings in Studio > Deployments and reconcile the state explicitly")
+				}
+			}
 		}
 	}
 

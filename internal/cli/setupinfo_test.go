@@ -365,3 +365,42 @@ func TestHelpMentionsModes(t *testing.T) {
 		}
 	}
 }
+
+// TestBriefingDistinguishesRuntimeAuthentications verifies the issue #8
+// finding fix: the briefing and the key footnotes must distinguish GitHub App
+// authentication (worker -> GitHub) from the managed Mistral runtime
+// (worker -> Mistral models), and must never claim that runtime
+// authentication uses the GitHub App secrets.
+func TestBriefingDistinguishesRuntimeAuthentications(t *testing.T) {
+	var briefing bytes.Buffer
+	printSetupBriefing(&briefing, "terminal")
+	briefingText := briefing.String()
+
+	for _, want := range []string{
+		"GitHub App authentication",
+		"managed Mistral runtime",
+		"runtime identity",
+		"Two authentications are involved",
+	} {
+		if !strings.Contains(briefingText, want) {
+			t.Errorf("briefing missing %q:\n%s", want, briefingText)
+		}
+	}
+	for _, conflated := range []string{
+		"runtime authentication uses the GitHub App secrets",
+	} {
+		if strings.Contains(briefingText, conflated) {
+			t.Errorf("briefing conflates GitHub App authentication with the managed runtime: %q", conflated)
+		}
+	}
+
+	var footnotes bytes.Buffer
+	printKeyFootnotes(&footnotes)
+	footnotesText := footnotes.String()
+	if !strings.Contains(footnotesText, "GitHub App authentication") || !strings.Contains(footnotesText, "managed") {
+		t.Errorf("footnotes must name both runtime authentications:\n%s", footnotesText)
+	}
+	if strings.Contains(footnotesText, "runtime authentication uses the GitHub App secrets") {
+		t.Errorf("footnotes conflate GitHub App authentication with the managed runtime:\n%s", footnotesText)
+	}
+}

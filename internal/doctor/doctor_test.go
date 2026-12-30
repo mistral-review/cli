@@ -264,11 +264,14 @@ func TestDoctorCorruptedArchive(t *testing.T) {
 func TestDoctorReportsWorkspaceSecretMetadata(t *testing.T) {
 	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
 	// Seed namespaced workspace-secret metadata (issue #12): one successful
-	// operation, one uncertain intent, and a verified binding record.
+	// operation, one uncertain intent, and a verified binding record. The
+	// installation records the confirmed workspace ID the records were
+	// written against, so every record is coherent.
 	st, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
+	st.WorkspaceID = "ws-1"
 	st.Config["workspaceSecretNamespace"] = "0123456789abcdef0123456789abcdef"
 	st.Config["workspaceSecretOperations"] = map[string]any{
 		"mistral-review-0123456789abcdef0123456789abcdef-github-app-id": map[string]any{
@@ -304,12 +307,17 @@ func TestDoctorReportsWorkspaceSecretMetadata(t *testing.T) {
 	report.Write(&buf)
 	out := buf.String()
 
-	// The namespace and successful operation count must be reported.
+	// The namespace and successful operation count must be reported. The
+	// full namespace is displayed (never sliced) and created vs updated is
+	// distinguished.
 	if !strings.Contains(out, "workspace secrets") {
 		t.Errorf("report missing workspace secrets check:\n%s", out)
 	}
-	if !strings.Contains(out, "01234567") {
-		t.Errorf("report missing namespace prefix:\n%s", out)
+	if !strings.Contains(out, "0123456789abcdef0123456789abcdef") {
+		t.Errorf("report missing the full namespace:\n%s", out)
+	}
+	if !strings.Contains(out, "1 created, 0 updated") {
+		t.Errorf("report must distinguish created from updated:\n%s", out)
 	}
 	// The uncertain intent must surface as a warning, not silently ignored.
 	if !strings.Contains(out, "uncertain") {
@@ -320,6 +328,117 @@ func TestDoctorReportsWorkspaceSecretMetadata(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Errorf("report leaks fingerprint %q", secret)
 		}
+	}
+}
+
+// TestDoctorCrossWorkspaceSecretRecordNotOwned verifies the #8/#12
+// integration fix: a record written against a different workspace must not be
+// counted as owned, must not leak its content, and must not read as an OK.
+func TestDoctorCrossWorkspaceSecretRecordNotOwned(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.WorkspaceID = "ws-1"
+	st.Config["workspaceSecretNamespace"] = "0123456789abcdef0123456789abcdef"
+	st.Config["workspaceSecretOperations"] = map[string]any{
+		"mistral-review-0123456789abcdef0123456789abcdef-github-app-id": map[string]any{
+			"envVar":      "GITHUB_APP_ID",
+			"secretName":  "mistral-review-0123456789abcdef0123456789abcdef-github-app-id",
+			"namespace":   "0123456789abcdef0123456789abcdef",
+			"kind":        "created",
+			"workspaceId": "ws-OTHER",
+			"valueSha256": "abc123",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+
+	if strings.Contains(out, "passed per-record validation") {
+		t.Errorf("cross-workspace record must not be reported as owned:\n%s", out)
+	}
+	if !strings.Contains(out, "failed ownership validation") || !strings.Contains(out, "ambiguous") {
+		t.Errorf("cross-workspace record must surface as ambiguous:\n%s", out)
+	}
+	// The unvalidated record's content (name, fingerprint) is withheld.
+	if strings.Contains(out, "github-app-id") || strings.Contains(out, "abc123") {
+		t.Errorf("unvalidated record content leaked:\n%s", out)
+	}
+}
+
+// TestDoctorShortNamespaceFailsSafely verifies the namespace[:8] finding: a
+// short namespace in the state file must fail closed as corrupted metadata,
+// never panic and never be sliced for display.
+func TestDoctorShortNamespaceFailsSafely(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Config["workspaceSecretNamespace"] = "short"
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	if !strings.Contains(out, "corrupted") {
+		t.Errorf("short namespace must be reported as corrupted metadata:\n%s", out)
+	}
+	if strings.Contains(out, "short…") || strings.Contains(out, "short...") {
+		t.Errorf("short namespace must never be sliced for display:\n%s", out)
+	}
+}
+
+// TestDoctorLegacyOperationRecordNotOwned verifies that an operation record
+// without a per-install namespace is never counted as owned, even when the
+// installation metadata carries a valid namespace.
+func TestDoctorLegacyOperationRecordNotOwned(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.WorkspaceID = "ws-1"
+	st.Config["workspaceSecretNamespace"] = "0123456789abcdef0123456789abcdef"
+	st.Config["workspaceSecretOperations"] = map[string]any{
+		"mistral-review-github-app-id": map[string]any{
+			"envVar":      "GITHUB_APP_ID",
+			"secretName":  "mistral-review-github-app-id",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "abc123",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	if strings.Contains(out, "passed per-record validation") {
+		t.Errorf("legacy record must not be reported as owned:\n%s", out)
+	}
+	if !strings.Contains(out, "legacy") {
+		t.Errorf("legacy record must surface as legacy:\n%s", out)
+	}
+	if strings.Contains(out, "mistral-review-github-app-id") {
+		t.Errorf("legacy record content must be withheld:\n%s", out)
 	}
 }
 

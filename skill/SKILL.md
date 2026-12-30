@@ -17,6 +17,17 @@ never reimplement its provisioning logic.** The CLI currently retains the
 external `mistral apps deploy` path. Do not replace it with a direct REST
 flow or claim that flow is validated.
 
+**Version gate — read this before guiding anyone.** The only published CLI
+release at the time of writing is **v0.1.0**; this skill and the docs on
+`main` describe newer builds. Capabilities marked *(CLI > v0.1.0)* below —
+the hidden local key prompt, automatic namespaced workspace secrets, stable
+workspace/deployment IDs, and the secret inventory in `doctor`/`uninstall` —
+are **not** in v0.1.0. When `mistral-review version` reports v0.1.0 (or the
+binary is older than the docs), prefer `mistral-review setup --ui terminal`,
+have the user provide `MISTRAL_API_KEY` through safe shell input themselves
+(never in chat), and expect the manual Studio secrets flow. Never promise a
+capability the installed version does not have.
+
 Read the authoritative user procedure before guiding a new installation:
 <https://github.com/mistral-review/cli/blob/main/docs/provisioning.md>
 
@@ -42,7 +53,7 @@ installation; a different home is a separate installation.
 
 | User intent | Command |
 | --- | --- |
-| Install / provision with the web wizard (default) | `mistral-review setup` |
+| Install / provision with the web wizard (default; on the released v0.1.0 prefer terminal, see the version gate above) | `mistral-review setup` |
 | Install with terminal prompts | `mistral-review setup --ui terminal` |
 | Install without automatic browser opening | `mistral-review setup --ui terminal --no-browser` |
 | Install a specific worker release | `mistral-review setup --release-version X.Y.Z` (default `0.1.0`) |
@@ -111,10 +122,15 @@ Before running setup, explain and obtain the user's decision on:
   setup or runtime.
 
 If the environment key is absent, allow the CLI's hidden local terminal prompt
-to collect it before either UI starts. Never ask for a key or any other
-credential in chat, a browser form, a command-line argument, a log or a ticket.
-Non-terminal input refuses the hidden prompt; automation must use the
-environment. A prompted key is cleared on process exit; an exported key is not.
+to collect it before either UI starts — **on a CLI newer than v0.1.0 only**
+(*(CLI > v0.1.0)*). On the released v0.1.0 there is no hidden prompt: instruct
+the user to export the key through safe shell input themselves before running
+setup (for example `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY` in
+bash/zsh, so the key is neither echoed nor stored in shell history). Never ask
+for a key or any other credential in chat, a browser form, a command-line
+argument, a log or a ticket. Non-terminal input refuses the hidden prompt;
+automation must use the environment. A prompted key is cleared on process exit;
+an exported key is not.
 
 ## Hard rules
 
@@ -145,8 +161,11 @@ environment. A prompted key is cleared on process exit; an exported key is not.
    GitHub -> webhook -> trigger -> workflow -> review comment is proven only
    by checking a real `@<bot> review` or `@<bot> security` mention on a test
    pull request. Doctor and a setup summary are not end-to-end proof.
-7. **Secrets require explicit safety.** Automatic writes use a confirmed
-   stable workspace ID and a per-install namespace. Intents and user
+7. **Secrets require explicit safety.** Automatic writes (*(CLI > v0.1.0)*
+   only, and only with a confirmed stable workspace ID) use a per-install
+   namespace. On v0.1.0 — or without a confirmed stable workspace ID — the
+   secrets step is the manual Studio flow: relay the exact names the CLI
+   prints and let the user create them in Secrets Manager. Intents and user
    confirmation are not ownership; uncertain writes and replacing binding
    PATCHes require explicit reconciliation. Legacy fixed-prefix resources are
    not silently adopted. The CLI does not restart deployments automatically.
@@ -154,10 +173,16 @@ environment. A prompted key is cleared on process exit; an exported key is not.
    identifiers and credentials live in the selected state directory, outside
    Git. Documentation work is a separate maintainer task.
 9. **Uninstall is partially manual by design.** Follow the printed remote
-   checklist; do not invent delete API calls. Treat only successful matching-
-   namespace operations as installer-written secrets; legacy records and
-   intents remain manual-verification items. Inventory labels are not proof of
-   ownership, so verify the exact name, namespace and resource in Studio.
+   checklist; do not invent delete API calls. On a CLI newer than v0.1.0,
+   treat a workspace secret as installer-written only when its record passes
+   per-record validation (namespace, key/name, expected env and derived name,
+   workspace ID, metadata coherence); validated records are listed by name
+   with a created/updated origin. Legacy, mismatched, malformed or
+   unverifiable records and all intents remain aggregated manual-verification
+   items whose content is withheld and for which no deletion is suggested.
+   On v0.1.0 there is no secret inventory: verify secrets manually in Studio.
+   Inventory labels are not proof of ownership, so verify the exact name,
+   namespace and resource in Studio.
 10. **Keep the external CLI deploy path for now.** Direct REST deployment is
     only an evaluation. Require the validation listed in
     `docs/deployment-identity.md` before proposing or claiming a change.

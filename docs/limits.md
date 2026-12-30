@@ -36,7 +36,10 @@ fake credentials. Coverage includes:
 - terminal plain/accessible/interactive prompting, safe defaults, hidden-input
   refusal on non-TTY input, cancellation, stage rendering and resume behavior;
 - doctor read-only behavior and uninstall inventory/local-wipe safety,
-  including namespaced secret ownership and ambiguous/legacy records;
+  including namespaced secret ownership with per-record validation
+  (namespace, key/name, expected env, workspace ID and metadata coherence),
+  short-namespace and cross-workspace refusals, and ambiguous/legacy records
+  reported without content;
 - installer fixtures and release-equivalent artifact checks described in
   [distribution.md](distribution.md) and [e2e.md](e2e.md).
 
@@ -137,14 +140,29 @@ real release environment, and remain explicit release checks:
 - **No delete automation.** Remote resources remain until the user follows the
   manual GitHub/Studio checklist. Uninstall's local wipe is surgical and
   refuses dangerous store paths, but no remote deletion is implied.
-- **Doctor/uninstall ownership labels need manual validation.** The current
-  metadata readers decode operation and intent records but do not independently
-  compare each record's namespace with the installation namespace before
-  displaying a status or origin. Treat cross-namespace, malformed, legacy and
-  uncertain records as manual-verification items. Never use an OK/origin label
-  alone to delete or adopt a secret; verify the exact name, namespace and
-  ownership in Studio. Do not claim namespace-safe reporting until that check
-  is implemented and tested.
+- **Doctor/uninstall ownership labels are validated per record, not proof of
+  live state.** Since the #8/#12 integration fix, both integrations share one
+  classifier (`internal/doctor/ownership.go`): a record is claimed as owned
+  only after per-record validation of its namespace against the installation
+  namespace, the map key against the recorded name, the expected env var and
+  its derived name, the workspace ID against the confirmed workspace, and
+  metadata coherence. Legacy, cross-namespace, cross-workspace, malformed and
+  unverifiable records are reported as ambiguous with their content withheld
+  and no deletion suggested; created and updated records are labeled
+  distinctly. Tests cover short namespaces, cross-workspace records, legacy
+  records and malformed metadata. The residual limit: labels describe the
+  **persisted records**, not the live remote state — never use an OK/origin
+  label alone to delete or adopt a secret; verify the exact name, namespace
+  and ownership in Studio.
+- **These docs describe builds newer than the released v0.1.0.** The only
+  published CLI release at the time of writing is v0.1.0. The hidden local key
+  prompt, automatic namespaced workspace secrets, stable workspace/deployment
+  ID recording, and the workspace-secret inventory in `doctor`/`uninstall`
+  require a newer CLI (build from `main` or wait for the next release). On
+  v0.1.0: prefer `--ui terminal`, provide `MISTRAL_API_KEY` through safe shell
+  input (for example `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY`), and
+  expect the manual Studio secrets flow. See the version gates in
+  [provisioning.md](provisioning.md) and the README.
 - **Ambiguity cannot be eliminated.** Duplicate guards, intents and
   read-backs reduce risk; a crashed remote call can still have an unknown
   outcome. Follow reconciliation prompts and never retry billable/destructive
