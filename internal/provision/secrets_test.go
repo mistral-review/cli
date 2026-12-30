@@ -58,6 +58,8 @@ type fakeMistralSecrets struct {
 	deploymentWorkerCount       int
 	deploymentActiveWorkerCount int
 	deploymentStatusObject      bool
+	deploymentStatusEmpty       bool // emit "status": {} (phase is optional in the schema)
+	deploymentStatusNullPhase   bool // emit "status": {"phase": null} (phase is nullable)
 	deploymentStopped           bool
 	deploymentPhase             string
 	deploymentManagedAbsent     bool // omit the managed key entirely (fail-closed tests)
@@ -268,7 +270,14 @@ func (f *fakeMistralSecrets) deploymentViewLocked() map[string]any {
 		"stopped":    f.deploymentStopped,
 	}
 	if f.deploymentStatusObject {
-		managed["status"] = map[string]any{"phase": phase}
+		status := map[string]any{}
+		switch {
+		case f.deploymentStatusNullPhase:
+			status["phase"] = nil
+		case !f.deploymentStatusEmpty:
+			status["phase"] = phase
+		}
+		managed["status"] = status
 	}
 	view["managed"] = managed
 	return view

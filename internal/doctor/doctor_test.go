@@ -132,10 +132,16 @@ func setupDoctorFixture(t *testing.T, hookURL string) (*state.Store, *methodReco
 	iRec := &methodRecorder{}
 	iMux := http.NewServeMux()
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", iRec.wrap(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "GITHUB_APP_ID", "reference": "secret:workspace:x"}]}}`)
+		// Documented DeploymentDetailResponse shape: the bindings read back
+		// on GET live at managed.spec.secrets, the observed state at the
+		// schema-required managed.status and the stopped flag at
+		// managed.stopped. There is no top-level spec or status.
+		fmt.Fprint(w, `{"id": "dep-1", "name": "mistral-review-worker", "is_active": true, "managed": {"service_id": "svc-1", "name": "mistral-review-worker", "spec": {"type": "workflows_worker", "secrets": [{"env_var_name": "GITHUB_APP_ID", "reference": "secret:workspace:x"}]}, "status": {"phase": "active"}, "stopped": false}, "workers": []}`)
 	}))
 	iMux.HandleFunc("/v1/triggers/tr-1/events", iRec.wrap(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `[{"id": "ev-1", "status": "completed", "created_at": "2025-01-01T00:00:00Z"}]`)
+		// Documented TriggerEventList shape: {"data": [...]}; each event
+		// carries event_id, status and received_at (there is no created_at).
+		fmt.Fprint(w, `{"data": [{"event_id": "ev-1", "trigger_id": "tr-1", "status": "TRIGGERED", "received_at": "2025-01-01T00:00:00Z"}]}`)
 	}))
 	iSrv := httptest.NewServer(iMux)
 	t.Cleanup(iSrv.Close)
@@ -207,6 +213,16 @@ func TestDoctorReadOnlyAndHealthy(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("report missing check %q:\n%s", want, out)
 		}
+	}
+	// The diagnostics must reflect the actual documented wire data, not just
+	// an OK report: the worker-deployment line shows the env vars read back
+	// from managed.spec.secrets, and the trigger line shows the documented
+	// event status and received_at timestamp.
+	if !strings.Contains(out, "bound env vars: GITHUB_APP_ID") {
+		t.Errorf("report missing the actual binding diagnostic read from managed.spec.secrets:\n%s", out)
+	}
+	if !strings.Contains(out, "latest status TRIGGERED (2025-01-01T00:00:00Z)") {
+		t.Errorf("report missing the actual trigger event status and received_at timestamp:\n%s", out)
 	}
 }
 

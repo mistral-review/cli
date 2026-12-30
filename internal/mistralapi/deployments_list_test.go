@@ -236,12 +236,13 @@ func TestListDeploymentsIgnoresNonDocumentedShapes(t *testing.T) {
 // managed values: none of them may masquerade as a readable managed state.
 func TestListDeploymentsManagedMalformedFailsClosed(t *testing.T) {
 	for name, managed := range map[string]string{
-		"string":       `"managed":"active"`,
-		"number":       `"managed":42`,
-		"stopped text": `"managed":{"stopped":"no"}`,
-		"status null":  `"managed":{"status":null}`,
-		"status text":  `"managed":{"status":"active"}`,
-		"phase number": `"managed":{"status":{"phase":7}}`,
+		"string":        `"managed":"active"`,
+		"number":        `"managed":42`,
+		"stopped text":  `"managed":{"stopped":"no"}`,
+		"status absent": `"managed":{"spec":{"type":"workflows_worker"}}`,
+		"status null":   `"managed":{"status":null}`,
+		"status text":   `"managed":{"status":"active"}`,
+		"phase number":  `"managed":{"status":{"phase":7}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -257,6 +258,53 @@ func TestListDeploymentsManagedMalformedFailsClosed(t *testing.T) {
 			}
 			if d.StoppedPresent {
 				t.Errorf("malformed managed shape %s produced a stopped verdict: %+v", managed, d)
+			}
+		})
+	}
+}
+
+// TestListDeploymentsManagedStatusRequired pins the published
+// ManagedDeploymentResponse contract: status is a REQUIRED
+// DeploymentObservedState object. An empty object and a null phase are valid
+// (phase is optional and nullable); an absent, null or non-object status — or
+// a non-string phase — violates the schema and is recorded as malformed so
+// the automatic mutation path fails closed before any PUT or PATCH (see
+// internal/provision/secret_identity.go).
+func TestListDeploymentsManagedStatusRequired(t *testing.T) {
+	cases := []struct {
+		name          string
+		statusJSON    string // raw value for the "status" key; "" omits the key
+		wantPresent   bool
+		wantObject    bool
+		wantMalformed bool
+		wantPhase     string
+	}{
+		{"phase string", `{"phase":"active"}`, true, true, false, "active"},
+		{"empty object", `{}`, true, true, false, ""},
+		{"null phase", `{"phase":null}`, true, true, false, ""},
+		{"absent key", "", false, false, true, ""},
+		{"null value", `null`, true, false, true, ""},
+		{"string value", `"active"`, true, false, true, ""},
+		{"numeric phase", `{"phase":7}`, true, true, true, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			managed := `"managed":{"spec":{"type":"workflows_worker"}}`
+			if tc.statusJSON != "" {
+				managed = `"managed":{"spec":{"type":"workflows_worker"},"status":` + tc.statusJSON + `}`
+			}
+			c, _ := newListServer(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"deployments":[{"id":"dep-1","name":"worker","is_active":true,%s}],"next_cursor":null,"workspace_id":"ws-1"}`, managed)
+			})
+			list, err := c.ListDeployments(context.Background(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := list.Deployments[0]
+			if d.StatusPresent != tc.wantPresent || d.StatusObject != tc.wantObject || d.StatusMalformed != tc.wantMalformed || d.StatusPhase != tc.wantPhase {
+				t.Errorf("status flags = present:%v object:%v malformed:%v phase:%q, want present:%v object:%v malformed:%v phase:%q",
+					d.StatusPresent, d.StatusObject, d.StatusMalformed, d.StatusPhase,
+					tc.wantPresent, tc.wantObject, tc.wantMalformed, tc.wantPhase)
 			}
 		})
 	}

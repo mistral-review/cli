@@ -180,11 +180,10 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 			t.Fatal("zero-worker initial provisioning was reported as a running worker")
 		}
 	})
-	t.Run("zero worker without managed status proceeds", func(t *testing.T) {
-		// managed.status is optional in the documented
-		// ManagedDeploymentResponse schema; its absence must not block a
-		// valid zero-worker initial provisioning, while managed.stopped
-		// remains the explicit stopped signal.
+	t.Run("zero worker without managed status refuses", func(t *testing.T) {
+		// ManagedDeploymentResponse REQUIRES managed.status: an absent
+		// status on a managed object is a schema violation and must not
+		// authorize even a valid zero-worker initial provisioning.
 		h := newSecretsHarness(t, true)
 		h.fs.deploymentActive = false
 		h.fs.deploymentWorkerCount = 0
@@ -192,8 +191,40 @@ func TestAutomaticSecretTargetActivityDistinguishesInitialRegistration(t *testin
 		h.fs.deploymentStatusObject = false
 		h.fs.deploymentStopped = false
 		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "managed status is absent")
+	})
+	t.Run("zero worker with empty managed status object proceeds", func(t *testing.T) {
+		// phase is optional in DeploymentObservedState: an empty
+		// managed.status object {} is a valid observed state and must not
+		// block a zero-worker initial provisioning.
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentActive = false
+		h.fs.deploymentWorkerCount = 0
+		h.fs.deploymentActiveWorkerCount = 0
+		h.fs.deploymentStatusObject = true
+		h.fs.deploymentStatusEmpty = true
+		h.fs.deploymentStopped = false
+		eng := h.newEngine(t, defaultSecretsAnswers())
 		if err := h.runSecretsStep(t, eng); err != nil {
-			t.Fatalf("initial zero-worker provisioning without managed.status was blocked: %v", err)
+			t.Fatalf("initial zero-worker provisioning with an empty managed.status was blocked: %v", err)
+		}
+		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
+			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
+		}
+	})
+	t.Run("zero worker with null managed status phase proceeds", func(t *testing.T) {
+		// phase is nullable in DeploymentObservedState: {"phase": null}
+		// is a valid observed state.
+		h := newSecretsHarness(t, true)
+		h.fs.deploymentActive = false
+		h.fs.deploymentWorkerCount = 0
+		h.fs.deploymentActiveWorkerCount = 0
+		h.fs.deploymentStatusObject = true
+		h.fs.deploymentStatusNullPhase = true
+		h.fs.deploymentStopped = false
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		if err := h.runSecretsStep(t, eng); err != nil {
+			t.Fatalf("initial zero-worker provisioning with a null managed.status.phase was blocked: %v", err)
 		}
 		if len(h.fs.puts()) != len(expectedSecretNames) || len(h.fs.patches()) != 1 {
 			t.Fatalf("initial provisioning mutations = %d PUTs, %d PATCHes", len(h.fs.puts()), len(h.fs.patches()))
@@ -213,4 +244,23 @@ func TestAutomaticSecretTargetRefusesMalformedStatus(t *testing.T) {
 	h.fs.listBody = `{"deployments":[{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker"},"status":null,"stopped":false}}],"next_cursor":null,"workspace_id":"ws-1"}`
 	eng := h.newEngine(t, defaultSecretsAnswers())
 	requireIdentityRefusal(t, h, eng, "status is malformed")
+}
+
+// TestAutomaticSecretTargetRefusesDetailManagedStatus covers the detail read:
+// the fresh list may be well-formed, but a detail response whose managed
+// object lacks a valid schema-required status must still stop the flow
+// before any PUT or PATCH.
+func TestAutomaticSecretTargetRefusesDetailManagedStatus(t *testing.T) {
+	t.Run("absent status in detail refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.getBody = `{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker","secrets":[]}},"workers":[]}`
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "managed status is absent")
+	})
+	t.Run("malformed status in detail refuses", func(t *testing.T) {
+		h := newSecretsHarness(t, true)
+		h.fs.getBody = `{"id":"dep-1","name":"mistral-review-worker","is_active":true,"worker_count":1,"active_worker_count":1,"managed":{"service_id":"svc-1","name":"mistral-review-worker","spec":{"type":"workflows_worker","secrets":[]},"status":"active"},"workers":[]}`
+		eng := h.newEngine(t, defaultSecretsAnswers())
+		requireIdentityRefusal(t, h, eng, "managed status is malformed")
+	})
 }

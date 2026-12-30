@@ -155,7 +155,12 @@ func validateAutomaticSecretDeploymentDetail(dep *mistralapi.Deployment, summary
 // required before the first worker can register. An absent, null or malformed
 // managed object fails closed: spec.secrets bindings only exist on managed
 // deployments, so the automatic mutation path refuses self-hosted or
-// unreadable targets instead of guessing.
+// unreadable targets instead of guessing. The managed object must also carry
+// its schema-required managed.status as a present, non-null
+// DeploymentObservedState object — in the fresh list item and in the detail
+// read alike: an absent or malformed status (including a bare "managed": {})
+// stops the run before any PUT or PATCH, while an empty status object {} and
+// a null phase are accepted (phase is optional and nullable).
 func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSecretActivity, error) {
 	if !d.IsActivePresent {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment is_active is missing; active state is unverified")
@@ -166,7 +171,14 @@ func assessAutomaticSecretActivity(d mistralapi.DeploymentSummary) (automaticSec
 	if !d.ManagedPresent || d.ManagedNull || !d.ManagedObject {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment has no readable managed state (managed is absent or null); only managed deployments accept spec.secrets bindings — refusing automatic secret mutation")
 	}
-	if d.StatusMalformed {
+	if !d.StatusPresent {
+		// ManagedDeploymentResponse requires managed.status: an absent
+		// status on a managed object is a contract violation, not an
+		// optional field, and must never authorize a mutation — not even
+		// a zero-worker initial provisioning.
+		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment managed status is absent; the documented ManagedDeploymentResponse requires a managed.status object — refusing automatic secret mutation")
+	}
+	if d.StatusMalformed || !d.StatusObject {
 		return automaticSecretActivity{}, fmt.Errorf("secrets: deployment managed status is malformed; active state is unverified")
 	}
 	if d.StoppedPresent && d.Stopped {

@@ -191,9 +191,13 @@ contract, which the parsers now implement exactly:
   top-level `spec` and no top-level `status`** on these responses.
 - Inside `managed`: `managed.spec` holds the worker spec (its `secrets`
   list is what a GET reads back), `managed.status` is the observed-state
-  object (`DeploymentObservedState`, `phase` included, optional), and
-  `managed.stopped` is the explicit stopped flag — a **sibling** of
-  `managed.status`, not a field inside it (documented default `false`).
+  object (`DeploymentObservedState`) and is **required** —
+  `ManagedDeploymentResponse.required` includes `status`. Its `phase`
+  field is optional and nullable, so `{}` and `{"phase": null}` are valid
+  observed states, while an absent, null or non-object `managed.status`
+  violates the published schema. `managed.stopped` is the explicit stopped
+  flag — a **sibling** of `managed.status`, not a field inside it
+  (documented default `false`).
 - `PATCH /v1/workflows/deployments/{name}` takes an
   `UpdateDeploymentRequest` body whose `spec` is a
   `WorkflowsWorkerSpecUpdate`: the written bindings therefore go to the
@@ -222,6 +226,16 @@ not parsed: on every mutation path they fail closed instead of being
 mistaken for the documented contract. Identity checks combine a fresh
 list (envelope `workspace_id`, exact item ID/name) with the detail read
 (exact ID/name); any contradiction between the two stops the run.
+
+The automatic secret-mutation path additionally requires a present,
+non-null `managed.status` object on **both** the fresh list item and the
+detail read: an absent or malformed status — including a bare
+`managed: {}` — stops the run before any PUT or PATCH, even for a valid
+zero-worker initial provisioning, while an empty status object `{}` or a
+null `phase` is accepted. See
+[workspace-secrets.md](workspace-secrets.md#mutation-and-resume-safety)
+for the complete mutation gates and the recovery path when the bindings
+list itself is null or unreadable.
 
 ## Sources and verification status
 

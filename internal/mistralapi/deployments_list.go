@@ -14,6 +14,10 @@
 //	    carries it. Each item carries a "managed" object (or null) holding
 //	    the managed service state: managed.spec, managed.status and
 //	    managed.stopped (a sibling of managed.status, not a field of it).
+//	    ManagedDeploymentResponse.REQUIRES managed.status: it is a
+//	    DeploymentObservedState object whose phase field is optional and
+//	    nullable, so {} and {"phase": null} are valid while an absent,
+//	    null or non-object status violates the published schema.
 //
 // Because a Mistral API key belongs to exactly one workspace (official
 // https://docs.mistral.ai/studio/apps/deploy, "Deploy with an API key"),
@@ -67,10 +71,10 @@ func (e *StatusError) Error() string {
 //
 // The managed service state lives under the documented "managed" key
 // (ManagedDeploymentResponse, null for self-hosted deployments or when
-// managed services are unavailable): managed.status is the observed state
-// object (DeploymentObservedState, phase included) and managed.stopped is the
-// explicit stopped flag — a SIBLING of managed.status, not a field inside
-// it. There is no top-level spec or status on these responses, and no
+// managed services are unavailable): managed.status is the REQUIRED observed
+// state object (DeploymentObservedState, phase optional and nullable) and
+// managed.stopped is the explicit stopped flag — a SIBLING of managed.status,
+// not a field inside it. There is no top-level spec or status on these responses, and no
 // workspace_id on items or detail: the workspace scope comes only from the
 // list envelope (DeploymentList.WorkspaceID).
 type DeploymentSummary struct {
@@ -102,9 +106,14 @@ type DeploymentSummary struct {
 
 	// StatusPresent records whether managed.status was carried. StatusObject
 	// distinguishes the documented DeploymentObservedState object shape;
-	// StatusPhase is managed.status.phase. The schema does not require
-	// managed.status, so an absent status is not by itself malformed, but a
-	// present value that is not an object (or a non-string phase) is.
+	// StatusPhase is managed.status.phase. ManagedDeploymentResponse
+	// REQUIRES status: an absent status on a managed object violates the
+	// published schema and is recorded as StatusMalformed so every consumer
+	// fails closed — the automatic mutation path refuses it explicitly
+	// before any PUT or PATCH. A present value that is not an object (or a
+	// non-string phase) is malformed too. An empty object {} and a null
+	// phase are valid: phase is optional and nullable in
+	// DeploymentObservedState.
 	StatusPresent   bool
 	StatusObject    bool
 	StatusMalformed bool
@@ -238,13 +247,21 @@ func parseDeploymentSummary(item map[string]any) DeploymentSummary {
 		return d
 	}
 	d.ManagedObject = true
-	if statusRaw, exists := managed["status"]; exists {
+	statusRaw, statusExists := managed["status"]
+	if !statusExists {
+		// ManagedDeploymentResponse requires status (a
+		// DeploymentObservedState object): an absent status on a managed
+		// object violates the published schema. Record it as malformed so
+		// every consumer fails closed; the automatic mutation path refuses
+		// it explicitly before any PUT or PATCH.
+		d.StatusMalformed = true
+	} else {
 		d.StatusPresent = true
 		status, isObj := statusRaw.(map[string]any)
 		switch {
 		case statusRaw == nil:
-			// managed.status is a DeploymentObservedState object in the
-			// documented schema, not a nullable field.
+			// managed.status is a required DeploymentObservedState object
+			// in the documented schema, not a nullable field.
 			d.StatusMalformed = true
 		case !isObj:
 			d.StatusMalformed = true

@@ -105,7 +105,7 @@ PUT response bodies are withheld because they may echo credentials.
 | Values | Write-only; the CLI does not read a value back. | <https://docs.mistral.ai/studio/secrets> |
 | New versions | Setting an existing name creates a new version. A running workload keeps its started value until restart. | <https://docs.mistral.ai/studio/secrets> |
 | Workspace identity | The caller supplies the confirmed common `state.WorkspaceID`; the deployments API's top-level `workspace_id` (list envelope only — items and detail responses carry none) is one supported identity source. | <https://docs.mistral.ai/openapi.yaml> (`DeploymentListResponse`) |
-| Deployment GET | Reads identity, activity and the current bindings at `managed.spec.secrets`. The target must be a readable **managed** deployment: an absent, null or malformed `managed` object, a missing/unreadable bindings list, or an explicit stop (`managed.stopped`, a sibling of `managed.status`) fails closed. Legacy top-level `spec`/`status` shapes are not read. | <https://docs.mistral.ai/openapi.yaml> (`DeploymentDetailResponse`, `ManagedDeploymentResponse`) |
+| Deployment GET | Reads identity, activity and the current bindings at `managed.spec.secrets`. The target must be a readable **managed** deployment: an absent, null or malformed `managed` object, a `managed` object without its schema-required `managed.status` object (absent, null or malformed — `{}` and a null `phase` are accepted), a missing/unreadable bindings list, or an explicit stop (`managed.stopped`, a sibling of `managed.status`) fails closed. Legacy top-level `spec`/`status` shapes are not read. | <https://docs.mistral.ai/openapi.yaml> (`DeploymentDetailResponse`, `ManagedDeploymentResponse`) |
 | Deployment PATCH | Writes the complete merged binding list to the request body's top-level `spec.secrets` (`WorkflowsWorkerSpecUpdate` complete-set semantics: full list to rebind, empty list to unbind all, omitted field leaves bindings unchanged). Failure or an unreadable read-back blocks a replacing PATCH. | <https://docs.mistral.ai/openapi.yaml> (`UpdateDeploymentRequest`) |
 | Secret list/read metadata | No documented endpoint was identified; none is invented. | None |
 | Automatic restart/delete | Not implemented. Restart and remote deletion remain manual Studio actions. | None |
@@ -131,8 +131,14 @@ Studio reconciliation remain necessary.
    the detail read must return the same ID and name — any contradiction
    between the fresh list and the detail stops the run. The target must be a
    readable managed deployment (`managed` present, not null, not malformed)
-   and not explicitly stopped (`managed.stopped`); a valid zero-worker
-   managed deployment awaiting its first registration is supported. The
+   carrying its schema-required `managed.status` as a present, non-null
+   observed-state object in **both** the fresh list item and the detail
+   read: an absent or malformed status — including a bare `managed: {}` —
+   stops the run before any PUT or PATCH, while an empty status object `{}`
+   and a null `phase` are accepted (`phase` is optional and nullable in
+   `DeploymentObservedState`). The target must not be explicitly stopped
+   (`managed.stopped`); a valid zero-worker managed deployment awaiting its
+   first registration is supported. The
    deployment GET response must name the exact recorded deployment; an empty
    or different name is unverified and stops mutation. Duplicate env vars,
    conflicting references, legacy fixed-prefix bindings and unrecorded
@@ -164,6 +170,39 @@ Studio reconciliation remain necessary.
 
 The step-level remote-call marker is a second line of defense; it does not
 replace these per-operation records.
+
+## Null or unreadable bindings list: refusal and recovery
+
+The replacing PATCH has complete-set semantics, so the CLI never sends one
+when the current `managed.spec.secrets` list is null, absent or unreadable —
+the existing bindings are unknown and a blind replace could erase unrelated
+entries. This refusal is deliberate and applies on first install as much as
+on update.
+
+Recovery on a first install, where no binding has ever been written and the
+list is therefore null:
+
+1. The workspace-secret **values** can still be written: each PUT is
+   workspace-scoped, independently confirmed and recorded, and does not
+   depend on the bindings list.
+2. The CLI then falls back to the manual Studio step and prints the exact
+   required bindings. Add only the missing bindings in
+   Studio > Deployments > `<deployment>`, keeping every existing binding
+   untouched, and confirm only after verifying the target deployment name.
+   The worker can then read its secrets at start.
+3. Once the deployment returns a well-formed `managed.spec.secrets` list,
+   `doctor` reports the bound env vars. A rerun of `mistral-review setup`
+   then either completes the confirmed read-merge-write and records a
+   verified binding record, or — when the list already contains exact-match
+   namespaced bindings that carry no ownership record, such as the ones
+   added manually in step 2 — refuses to adopt them silently and asks for
+   explicit reconciliation in Studio first. Removing those manually added
+   bindings in Studio (while the list stays well-formed) lets the rerun
+   recreate them through the confirmed PATCH with an ownership trail.
+
+On an update, the same refusal applies; recovery is the explicit
+reconciliation flow (fresh read-back plus confirmation), never a blind
+replacing PATCH.
 
 ## Legacy and v0.1.0 installations
 
