@@ -51,6 +51,13 @@ var SetupSteps = []string{
 	StepSecrets, StepWebhook, StepTrigger, StepHookURL, StepInstall, StepVerify,
 }
 
+// secretsContinuationDownstreamSteps are the steps that run after secrets and
+// act on its verified continuation contract. Fresh verification of a skipped
+// secrets step is gated on at least one of them still needing to run.
+var secretsContinuationDownstreamSteps = []string{
+	StepWebhook, StepTrigger, StepHookURL, StepInstall, StepVerify,
+}
+
 // DefaultReleaseVersion is the first planned worker release.
 const DefaultReleaseVersion = "0.1.0"
 
@@ -331,8 +338,17 @@ func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 		StepInstall:   e.stepInstall,
 		StepVerify:    e.stepVerify,
 	}
+	// secretsDoneBeforeRun records whether runStep will skip the secrets step
+	// as already done. Only a SKIPPED secrets step needs its continuation
+	// contract reverified before downstream work runs: a step that runs fresh
+	// in this call verifies the worker and bindings itself, so it is never
+	// double-checked by the continuation guard.
+	secretsDoneBeforeRun := false
+	if rec, ok := e.st.Steps[StepSecrets]; ok && rec != nil {
+		secretsDoneBeforeRun = rec.Status == state.StatusDone
+	}
 	for _, id := range SetupSteps {
-		if id == StepWebhook {
+		if id == StepWebhook && secretsDoneBeforeRun {
 			// A done secrets step is normally skipped by runStep. Reverify its
 			// continuation contract here so state produced by an older/vulnerable
 			// run cannot bypass the worker and binding checks on resume.
@@ -1134,19 +1150,18 @@ func (e *Engine) stepSecrets(ctx context.Context) error {
 }
 
 // verifyCompletedSecretsContinuation is a read-only guard for a secrets step
-// that runStep would otherwise skip as done. It proves that the persisted
-// record still describes the current required references, then freshly reads
-// identity, bindings and active registration before webhook/trigger creation.
+// that runStep skipped as done when this run started. Fresh verification is
+// gated on unfinished downstream work: when every step after secrets is
+// already done, the resume is a pure no-op with no downstream action left to
+// guard, so it returns without any external call, whatever the persisted
+// state. Any unfinished downstream step fails closed through the full
+// verification below — there is no exception for empty or synthetic state.
 func (e *Engine) verifyCompletedSecretsContinuation(ctx context.Context) error {
 	rec := e.deps.Store.Step(e.st, StepSecrets)
 	if rec.Status != state.StatusDone {
 		return nil
 	}
-	// Preserve the existing no-op lifecycle for an entirely empty synthetic
-	// completed state. Any real target, configuration or credentials enter the
-	// fail-closed verification below; there is no installation evidence to
-	// reverify in this specific empty shape.
-	if len(e.st.Config) == 0 && e.st.WorkspaceID == "" && e.st.Resources.DeploymentName == "" && e.st.Resources.GitHubAppID == 0 && e.creds == nil {
+	if e.secretsDownstreamDone() {
 		return nil
 	}
 	metadata, err := ReadWorkspaceSecretMetadata(e.st.Config)
@@ -1193,6 +1208,20 @@ func (e *Engine) verifyCompletedSecretsContinuation(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// secretsDownstreamDone reports whether every step that runs after secrets is
+// already done. A fully completed resume has no downstream action left that
+// could rely on the skipped secrets step, so no fresh verification — and zero
+// external calls — is needed.
+func (e *Engine) secretsDownstreamDone() bool {
+	for _, id := range secretsContinuationDownstreamSteps {
+		rec, ok := e.st.Steps[id]
+		if !ok || rec == nil || rec.Status != state.StatusDone {
+			return false
+		}
+	}
+	return true
 }
 
 // manualSecrets falls back to a manual Studio step. No PATCH is sent when

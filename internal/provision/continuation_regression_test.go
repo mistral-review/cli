@@ -3,8 +3,12 @@ package provision
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/mistral-review/cli/internal/mistralapi"
 	"github.com/mistral-review/cli/internal/state"
@@ -311,4 +315,219 @@ func TestManualSecretsPendingResumePreservesVerificationWithoutOwnership(t *test
 		t.Fatalf("manual resume created ownership or lost manual origin: %+v", metadata)
 	}
 	h.assertNoSecretLeaks(t, testSecretsPEM, testSecretsAPIKey)
+}
+
+// externalCallCounter wraps an HTTP client transport so a test can count every
+// request the engine makes through that client, including endpoints the fake
+// services do not record themselves (such as the deployments list).
+type externalCallCounter struct {
+	base  http.RoundTripper
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *externalCallCounter) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	return c.base.RoundTrip(r)
+}
+
+func (c *externalCallCounter) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+// wrapExternalCallCounters instruments the Mistral, GitHub and release HTTP
+// clients of the harness, so a run that must stay local can assert that all
+// three counters remain at zero.
+func wrapExternalCallCounters(h *harness) (mistral, github, release *externalCallCounter) {
+	wrap := func(client *http.Client) *externalCallCounter {
+		base := client.Transport
+		if base == nil {
+			base = http.DefaultTransport
+		}
+		counter := &externalCallCounter{base: base}
+		client.Transport = counter
+		return counter
+	}
+	return wrap(h.deps.Mistral.HTTP), wrap(h.deps.GitHub.HTTP), wrap(h.deps.Release.HTTP)
+}
+
+// TestSetupCompletedSecretsEmptyStateFailsClosedWhenDownstreamPending proves
+// that a skipped secrets step never bypasses verification, even for an entirely
+// empty synthetic state: as soon as ONE downstream step still needs to run, the
+// resume fails closed at the continuation guard, before any external call or
+// resource creation.
+func TestSetupCompletedSecretsEmptyStateFailsClosedWhenDownstreamPending(t *testing.T) {
+	for _, pending := range secretsContinuationDownstreamSteps {
+		t.Run(pending, func(t *testing.T) {
+			h := newHarness(t)
+			// Synthetic empty state: no configuration, no confirmed target, no
+			// credentials — but secrets is marked done and exactly one downstream
+			// step still needs to run. This is the shape a vulnerable or
+			// hand-edited state can take; it must never skip verification.
+			st := state.NewState(time.Now())
+			for _, id := range SetupSteps {
+				st.Steps[id] = &state.StepRecord{Status: state.StatusDone, UpdatedAt: time.Now()}
+			}
+			st.Steps[pending] = &state.StepRecord{Status: state.StatusPending, UpdatedAt: time.Now()}
+			if err := h.store.Save(st); err != nil {
+				t.Fatal(err)
+			}
+			mistralCalls, githubCalls, releaseCalls := wrapExternalCallCounters(h)
+
+			err := h.runSetup(t, h.newEngine(t))
+			if err == nil {
+				t.Fatalf("empty completed state with pending %s step bypassed verification", pending)
+			}
+			if !strings.Contains(err.Error(), "no unambiguous verified binding record") {
+				t.Fatalf("empty state did not fail closed at the continuation guard: %v", err)
+			}
+			if got := h.fs.count("mistral.webhooks"); got != 0 {
+				t.Errorf("webhook created while verification was bypassed: %d", got)
+			}
+			if got := h.fs.count("mistral.triggers"); got != 0 {
+				t.Errorf("trigger created while verification was bypassed: %d", got)
+			}
+			if n := mistralCalls.count() + githubCalls.count() + releaseCalls.count(); n != 0 {
+				t.Errorf("fail-closed guard made %d external calls, want 0", n)
+			}
+			if len(h.fs.deployCalls) != 0 {
+				t.Errorf("deploy ran %d times although every step was skipped", len(h.fs.deployCalls))
+			}
+			// The guard stops the run before runStep executes the pending step.
+			after, loadErr := h.store.Load()
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if rec := after.Steps[pending]; rec == nil || rec.Status != state.StatusPending {
+				t.Errorf("pending downstream step %s was executed despite the blocked guard: %+v", pending, rec)
+			}
+		})
+	}
+}
+
+// TestSetupFullyCompletedRealStateResumeMakesZeroExternalCalls proves the other
+// side of the gate: when every step is done, the resume is a pure no-op and
+// makes ZERO external calls — including read-only reverification — even though
+// the persisted state is real (configuration, confirmed target, deployment
+// identity, credentials and a verified binding record all exist).
+func TestSetupFullyCompletedRealStateResumeMakesZeroExternalCalls(t *testing.T) {
+	h := newHarness(t)
+	if err := h.runSetup(t, h.newEngine(t)); err != nil {
+		t.Fatalf("initial setup: %v", err)
+	}
+	// Sanity: the persisted state is real, so the no-op resume below cannot
+	// pass through an empty-state shape.
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Config) == 0 || st.WorkspaceID == "" || st.Resources.DeploymentName == "" || st.Resources.GitHubAppID == 0 {
+		t.Fatalf("initial setup did not persist a real state: %+v", st)
+	}
+	if !h.store.HasCredentials() {
+		t.Fatal("initial setup did not persist credentials")
+	}
+	for _, id := range SetupSteps {
+		if rec := st.Steps[id]; rec == nil || rec.Status != state.StatusDone {
+			t.Fatalf("step %s is not done after the initial setup: %+v", id, rec)
+		}
+	}
+
+	// Instrument every external client AFTER the initial run.
+	mistralCalls, githubCalls, releaseCalls := wrapExternalCallCounters(h)
+	h.fs.mu.Lock()
+	countsBefore := map[string]int{}
+	for k, v := range h.fs.counts {
+		countsBefore[k] = v
+	}
+	putsBefore := len(h.fs.secretPuts)
+	deploysBefore := len(h.fs.deployCalls)
+	h.fs.mu.Unlock()
+
+	if err := h.runSetup(t, h.newEngine(t)); err != nil {
+		t.Fatalf("fully completed resume: %v", err)
+	}
+
+	if n := mistralCalls.count() + githubCalls.count() + releaseCalls.count(); n != 0 {
+		t.Errorf("fully completed resume made %d external HTTP calls, want 0", n)
+	}
+	h.fs.mu.Lock()
+	for k, v := range h.fs.counts {
+		if countsBefore[k] != v {
+			t.Errorf("resume hit %s: count %d -> %d", k, countsBefore[k], v)
+		}
+	}
+	if len(h.fs.secretPuts) != putsBefore {
+		t.Errorf("resume duplicated secret PUTs: %d -> %d", putsBefore, len(h.fs.secretPuts))
+	}
+	if len(h.fs.deployCalls) != deploysBefore {
+		t.Errorf("resume re-ran deploy: %d -> %d", deploysBefore, len(h.fs.deployCalls))
+	}
+	h.fs.mu.Unlock()
+}
+
+// failDeploymentDetailAfterSecretsDone is a log writer that fails the fake
+// deployment DETAIL endpoint as soon as the engine logs the secrets step as
+// done — exactly between a freshly run secrets step and the webhook
+// continuation checkpoint. Any deployment read after that point can only come
+// from a double-check of the continuation guard, which then cannot pass
+// silently.
+type failDeploymentDetailAfterSecretsDone struct {
+	inner io.Writer
+	fs    *fakeServices
+	once  sync.Once
+}
+
+func (w *failDeploymentDetailAfterSecretsDone) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "step "+StepSecrets+": done") {
+		w.once.Do(func() {
+			w.fs.mu.Lock()
+			w.fs.deploymentGetFails = true
+			w.fs.mu.Unlock()
+		})
+	}
+	return w.inner.Write(p)
+}
+
+// TestSetupFreshSecretsRunIsNotDoubleCheckedByContinuationGuard proves that a
+// secrets step which ran fresh in the current call — and therefore already
+// verified the current worker and bindings itself — is not re-verified by the
+// continuation guard before the downstream steps run.
+func TestSetupFreshSecretsRunIsNotDoubleCheckedByContinuationGuard(t *testing.T) {
+	h := newHarness(t)
+	if err := h.runSetup(t, h.newEngine(t)); err != nil {
+		t.Fatalf("initial setup: %v", err)
+	}
+	// Reset the secrets and webhook steps: the resume runs secrets FRESH and
+	// still has downstream work pending, so a continuation guard call would
+	// not be gated away by the fully-completed no-op rule.
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Steps[StepSecrets] = &state.StepRecord{Status: state.StatusPending, UpdatedAt: time.Now()}
+	st.Steps[StepWebhook] = &state.StepRecord{Status: state.StatusPending, UpdatedAt: time.Now()}
+	st.Resources.WebhookID = ""
+	st.Resources.WebhookURL = ""
+	if err := h.store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	putsBefore := len(h.fs.secretPuts)
+	patchesBefore := h.fs.count("mistral.deployment.PATCH")
+
+	h.deps.Log = &failDeploymentDetailAfterSecretsDone{inner: h.logBuf, fs: h.fs}
+
+	if err := h.runSetup(t, h.newEngine(t)); err != nil {
+		t.Fatalf("resume with a freshly run secrets step was double-checked by the guard: %v", err)
+	}
+	if got := h.fs.count("mistral.webhooks"); got != 2 {
+		t.Errorf("webhook creations = %d, want 2 (initial run + resume)", got)
+	}
+	if len(h.fs.secretPuts) != putsBefore || h.fs.count("mistral.deployment.PATCH") != patchesBefore {
+		t.Error("fresh no-op secrets run duplicated secret writes")
+	}
 }
