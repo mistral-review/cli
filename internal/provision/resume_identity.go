@@ -16,6 +16,7 @@ import (
 // target and the state store has accepted the write.
 type recoveredSecretTarget struct {
 	workspaceID    string
+	workspaceName  string
 	organizationID string
 	deploymentID   string
 	deploymentName string
@@ -35,12 +36,15 @@ func (e *Engine) ensureAutomaticSecretTarget(ctx context.Context) (string, error
 		return "", err
 	}
 	if candidate.recovered {
-		message := fmt.Sprintf("Confirm the deployment target: Recovered an unambiguous stable target from the Mistral API: workspace id %s, deployment %q (id %s). Confirm this exact target before any secret write or binding PATCH. No redeploy or GitHub App creation will be performed.", candidate.workspaceID, candidate.deploymentName, candidate.deploymentID)
-		if candidate.cli != nil && candidate.cli.WorkspaceID == "" {
-			message += fmt.Sprintf(" The CLI context is name-only and matched workspace name %q.", candidate.cli.WorkspaceName)
+		message := formatRecoveredTargetConfirmation(
+			candidate.workspaceName, candidate.workspaceID,
+			candidate.deploymentName, candidate.deploymentID,
+		)
+		if candidate.cli != nil && candidate.cli.WorkspaceID == "" && candidate.workspaceName != "" {
+			message += "\nWorkspace name matched the name-only CLI context."
 		}
 		if !candidate.cliConfigured {
-			message += " The CLI context is unavailable in this run; the API key workspace and unique managed deployment were verified instead."
+			message += "\nCLI context unavailable; verify the workspace ID above."
 		}
 		ok, confirmErr := e.deps.UI.Confirm(ctx, message)
 		if confirmErr != nil {
@@ -228,8 +232,13 @@ func (e *Engine) recoverAutomaticSecretTarget(ctx context.Context) (*recoveredSe
 	if organizationID == "" && cli != nil {
 		organizationID = cli.OrganizationID
 	}
+	workspaceName := firstNonEmpty(a.Workspace)
+	if cli != nil {
+		workspaceName = firstNonEmpty(cli.WorkspaceName, workspaceName)
+	}
 	return &recoveredSecretTarget{
 		workspaceID:    workspaceID,
+		workspaceName:  workspaceName,
 		organizationID: organizationID,
 		deploymentID:   summary.ID,
 		deploymentName: summary.Name,
@@ -265,7 +274,7 @@ func firstNonEmpty(values ...string) string {
 // persistRecoveredSecretTarget saves the confirmed identity before any PUT or
 // PATCH. The in-memory changes are rolled back if the atomic state save fails,
 // so a same-process retry cannot mistake an unpersisted recovery for confirmed.
-func (e *Engine) persistRecoveredSecretTarget(ctx context.Context, candidate *recoveredSecretTarget) error {
+func (e *Engine) persistRecoveredSecretTarget(_ context.Context, candidate *recoveredSecretTarget) error {
 	oldResources := e.st.Resources
 	oldWorkspaceID, oldOrganizationID := e.st.WorkspaceID, e.st.OrganizationID
 	e.st.WorkspaceID = candidate.workspaceID
@@ -286,6 +295,5 @@ func (e *Engine) persistRecoveredSecretTarget(ctx context.Context, candidate *re
 		e.st.WorkspaceID, e.st.OrganizationID = oldWorkspaceID, oldOrganizationID
 		return fmt.Errorf("secrets: confirmed target could not be persisted before mutation: %w; no secret or binding was changed", err)
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("Recovered target confirmed and persisted: workspace id %s, deployment %q (id %s). Completed preflight/deploy/GitHub App steps were not rerun.", candidate.workspaceID, candidate.deploymentName, candidate.deploymentID))
 	return nil
 }
