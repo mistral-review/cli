@@ -255,6 +255,11 @@ export async function prepareRuntime() {
 }
 
 export function readRuntime() {
-  if (!fs.existsSync(runtimePath)) throw new Error('e2e runtime is not prepared; run Playwright global setup first');
-  return JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+  // E2E_RUNTIME_PATH allows an isolated run against a separately prepared
+  // runtime (e.g. a temporary archive of a specific commit) without touching
+  // the default .e2e work directory or any previously installed binary.
+  const override = process.env.E2E_RUNTIME_PATH;
+  const resolved = override ? path.resolve(override) : runtimePath;
+  if (!fs.existsSync(resolved)) throw new Error(`e2e runtime is not prepared at ${resolved}; run Playwright global setup first or set E2E_RUNTIME_PATH`);
+  return JSON.parse(fs.readFileSync(resolved, 'utf8'));
 }
