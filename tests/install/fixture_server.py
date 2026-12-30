@@ -13,13 +13,15 @@ Serves a fake "GitHub Releases" layout from a fixture root directory, on
 Usage:
   fixture_server.py --root DIR --port-file FILE
 
-Binds an ephemeral port and writes it to --port-file so the caller can build
-http://127.0.0.1:<port> URLs. Standard library only.
+Binds an ephemeral port on 127.0.0.1 without any DNS resolution (see
+FixtureHTTPServer below) and writes it to --port-file so the caller can
+build http://127.0.0.1:<port> URLs. Standard library only.
 """
 
 import argparse
 import json
 import os
+import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API_LATEST_PATH = "/api/repos/mistral-review/cli/releases/latest"
@@ -60,6 +62,26 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
 
+class FixtureHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that binds without any DNS resolution.
+
+    HTTPServer.server_bind() derives self.server_name from socket.getfqdn(),
+    a reverse DNS lookup on the bound address. That lookup can stall for
+    tens of seconds on macOS (notably hosted CI runners), which made the
+    installer suites time out waiting for this server. Bind through
+    TCPServer.server_bind() directly and fill server_name/server_port from
+    the bound socket address instead: no name resolution happens anywhere
+    in the startup path, and the handler never uses server_name in
+    responses.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, help="fixture root directory")
@@ -70,7 +92,7 @@ def main():
         FixtureHandler.latest = handle.read().strip()
     FixtureHandler.root = os.path.abspath(args.root)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), FixtureHandler)
+    server = FixtureHTTPServer(("127.0.0.1", 0), FixtureHandler)
     with open(args.port_file, "w", encoding="utf-8") as handle:
         handle.write(str(server.server_address[1]))
     server.serve_forever()

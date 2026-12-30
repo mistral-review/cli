@@ -26,10 +26,10 @@ jobs:
     #
     # Why macOS is decoupled: `macos-latest` now points to the arm64 (Apple
     # Silicon) image, and GitHub-hosted arm64 macOS runners have repeatedly
-    # failed to allocate ("You have exceeded your minimum seconds" / capacity
-    # errors, including on rerun). We pin the actual runner to `macos-26-intel`
-    # (standard GitHub-hosted Intel x64, macOS 26 Tahoe) which has normal
-    # capacity, while the check name stays `go (macos-latest)`.
+    # failed to allocate (capacity errors, including on rerun). We pin the
+    # actual runner to `macos-26-intel` (standard GitHub-hosted Intel x64,
+    # macOS 26 Tahoe) which has normal capacity, while the check name stays
+    # `go (macos-latest)`.
     # See: https://github.com/actions/runner-images (available labels table).
     name: go (${{ matrix.os }})
     runs-on: ${{ matrix.runner }}

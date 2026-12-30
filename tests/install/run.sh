@@ -8,7 +8,9 @@
 # happy paths (pinned version, stable resolution, native platform detection)
 # and the failure modes — checksum mismatch, missing checksum entry, missing
 # checksums.txt, invalid version, unsupported platform — asserting that a
-# failed install never replaces an existing binary.
+# failed install never replaces an existing binary. It also verifies the
+# fixture server itself binds and serves without DNS resolution (simulated
+# stalling getfqdn), which otherwise can hang the suite on macOS runners.
 #
 # Runs on Linux and macOS (CI) and locally:
 #   sh tests/install/run.sh
@@ -110,23 +112,35 @@ PORTFILE="$TMP/port"
 "$PYTHON" "$REPO_ROOT/tests/install/fixture_server.py" --root "$FIX" --port-file "$PORTFILE" \
   2>"$TMP/fixture_server.err" &
 SERVER_PID=$!
+# Bounded readiness wait (60s max). The port file only proves the socket is
+# bound, so the loop also probes the API endpoint before the tests run.
+# fixture_server.py binds without any DNS resolution: HTTPServer.server_bind()
+# calls socket.getfqdn(), whose reverse lookup can stall for tens of seconds
+# on macOS runners and made this wait time out. Fail fast, with the server
+# log, when the process exits on its own.
+READY=0
 i=0
-# macOS hosted runners can take >15s for a cold Python start (Gatekeeper,
-# code-signing verification on first execution). Wait up to 60s.
-while [ ! -s "$PORTFILE" ]; do
-  i=$((i + 1))
-  if [ "$i" -gt 60 ]; then
-    echo "run.sh: fixture server did not start" >&2
-    cat "$TMP/fixture_server.err" >&2
-    exit 1
+while [ "$i" -lt 60 ]; do
+  if [ -s "$PORTFILE" ]; then
+    PORT=$(cat "$PORTFILE")
+    if curl -fsS -o /dev/null "http://127.0.0.1:$PORT/api/repos/mistral-review/cli/releases/latest" 2>/dev/null; then
+      READY=1
+      break
+    fi
   fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "run.sh: fixture server exited early" >&2
     cat "$TMP/fixture_server.err" >&2
     exit 1
   fi
+  i=$((i + 1))
   sleep 1
 done
+if [ "$READY" -ne 1 ]; then
+  echo "run.sh: fixture server did not become ready within 60s" >&2
+  cat "$TMP/fixture_server.err" >&2
+  exit 1
+fi
 PORT=$(cat "$PORTFILE")
 BASE="http://127.0.0.1:$PORT"
 API="$BASE/api/repos/mistral-review/cli"
@@ -160,6 +174,15 @@ t_syntax() (
   else
     echo "shellcheck not available, skipped" >&2
   fi
+  return 0
+)
+
+t_fixture_server_no_dns() (
+  T="$TMP/t-fixture-server"
+  mkdir -p "$T"
+  "$PYTHON" "$REPO_ROOT/tests/install/test_fixture_server.py" > "$T/output.log" 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] || { echo "exit code $rc" >&2; cat "$T/output.log" >&2; return 1; }
   return 0
 )
 
@@ -326,6 +349,7 @@ t_windows_refused() (
 
 # ---- run ---------------------------------------------------------------------------
 run_test "syntax check and shellcheck" t_syntax
+run_test "fixture server binds and serves without DNS (stalling getfqdn)" t_fixture_server_no_dns
 run_test "happy path: pinned version, native platform detection" t_happy_pinned
 run_test "happy path: stable resolves the latest release" t_stable_latest
 run_test "checksum mismatch refuses and keeps the existing install" t_checksum_mismatch_keeps_existing
