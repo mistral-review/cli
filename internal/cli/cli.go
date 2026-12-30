@@ -50,17 +50,36 @@ Common flags:
   --mistral-api-url URL      Mistral API base (default https://api.mistral.ai)
 
 Environment:
-  MISTRAL_API_KEY            required for the Mistral API calls (never stored, never displayed)
+  MISTRAL_API_KEY            temporary provisioning key for the Mistral management API calls
+                             (webhook, trigger, secret bindings). Never stored, never displayed.
+                             If absent, setup/update ask once on the local terminal with hidden
+                             input — before the web or terminal UI starts, never in a browser
+                             form. Automation: provide it via the environment.
   MISTRAL_REVIEW_HOME        state directory override
+  NO_COLOR                   disable colored output (also CLICOLOR=0)
+  MISTRAL_REVIEW_ACCESSIBLE  set to 1 for line-based, screen-reader-friendly prompts on a TTY
+  TERM=dumb                  force plain line-based output
 
 setup flags:
   --release-version X.Y.Z    worker release to install (default 0.1.0)
   --from-disk                deploy the extracted archive with ` + "`mistral apps deploy --from-disk`" + ` (experimental; default true)
-  --ui web|terminal          interaction surface (default web; the loopback assistant always runs for the GitHub callback)
-  --no-browser               do not auto-open the browser
+  --ui web|terminal          interaction surface (default web):
+                               web      guided wizard in the browser (loopback assistant, 127.0.0.1 only)
+                               terminal prompts here; the browser is used only for GitHub/Studio
+                                        steps, which print copyable URLs
+                             The loopback assistant always runs for the GitHub manifest callback.
+  --no-browser               do not auto-open URLs; browser-only steps print copyable links
+  --verbose                  show raw engine diagnostics on stderr (retry counters, subprocess commands)
 
 update flags:
   --release-version X.Y.Z    target worker release (required)
+  --ui web|terminal          interaction surface (default terminal)
+  --verbose                  show raw engine diagnostics on stderr
+
+Notes:
+  - Non-terminal stdin/stdout (pipes, CI, files) always gets plain output without ANSI sequences.
+  - Over SSH, use --ui terminal --no-browser (copyable URLs) or forward the loopback port for --ui web.
+  - Ctrl-C cancels the current prompt; the run stays resumable — rerun the same command.
 
 uninstall flags:
   --yes                      skip the typed confirmation
@@ -161,14 +180,43 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	version := fs.String("release-version", provision.DefaultReleaseVersion, "worker release version (X.Y.Z)")
 	fromDisk := fs.Bool("from-disk", true, "deploy the extracted archive with --from-disk (experimental)")
 	uiMode := fs.String("ui", "web", "interaction surface: web or terminal")
-	noBrowser := fs.Bool("no-browser", false, "do not auto-open the browser")
+	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
+	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *uiMode != "web" && *uiMode != "terminal" {
+		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
 	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
+
+	// One terminal UI up front: it asks for the provisioning key (hidden)
+	// before either interaction mode starts, and drives the terminal mode.
+	termUI := terminalui.New(stdin, stdout)
+	termUI.SetVerbose(*verbose)
+
+	printSetupBriefing(stdout, *uiMode)
+	if *uiMode == "web" && !terminalui.StdinIsTerminal(stdin) {
+		fmt.Fprintln(stdout, "Note: stdin is not a terminal. For a fully terminal-driven install use --ui terminal --no-browser")
+		fmt.Fprintln(stdout, "(browser-only steps print copyable URLs); over SSH, forward the loopback port or use terminal mode.")
+	}
+	if *noBrowser {
+		fmt.Fprintln(stdout, "Browser auto-open is disabled (--no-browser): every browser-only step below prints a copyable URL.")
+	}
+	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	// Explicit refusal paths (assistant Abort button, Ctrl-C in a terminal
+	// prompt) cancel the setup context; the current step stays resumable.
+	setupCtx, cancelSetup := context.WithCancel(ctx)
+	defer cancelSetup()
+	termUI.SetOnCancel(cancelSetup)
 
 	// The loopback web assistant always runs: it hosts the GitHub manifest
 	// callback even when prompts happen on the terminal.
@@ -186,11 +234,14 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	case "web":
 		ui = assistant
 	case "terminal":
-		ui = terminalui.New(stdin, stdout)
-	default:
-		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
+		ui = termUI
 	}
 
+	logOutput := io.Writer(stderr)
+	if *uiMode == "terminal" {
+		// Render engine progress as numbered stages on the terminal.
+		logOutput = termUI.LogWriter(stderr)
+	}
 	deps := provision.Deps{
 		Store:   store,
 		Runner:  newRunner(),
@@ -200,7 +251,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		Deploy:  deployFunc,
 		UI:      ui,
 		Browser: assistant,
-		Log:     stderr,
+		Log:     logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
@@ -225,10 +276,6 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 		return views
 	})
-	// Explicit refusal path from the assistant page: cancel the setup
-	// context; the current step stays resumable.
-	setupCtx, cancelSetup := context.WithCancel(ctx)
-	defer cancelSetup()
 	assistant.SetAbortFunc(cancelSetup)
 	assistant.Start()
 	fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
@@ -243,6 +290,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		ReleaseVersion: *version,
 		FromDisk:       *fromDisk,
 	})
+	printKeyFootnotes(stdout)
 	if err != nil {
 		fmt.Fprintf(stderr, "\nSetup stopped: %v\n", err)
 		fmt.Fprintf(stderr, "Rerun `mistral-review setup` to resume: completed steps are skipped; ambiguous steps fire duplicate guards that ask before retrying.\n")
@@ -259,17 +307,38 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	version := fs.String("release-version", "", "target worker release version (X.Y.Z), required")
 	fromDisk := fs.Bool("from-disk", true, "deploy with --from-disk (experimental)")
 	uiMode := fs.String("ui", "terminal", "interaction surface: web or terminal")
+	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *version == "" {
 		return fmt.Errorf("update requires --release-version X.Y.Z")
 	}
+	if *uiMode != "web" && *uiMode != "terminal" {
+		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
+	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
-	var ui provision.UI = terminalui.New(stdin, stdout)
+	termUI := terminalui.New(stdin, stdout)
+	termUI.SetVerbose(*verbose)
+	// Update runs a subset of the setup stages, in this order.
+	termUI.SetSteps([]string{
+		provision.StepPreflight, provision.StepRelease, provision.StepDeploy,
+		provision.StepSecrets, provision.StepVerify,
+	})
+	cleanup, err := ensureProvisioningKey(ctx, termUI, stdout, stderr)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	updateCtx, cancelUpdate := context.WithCancel(ctx)
+	defer cancelUpdate()
+	termUI.SetOnCancel(cancelUpdate)
+
+	var ui provision.UI = termUI
+	logOutput := io.Writer(termUI.LogWriter(stderr))
 	if *uiMode == "web" {
 		assistant, err := webui.New()
 		if err != nil {
@@ -279,6 +348,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		assistant.Start()
 		fmt.Fprintf(stdout, "Local web assistant listening on %s\n", assistant.URL())
 		ui = assistant
+		logOutput = stderr
 	}
 	deps := provision.Deps{
 		Store:   store,
@@ -288,13 +358,15 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		Mistral: common.mistralClient(),
 		Deploy:  deployFunc,
 		UI:      ui,
-		Log:     stderr,
+		Log:     logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
 		return err
 	}
-	return engine.Update(ctx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
+	err = engine.Update(updateCtx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
+	printKeyFootnotes(stdout)
+	return err
 }
 
 func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) error {

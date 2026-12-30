@@ -29,6 +29,7 @@ import (
 	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
+	"github.com/mistral-review/cli/internal/terminalui"
 )
 
 // syncBuffer is a goroutine-safe writer for capturing CLI output while the
@@ -211,7 +212,18 @@ func TestSetupEndToEnd(t *testing.T) {
 		return "mistral-review-worker", nil
 	}
 	openBrowserFunc = func() func(string) error { return func(string) error { return nil } }
-	t.Setenv("MISTRAL_API_KEY", "test-key")
+	// Exercise the hidden-prompt key path: the key is "typed" (never echoed)
+	// and held in the process environment only. The leak assertions below
+	// then prove a PROMPTED key never reaches output or state through the
+	// whole engine. The env-var path is covered by
+	// TestStatusPageConcurrentWithEngine.
+	t.Setenv("MISTRAL_API_KEY", "")
+	t.Cleanup(func() { os.Unsetenv("MISTRAL_API_KEY") })
+	oldPrompt := promptHiddenKey
+	defer func() { promptHiddenKey = oldPrompt }()
+	promptHiddenKey = func(ctx context.Context, ui *terminalui.UI, prompt string) (string, error) {
+		return "test-key", nil
+	}
 
 	home := filepath.Join(t.TempDir(), "home")
 	stdout := &syncBuffer{}
