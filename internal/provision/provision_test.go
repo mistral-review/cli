@@ -216,6 +216,13 @@ type fakeServices struct {
 
 	deploymentGetFails bool     // GET deployment returns 500
 	deploymentGetBody  string   // override GET deployment response body
+	// deploymentSecrets tracks the current spec.secrets list of the fake
+	// deployment, updated by PATCH and returned by GET, so the automatic
+	// secrets provisioning (issue #12) can run its read-merge-write and
+	// post-PATCH verification against a stateful fake.
+	deploymentSecrets  []json.RawMessage
+	deploymentPatched  bool
+	secretPuts         []string // recorded PUT /v1/secrets/workspaces/... names
 	eventsResponses    []string // GET trigger events bodies, served in order (last repeats)
 	eventsCalls        int
 	eventsFail         bool // GET trigger events returns 500
@@ -320,6 +327,13 @@ func newFakeServices(t *testing.T) *fakeServices {
 		fmt.Fprint(w, `{"id": "tr-1"}`)
 	})
 	iMux.HandleFunc("/v1/workflows/deployments/mistral-review-worker", func(w http.ResponseWriter, r *http.Request) {
+		// Read the body upfront so the PATCH handler can inspect it after
+		// record() consumes the original reader.
+		var bodyBytes []byte
+		if r.Body != nil {
+			bodyBytes, _ = io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		}
 		record("mistral.deployment."+r.Method, r)
 		fs.mu.Lock()
 		getFails := fs.deploymentGetFails
@@ -335,9 +349,50 @@ func newFakeServices(t *testing.T) *fakeServices {
 				fmt.Fprint(w, getBody)
 				return
 			}
-			fmt.Fprint(w, `{"name": "mistral-review-worker", "spec": {"secrets": [{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret"}]}}`)
+			fs.mu.Lock()
+			secrets := fs.deploymentSecrets
+			fs.mu.Unlock()
+			if secrets == nil {
+				secrets = []json.RawMessage{json.RawMessage(`{"env_var_name": "EXISTING_VAR", "reference": "secret:workspace:existing-secret"}`)}
+			}
+			body, _ := json.Marshal(map[string]any{
+				"name": "mistral-review-worker",
+				"spec": map[string]any{"secrets": secrets},
+			})
+			fmt.Fprint(w, string(body))
 			return
 		}
+		if r.Method == http.MethodPatch {
+			// Record the PATCHed bindings so a post-PATCH GET read-back
+			// returns them (the automatic secrets flow verifies the result).
+			var payload struct {
+				Spec struct {
+					Secrets []json.RawMessage `json:"secrets"`
+				} `json:"spec"`
+			}
+			if err := json.Unmarshal(bodyBytes, &payload); err == nil && payload.Spec.Secrets != nil {
+				fs.mu.Lock()
+				fs.deploymentSecrets = payload.Spec.Secrets
+				fs.deploymentPatched = true
+				fs.mu.Unlock()
+			}
+			fmt.Fprint(w, `{}`)
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	})
+	// Fake workspace secrets PUT endpoint (issue #12): record the secret
+	// name and return success. The value is never echoed back.
+	iMux.HandleFunc("/v1/secrets/workspaces/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		record("mistral.secretPut", r)
+		fs.mu.Lock()
+		fs.secretPuts = append(fs.secretPuts, r.URL.Path)
+		fs.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `{}`)
 	})
 	iMux.HandleFunc("/v1/triggers/tr-1/events", func(w http.ResponseWriter, r *http.Request) {
@@ -1567,3 +1622,157 @@ func assertNoSecretsAnywhere(t *testing.T, h *harness, secrets ...string) {
 }
 
 var _ = config.DefaultAnswers // keep import used if tests change
+
+// ---------------------------------------------------------------------------
+// Typed widget integration (issue #9): Select/MultiSelect in stepConfig
+// ---------------------------------------------------------------------------
+
+// fakeUIWithWidgets extends fakeUI with the optional typed widgets, proving
+// the engine type-asserts and uses them when available.
+type fakeUIWithWidgets struct {
+	*fakeUI
+	selectCalls      []string
+	multiSelectCalls []string
+	selectAnswers    map[string]string // title substring -> answer
+	multiAnswers     map[string][]string
+}
+
+func (f *fakeUIWithWidgets) Select(ctx context.Context, title string, options []string, defaultValue string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.selectCalls = append(f.selectCalls, title)
+	for sub, ans := range f.selectAnswers {
+		if strings.Contains(title, sub) {
+			return ans, nil
+		}
+	}
+	return defaultValue, nil
+}
+
+func (f *fakeUIWithWidgets) MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.multiSelectCalls = append(f.multiSelectCalls, title)
+	for sub, ans := range f.multiAnswers {
+		if strings.Contains(title, sub) {
+			return ans, nil
+		}
+	}
+	return defaults, nil
+}
+
+func TestStepConfigUsesTypedSelectWhenAvailable(t *testing.T) {
+	h := newHarness(t)
+	widgetUI := &fakeUIWithWidgets{
+		fakeUI: &fakeUI{
+			confirmAnswers: map[string]bool{
+				"automatic reviews on pull request": true, // opt in to reach the PR actions MultiSelect
+				"Customize review budgets":          false,
+			},
+			askAnswers: map[string]string{
+				"owner login":             "octocat",
+				"Repositories to review":  "octocat/hello",
+				"Allowed trigger authors": "octocat",
+			},
+			defaultConfirm: true,
+		},
+		selectAnswers: map[string]string{
+			"owner type":       "org",
+			"Reasoning effort": "high",
+		},
+		multiAnswers: map[string][]string{
+			"pull_request actions": {"opened", "reopened"},
+		},
+	}
+	h.deps.UI = widgetUI
+
+	engine := h.newEngine(t)
+	// Seed the Mistral target that the preflight step would have recorded:
+	// stepConfig validates it but does not collect it.
+	seedConfigTarget(t, engine, "my-org", "my-workspace")
+
+	// Run only the config step.
+	if err := engine.runStep(context.Background(), StepConfig, engine.stepConfig); err != nil {
+		t.Fatalf("stepConfig: %v\nUI output: %s", err, widgetUI.allOutput())
+	}
+
+	// The owner type Select must have been used (not a free-text Ask).
+	foundOwnerSelect := false
+	for _, call := range widgetUI.selectCalls {
+		if strings.Contains(call, "owner type") {
+			foundOwnerSelect = true
+		}
+	}
+	if !foundOwnerSelect {
+		t.Errorf("expected a Select call for owner type, got selectCalls=%v askCalls=%v", widgetUI.selectCalls, widgetUI.askCalls)
+	}
+	// The reasoning effort Select must have been used.
+	foundEffortSelect := false
+	for _, call := range widgetUI.selectCalls {
+		if strings.Contains(call, "Reasoning effort") {
+			foundEffortSelect = true
+		}
+	}
+	if !foundEffortSelect {
+		t.Errorf("expected a Select call for reasoning effort, got %v", widgetUI.selectCalls)
+	}
+	// The PR actions MultiSelect must have been used (auto reviews opted in).
+	foundPRMulti := false
+	for _, call := range widgetUI.multiSelectCalls {
+		if strings.Contains(call, "pull_request actions") {
+			foundPRMulti = true
+		}
+	}
+	if !foundPRMulti {
+		t.Errorf("expected a MultiSelect call for PR actions, got %v", widgetUI.multiSelectCalls)
+	}
+
+	// The answers must reflect the widget choices.
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	answersRaw, ok := st.Config["answers"].(map[string]any)
+	if !ok {
+		t.Fatal("answers not persisted")
+	}
+	if answersRaw["ownerType"] != "org" {
+		t.Errorf("ownerType = %v, want org (from Select)", answersRaw["ownerType"])
+	}
+	if answersRaw["reasoningEffort"] != "high" {
+		t.Errorf("reasoningEffort = %v, want high (from Select)", answersRaw["reasoningEffort"])
+	}
+}
+
+func TestStepConfigFallsBackToAskWhenWidgetsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	// h.ui is a plain fakeUI without Select/MultiSelect: the engine must
+	// fall back to Ask with the same safe defaults.
+	engine := h.newEngine(t)
+	seedConfigTarget(t, engine, "my-org", "my-workspace")
+	if err := engine.runStep(context.Background(), StepConfig, engine.stepConfig); err != nil {
+		t.Fatalf("stepConfig: %v\nUI output: %s", err, h.ui.allOutput())
+	}
+
+	// The owner type must have been asked via Ask (free-text fallback).
+	foundOwnerAsk := false
+	for _, call := range h.ui.askCalls {
+		if strings.Contains(call, "owner type") {
+			foundOwnerAsk = true
+		}
+	}
+	if !foundOwnerAsk {
+		t.Errorf("expected an Ask fallback for owner type, got %v", h.ui.askCalls)
+	}
+}
+
+// seedConfigTarget records the Mistral target organization/workspace in the
+// engine's answers, simulating what the preflight step persists before
+// stepConfig runs. stepConfig validates these fields but does not collect
+// them itself.
+func seedConfigTarget(t *testing.T, engine *Engine, org, workspace string) {
+	t.Helper()
+	a := engine.answers()
+	a.Organization = org
+	a.Workspace = workspace
+}

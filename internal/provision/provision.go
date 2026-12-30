@@ -79,6 +79,25 @@ type UI interface {
 	Fail(ctx context.Context, err error)
 }
 
+// Optional typed widgets the engine may type-assert on deps.UI. They use
+// primitive-only signatures so the engine never imports the concrete UI
+// package (avoiding an import cycle) and the web assistant can adopt them
+// incrementally. When the active UI does not implement a widget, the engine
+// falls back to the base UI.Ask/Confirm with the same safe defaults.
+//
+//   - selector:    pick exactly one of a finite option set (default pre-selected)
+//   - multiSelector: pick any subset of a finite option set (defaults pre-checked)
+//
+// Confirm stays the gate for every allow-all or cost-incurring choice: those
+// must remain explicit, fail-closed decisions, never implicit defaults.
+type selector interface {
+	Select(ctx context.Context, title string, options []string, defaultValue string) (string, error)
+}
+
+type multiSelector interface {
+	MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error)
+}
+
 // Browser abstracts the loopback web assistant features the GitHub manifest
 // flow needs.
 type Browser interface {
@@ -479,6 +498,70 @@ func (e *Engine) stepPreflightLight(ctx context.Context) error {
 	return nil
 }
 
+// askSelect asks one finite choice through the optional selector widget when
+// the active UI implements it, falling back to a free-text Ask with the same
+// safe default otherwise. The result is always validated against options:
+// an out-of-set answer is refused rather than silently accepted.
+func (e *Engine) askSelect(ctx context.Context, title string, options []string, defaultValue string) (string, error) {
+	if sel, ok := e.deps.UI.(selector); ok {
+		value, err := sel.Select(ctx, title, options, defaultValue)
+		if err != nil {
+			return "", err
+		}
+		for _, o := range options {
+			if value == o {
+				return value, nil
+			}
+		}
+		return "", fmt.Errorf("invalid choice %q for %s (allowed: %s)", value, title, strings.Join(options, ", "))
+	}
+	value, err := e.deps.UI.Ask(ctx, title+" ("+strings.Join(options, "|")+")", defaultValue)
+	if err != nil {
+		return "", err
+	}
+	value = strings.TrimSpace(value)
+	for _, o := range options {
+		if value == o {
+			return value, nil
+		}
+	}
+	return "", fmt.Errorf("invalid choice %q for %s (allowed: %s)", value, title, strings.Join(options, ", "))
+}
+
+// askMultiSelect asks a finite subset through the optional multiSelector
+// widget when the active UI implements it, falling back to a comma-separated
+// Ask otherwise. Every returned value is validated against options; an empty
+// selection is refused by the caller when at least one choice is required.
+func (e *Engine) askMultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error) {
+	var picked []string
+	if ms, ok := e.deps.UI.(multiSelector); ok {
+		value, err := ms.MultiSelect(ctx, title, options, defaults)
+		if err != nil {
+			return nil, err
+		}
+		picked = value
+	} else {
+		value, err := e.deps.UI.Ask(ctx, title+" (comma-separated: "+strings.Join(options, ",")+")", strings.Join(defaults, ","))
+		if err != nil {
+			return nil, err
+		}
+		picked = splitList(value)
+	}
+	for _, p := range picked {
+		found := false
+		for _, o := range options {
+			if p == o {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("invalid choice %q for %s (allowed: %s)", p, title, strings.Join(options, ", "))
+		}
+	}
+	return picked, nil
+}
+
 func (e *Engine) stepConfig(ctx context.Context) error {
 	a := e.answers()
 	if a.OwnerLogin != "" && a.Organization != "" {
@@ -492,7 +575,7 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 	}
 
 	def := config.DefaultAnswers()
-	ownerType, err := e.deps.UI.Ask(ctx, "GitHub owner type (user or org)", def.OwnerType)
+	ownerType, err := e.askSelect(ctx, "GitHub owner type", []string{"user", "org"}, def.OwnerType)
 	if err != nil {
 		return err
 	}
@@ -533,18 +616,9 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 	if auto {
 		a.PullRequestAutoReviewAck = true
 		a.TriggerEvents = []string{config.EventIssueComment, config.EventPullRequest}
-		actionChoice, err := e.deps.UI.Ask(ctx, "Which pull_request actions? 'opened', 'opened,reopened' or 'opened,reopened,synchronize' (synchronize reviews EVERY push and costs the most)", config.ActionOpened)
+		prActions, err := e.askMultiSelect(ctx, "Which pull_request actions? (synchronize reviews EVERY push and costs the most)", []string{config.ActionOpened, config.ActionReopened, config.ActionSynchronize}, []string{config.ActionOpened})
 		if err != nil {
 			return err
-		}
-		var prActions []string
-		for _, act := range splitList(actionChoice) {
-			switch act {
-			case config.ActionOpened, config.ActionReopened, config.ActionSynchronize:
-				prActions = append(prActions, act)
-			default:
-				return fmt.Errorf("unsupported pull_request action %q (allowed: opened, reopened, synchronize)", act)
-			}
 		}
 		if len(prActions) == 0 {
 			return fmt.Errorf("at least one pull_request action is required when automatic reviews are enabled")
@@ -574,7 +648,7 @@ func (e *Engine) stepConfig(ctx context.Context) error {
 		return err
 	}
 	a.Model = strings.TrimSpace(model)
-	effort, err := e.deps.UI.Ask(ctx, "Reasoning effort (none|minimal|low|medium|high|xhigh|max) — higher effort increases latency and cost", def.ReasoningEffort)
+	effort, err := e.askSelect(ctx, "Reasoning effort (higher effort increases latency and cost)", config.ReasoningEfforts, def.ReasoningEffort)
 	if err != nil {
 		return err
 	}
@@ -1036,6 +1110,29 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 }
 
 func (e *Engine) stepSecrets(ctx context.Context) error {
+	// Automatic workspace secret provisioning (issue #12) requires a
+	// confirmed stable workspace ID: state.State.WorkspaceID is recorded
+	// only when the API key workspace is verified AND matches the CLI
+	// session target or the post-deploy block (issues #11/#13). When it is
+	// empty (legacy name-only install or degraded sources), the workspace
+	// is unverified and must never be guessed — fall back to the legacy
+	// manual Studio flow below.
+	if e.st.WorkspaceID != "" {
+		// Exact stable identity verification before any mutation: the
+		// recorded deployment workspace must match the confirmed common
+		// workspace, and the stable deployment ID must be present so the
+		// mutation targets a verified resource, never a name guess.
+		if e.st.Resources.DeploymentWorkspaceID != "" && e.st.Resources.DeploymentWorkspaceID != e.st.WorkspaceID {
+			return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", e.st.Resources.DeploymentWorkspaceID, e.st.WorkspaceID)
+		}
+		if e.st.Resources.DeploymentID == "" {
+			e.deps.UI.Show(ctx, "secrets: no stable deployment ID recorded (legacy or degraded deploy); the automatic flow verifies the deployment by exact name read-back instead. For full stable-ID verification, rerun setup with a reachable deployments API.")
+		}
+		return e.provisionWorkspaceSecrets(ctx, e.st.WorkspaceID)
+	}
+	// Legacy path: no confirmed stable workspace ID. Preserve the manual
+	// Studio flow for installs that predate stable identity recording.
+	e.deps.UI.Show(ctx, "No confirmed stable workspace ID is recorded (legacy installation). Falling back to the manual Studio secrets flow; rerun setup with a reachable Mistral API to migrate to automatic provisioning.")
 	a := e.answers()
 	botLogin := e.st.Resources.BotLogin
 	keyword := e.st.Resources.TriggerKeyword

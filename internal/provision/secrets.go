@@ -542,6 +542,14 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	}
 
 	depName := e.st.Resources.DeploymentName
+	// Exact stable identity verification before any mutation (issues
+	// #11/#13): when the deploy recorded a stable deployment workspace ID,
+	// it must exactly match the confirmed common workspace this flow writes
+	// into. A mismatch means the worker runs in a different workspace than
+	// the one the API key acts in — refuse before any PUT or PATCH.
+	if depWorkspaceID := e.st.Resources.DeploymentWorkspaceID; depWorkspaceID != "" && depWorkspaceID != workspaceID {
+		return fmt.Errorf("secrets: the worker deployment is recorded in workspace id %s but the confirmed installation workspace is id %s — refusing to write secrets or bindings in a different workspace than the worker; reconcile in Mistral Studio and rerun setup", depWorkspaceID, workspaceID)
+	}
 	attempt := e.deps.Store.Step(e.st, StepSecrets).Attempts
 	if e.ambiguous(StepSecrets) {
 		e.deps.UI.Show(ctx, "A previous secrets attempt ended ambiguously. Recorded successful writes are skipped; every uncertain intent requires explicit reconciliation before any retry, and no intent marks a resource owned or verified.")

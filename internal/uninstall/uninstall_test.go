@@ -224,3 +224,102 @@ func TestInventoryMarksPreexisting(t *testing.T) {
 		t.Errorf("app origin = %+v", app)
 	}
 }
+
+func TestInventoryNamespacedWorkspaceSecrets(t *testing.T) {
+	store := setupStore(t)
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed namespaced workspace-secret metadata (issue #12): one successful
+	// operation and one uncertain intent.
+	st.Config["workspaceSecretNamespace"] = "0123456789abcdef0123456789abcdef"
+	st.Config["workspaceSecretOperations"] = map[string]any{
+		"mistral-review-0123456789abcdef0123456789abcdef-github-app-id": map[string]any{
+			"envVar":      "GITHUB_APP_ID",
+			"secretName":  "mistral-review-0123456789abcdef0123456789abcdef-github-app-id",
+			"namespace":   "0123456789abcdef0123456789abcdef",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "abc123",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	st.Config["workspaceSecretWriteIntents"] = map[string]any{
+		"mistral-review-0123456789abcdef0123456789abcdef-trigger-keyword": map[string]any{
+			"envVar":      "TRIGGER_KEYWORD",
+			"secretName":  "mistral-review-0123456789abcdef0123456789abcdef-trigger-keyword",
+			"namespace":   "0123456789abcdef0123456789abcdef",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "def456",
+			"status":      "uncertain",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+
+	inv := Inventory(st, github.NewClient())
+
+	// The successful operation must appear as installer-created.
+	var foundOp *Resource
+	for i := range inv {
+		if strings.Contains(inv[i].Identifier, "github-app-id") {
+			foundOp = &inv[i]
+		}
+	}
+	if foundOp == nil {
+		t.Fatal("namespaced secret operation missing from inventory")
+	}
+	if foundOp.Origin != "created by installer" {
+		t.Errorf("operation origin = %q, want created by installer", foundOp.Origin)
+	}
+	if !strings.Contains(foundOp.Identifier, "mistral-review-0123456789abcdef0123456789abcdef-github-app-id") {
+		t.Errorf("operation identifier missing the namespaced name: %q", foundOp.Identifier)
+	}
+
+	// The uncertain intent must appear as ambiguous, never as owned.
+	var foundIntent *Resource
+	for i := range inv {
+		if strings.Contains(inv[i].Identifier, "trigger-keyword") {
+			foundIntent = &inv[i]
+		}
+	}
+	if foundIntent == nil {
+		t.Fatal("uncertain intent missing from inventory")
+	}
+	if !strings.Contains(foundIntent.Origin, "ambiguous") {
+		t.Errorf("intent origin = %q, want ambiguous", foundIntent.Origin)
+	}
+
+	// The legacy global-name placeholder must NOT appear when namespaced
+	// metadata exists.
+	for _, r := range inv {
+		if strings.Contains(r.Identifier, "mistral-review-* (created manually") {
+			t.Error("legacy global-name placeholder must not appear when namespaced metadata exists")
+		}
+	}
+}
+
+func TestInventoryLegacyWorkspaceSecrets(t *testing.T) {
+	store := setupStore(t)
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// No workspace-secret metadata at all: legacy manual install.
+	inv := Inventory(st, github.NewClient())
+	var found *Resource
+	for i := range inv {
+		if inv[i].Name == "Workspace secrets" {
+			found = &inv[i]
+		}
+	}
+	if found == nil {
+		t.Fatal("workspace secrets missing from legacy inventory")
+	}
+	if !strings.Contains(found.Identifier, "mistral-review-*") {
+		t.Errorf("legacy inventory should reference the manual fixed-prefix secrets: %q", found.Identifier)
+	}
+}

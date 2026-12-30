@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/mistral-review/cli/internal/github"
+	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/state"
 )
 
@@ -96,12 +98,78 @@ func Inventory(st *state.State, githubClient *github.Client) []Resource {
 			Action:     "manual: Mistral Studio > Triggers",
 		})
 	}
-	out = append(out, Resource{
-		Name:       "Workspace secrets",
-		Identifier: "mistral-review-* (created manually in Secrets Manager)",
-		Origin:     "shared (preserved)",
-		Action:     "manual: Mistral Studio > Secrets Manager — delete only the secrets you created for this installation",
-	})
+	// Workspace secrets inventory (issue #12): use the persisted per-install
+	// metadata instead of global-name assumptions. Only successful
+	// Operations in the matching namespace are installer-written secrets.
+	// Intents and legacy records stay in an ambiguous/manual-verification
+	// bucket and are never automatically deleted.
+	meta, metaErr := provision.ReadWorkspaceSecretMetadata(st.Config)
+	switch {
+	case metaErr != nil:
+		out = append(out, Resource{
+			Name:       "Workspace secrets",
+			Identifier: "metadata corrupted: " + firstLineUninstall(metaErr.Error()),
+			Origin:     "ambiguous (manual verification required)",
+			Action:     "manual: reconcile the state file, then verify exact secret names in Mistral Studio > Secrets Manager before deleting anything",
+		})
+	case meta.Namespace == "" && len(meta.Operations) == 0 && len(meta.WriteIntents) == 0 && meta.Binding == nil && meta.BindingIntent == nil:
+		// No automatic provisioning metadata: legacy manual install.
+		out = append(out, Resource{
+			Name:       "Workspace secrets",
+			Identifier: "mistral-review-* (created manually in Secrets Manager; no per-install namespace recorded)",
+			Origin:     "shared (preserved)",
+			Action:     "manual: Mistral Studio > Secrets Manager — delete only the secrets you created for this installation",
+		})
+	default:
+		// Namespaced automatic provisioning: inventory each successful
+		// operation individually. Intents and legacy records are surfaced
+		// as ambiguous and never auto-deleted.
+		if meta.Namespace == "" {
+			out = append(out, Resource{
+				Name:       "Workspace secrets (legacy)",
+				Identifier: "fixed-prefix records without a per-install namespace",
+				Origin:     "ambiguous (manual verification required)",
+				Action:     "manual: verify ownership in Mistral Studio > Secrets Manager before deleting; legacy records are never adopted or deleted automatically",
+			})
+		}
+		opNames := make([]string, 0, len(meta.Operations))
+		for name := range meta.Operations {
+			opNames = append(opNames, name)
+		}
+		sort.Strings(opNames)
+		for _, name := range opNames {
+			op := meta.Operations[name]
+			out = append(out, Resource{
+				Name:       "Workspace secret",
+				Identifier: fmt.Sprintf("%s (env %s, %s)", name, op.EnvVar, op.Kind),
+				Origin:     "created by installer",
+				Action:     "manual: Mistral Studio > Secrets Manager > " + name + " — verify the exact name and ownership before deleting",
+			})
+		}
+		// Ambiguous intents: surfaced for manual verification, never auto-deleted.
+		intentNames := make([]string, 0, len(meta.WriteIntents))
+		for name := range meta.WriteIntents {
+			intentNames = append(intentNames, name)
+		}
+		sort.Strings(intentNames)
+		for _, name := range intentNames {
+			intent := meta.WriteIntents[name]
+			out = append(out, Resource{
+				Name:       "Workspace secret (ambiguous intent)",
+				Identifier: fmt.Sprintf("%s (env %s, status %s)", name, intent.EnvVar, intent.Status),
+				Origin:     "ambiguous (manual verification required)",
+				Action:     "manual: a previous write may have applied; verify the exact name and current version in Mistral Studio > Secrets Manager before deleting — intents are never ownership records",
+			})
+		}
+		if meta.BindingIntent != nil {
+			out = append(out, Resource{
+				Name:       "Workspace secret binding (ambiguous intent)",
+				Identifier: fmt.Sprintf("deployment %s (status %s)", meta.BindingIntent.Deployment, meta.BindingIntent.Status),
+				Origin:     "ambiguous (manual verification required)",
+				Action:     "manual: verify the deployment bindings in Mistral Studio > Deployments > " + meta.BindingIntent.Deployment + " before changing anything",
+			})
+		}
+	}
 	out = append(out, Resource{
 		Name:       "Local state directory",
 		Identifier: "",
@@ -109,6 +177,19 @@ func Inventory(st *state.State, githubClient *github.Client) []Resource {
 		Action:     "removed by this command after confirmation (unless --keep-local)",
 	})
 	return out
+}
+
+// firstLineUninstall truncates an error to its first line, bounded, for
+// display in the inventory.
+func firstLineUninstall(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
 }
 
 // Run performs the uninstall flow. It makes no remote call at all.

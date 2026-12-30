@@ -260,3 +260,97 @@ func TestDoctorCorruptedArchive(t *testing.T) {
 		t.Errorf("expected archive corruption detection:\n%s", buf.String())
 	}
 }
+
+func TestDoctorReportsWorkspaceSecretMetadata(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	// Seed namespaced workspace-secret metadata (issue #12): one successful
+	// operation, one uncertain intent, and a verified binding record.
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Config["workspaceSecretNamespace"] = "0123456789abcdef0123456789abcdef"
+	st.Config["workspaceSecretOperations"] = map[string]any{
+		"mistral-review-0123456789abcdef0123456789abcdef-github-app-id": map[string]any{
+			"envVar":      "GITHUB_APP_ID",
+			"secretName":  "mistral-review-0123456789abcdef0123456789abcdef-github-app-id",
+			"namespace":   "0123456789abcdef0123456789abcdef",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "abc123",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	st.Config["workspaceSecretWriteIntents"] = map[string]any{
+		"mistral-review-0123456789abcdef0123456789abcdef-trigger-keyword": map[string]any{
+			"envVar":      "TRIGGER_KEYWORD",
+			"secretName":  "mistral-review-0123456789abcdef0123456789abcdef-trigger-keyword",
+			"namespace":   "0123456789abcdef0123456789abcdef",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "def456",
+			"status":      "uncertain",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+
+	// The namespace and successful operation count must be reported.
+	if !strings.Contains(out, "workspace secrets") {
+		t.Errorf("report missing workspace secrets check:\n%s", out)
+	}
+	if !strings.Contains(out, "01234567") {
+		t.Errorf("report missing namespace prefix:\n%s", out)
+	}
+	// The uncertain intent must surface as a warning, not silently ignored.
+	if !strings.Contains(out, "uncertain") {
+		t.Errorf("report missing uncertain intent warning:\n%s", out)
+	}
+	// No secret value may leak.
+	for _, secret := range []string{"abc123", "def456"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("report leaks fingerprint %q", secret)
+		}
+	}
+}
+
+func TestDoctorWarnsOnLegacyWorkspaceSecretMetadata(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+	// Legacy metadata: operations without a per-install namespace.
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Config["workspaceSecretOperations"] = map[string]any{
+		"mistral-review-github-app-id": map[string]any{
+			"envVar":      "GITHUB_APP_ID",
+			"secretName":  "mistral-review-github-app-id",
+			"kind":        "created",
+			"workspaceId": "ws-1",
+			"valueSha256": "abc123",
+			"at":          "2026-01-01T00:00:00Z",
+			"attempt":     1,
+		},
+	}
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+
+	report := runDoctorWithFixture(t, store)
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+
+	if !strings.Contains(out, "legacy") && !strings.Contains(out, "namespace") {
+		t.Errorf("report missing legacy metadata warning:\n%s", out)
+	}
+}

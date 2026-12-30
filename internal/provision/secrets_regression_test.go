@@ -492,3 +492,135 @@ func TestProvisionWorkspaceSecretsPostPatchGetFailureIsNotVerified(t *testing.T)
 		t.Errorf("matching read-back was not reconciled correctly: %+v", metadata)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// stepSecrets integration: the real step path (issue #12 wiring)
+// ---------------------------------------------------------------------------
+
+// setWorkspaceID persists a confirmed workspace ID and optional deployment
+// workspace ID into the harness state, simulating what the identity
+// workstream (issues #11/#13) records before the secrets step runs. It
+// updates both the persisted store and the engine's in-memory state.
+func setWorkspaceID(t *testing.T, h *secretsHarness, eng *Engine, workspaceID, deploymentWorkspaceID string) {
+	t.Helper()
+	st := eng.State()
+	st.WorkspaceID = workspaceID
+	st.Resources.DeploymentWorkspaceID = deploymentWorkspaceID
+	if err := h.store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runStepSecrets runs the REAL stepSecrets entrypoint through runStep, not
+// provisionWorkspaceSecrets directly: this proves the integration wiring.
+func runStepSecrets(t *testing.T, h *secretsHarness, eng *Engine) error {
+	t.Helper()
+	return eng.runStep(context.Background(), StepSecrets, eng.stepSecrets)
+}
+
+func TestStepSecretsRoutesToAutomaticProvisioningWhenWorkspaceIDConfirmed(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	eng := h.newEngine(t, defaultSecretsAnswers())
+	setWorkspaceID(t, h, eng, testWorkspaceID, testWorkspaceID)
+
+	if err := runStepSecrets(t, h, eng); err != nil {
+		t.Fatalf("stepSecrets: %v", err)
+	}
+
+	// The automatic path wrote namespaced secrets via PUT.
+	puts := h.fs.puts()
+	if len(puts) == 0 {
+		t.Fatal("expected automatic secret PUTs, got none — stepSecrets did not route to provisionWorkspaceSecrets")
+	}
+	for _, put := range puts {
+		if put.ws != testWorkspaceID {
+			t.Errorf("PUT workspace = %q, want %q", put.ws, testWorkspaceID)
+		}
+		prefix, err := mistralapi.WorkspaceSecretNamePrefix(testSecretNamespace)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(put.name, prefix) {
+			t.Errorf("PUT name %q does not use the per-install namespace prefix %q", put.name, prefix)
+		}
+	}
+	// The binding was applied and verified.
+	metadata := loadSecretsMetadataFromStore(t, h.store)
+	if metadata.Binding == nil || !metadata.Binding.Verified {
+		t.Errorf("expected a verified binding record, got %+v", metadata.Binding)
+	}
+	h.assertNoSecretLeaks(t, testSecretsPEM, "cs-secret", "wh-secret", testSecretsAPIKey)
+}
+
+func TestStepSecretsFallsBackToManualWhenWorkspaceIDEmpty(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	eng := h.newEngine(t, defaultSecretsAnswers())
+	// WorkspaceID deliberately left empty: legacy name-only install.
+
+	if err := runStepSecrets(t, h, eng); err != nil {
+		t.Fatalf("stepSecrets legacy fallback: %v", err)
+	}
+
+	// No automatic PUT may have been sent: the workspace is unverified.
+	if puts := h.fs.puts(); len(puts) != 0 {
+		t.Errorf("legacy fallback sent %d automatic PUTs; the workspace is unverified and must not be guessed", len(puts))
+	}
+	// The manual Studio flow was shown instead.
+	if len(h.ui.manuals) == 0 {
+		t.Error("expected the manual Studio fallback, got none")
+	}
+	for _, m := range h.ui.manuals {
+		if strings.Contains(m, testSecretsPEM) || strings.Contains(m, "cs-secret") || strings.Contains(m, "wh-secret") {
+			t.Error("manual instructions leaked a credential value")
+		}
+	}
+}
+
+func TestStepSecretsRefusesOnDeploymentWorkspaceMismatch(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	eng := h.newEngine(t, defaultSecretsAnswers())
+	// The worker was deployed into ws-other but the confirmed installation
+	// workspace is ws-1: a verifiable identity contradiction.
+	setWorkspaceID(t, h, eng, testWorkspaceID, "ws-other")
+
+	err := runStepSecrets(t, h, eng)
+	if err == nil {
+		t.Fatal("expected a refusal on deployment workspace mismatch")
+	}
+	if !strings.Contains(err.Error(), "different workspace") && !strings.Contains(err.Error(), "ws-other") {
+		t.Errorf("error does not explain the workspace mismatch: %v", err)
+	}
+	// No mutation was sent before the refusal.
+	assertNoSecretMutations(t, h)
+}
+
+func TestStepSecretsResumeSafeOnRerun(t *testing.T) {
+	h := newSecretsHarness(t, true)
+	eng := h.newEngine(t, defaultSecretsAnswers())
+	setWorkspaceID(t, h, eng, testWorkspaceID, testWorkspaceID)
+
+	if err := runStepSecrets(t, h, eng); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	firstPuts := len(h.fs.puts())
+	firstPatches := len(h.fs.patches())
+	if firstPuts == 0 {
+		t.Fatal("first run sent no PUTs")
+	}
+
+	// Simulate an update-style rerun: reset the step to pending.
+	h.resetSecretsStep(t)
+	eng2 := h.newEngine(t, defaultSecretsAnswers())
+	setWorkspaceID(t, h, eng2, testWorkspaceID, testWorkspaceID)
+
+	if err := runStepSecrets(t, h, eng2); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	// Resume must be safe: no duplicate PUTs, no duplicate PATCH.
+	if got := len(h.fs.puts()); got != firstPuts {
+		t.Errorf("resume sent duplicate PUTs: first %d, total %d", firstPuts, got)
+	}
+	if got := len(h.fs.patches()); got != firstPatches {
+		t.Errorf("resume sent duplicate PATCHes: first %d, total %d", firstPatches, got)
+	}
+}
