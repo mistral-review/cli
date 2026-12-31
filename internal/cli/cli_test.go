@@ -1276,14 +1276,18 @@ func waitForStepStatus(t *testing.T, home, id, want string) {
 }
 
 // blockingRunner blocks the first tool lookup until released, so a test can
-// abort the run while the engine is mid-step.
+// abort the run while the engine is mid-step. blocked is closed once the
+// first lookup is actually parked inside the barrier, letting the test prove
+// the engine was genuinely blocked — not merely marked in progress — when
+// the abort arrived.
 type blockingRunner struct {
 	release chan struct{}
+	blocked chan struct{}
 	once    sync.Once
 }
 
 func (r *blockingRunner) LookPath(file string) (string, error) {
-	r.once.Do(func() { <-r.release })
+	r.once.Do(func() { close(r.blocked); <-r.release })
 	return "", fmt.Errorf("not found")
 }
 func (r *blockingRunner) Output(name string, args ...string) (string, error) {
@@ -1400,7 +1404,7 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 	useReleasedCLIVersion(t)
 	oldRunner, oldBrowser := newRunner, openBrowserFunc
 	t.Cleanup(func() { newRunner, openBrowserFunc = oldRunner, oldBrowser })
-	runner := &blockingRunner{release: make(chan struct{})}
+	runner := &blockingRunner{release: make(chan struct{}), blocked: make(chan struct{})}
 	newRunner = func() preflight.Runner { return runner }
 	openBrowserFunc = visitingOpenFunc(t)
 	assistantCh := captureAssistant(t, time.Hour, time.Hour)
@@ -1429,8 +1433,14 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 	}
 	waitForAssistantURL(t, stdout)
 
-	// The engine is blocked inside the preflight step.
+	// The engine is blocked inside the preflight step: the step is marked in
+	// progress AND the first tool lookup is actually parked in the barrier.
 	waitForStepStatus(t, home, provision.StepPreflight, state.StatusInProgress)
+	select {
+	case <-runner.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("engine never entered the runner barrier")
+	}
 
 	// The browser aborts the run from the assistant page (idle abort: no
 	// prompt is pending, empty identifier).
@@ -1459,6 +1469,29 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 		}
 	}
 
+	// The engine unwound as interrupted, not as an ordinary failure: the step
+	// stays pending (resumable) because no remote call was reached.
+	store := state.NewStore(home)
+	st, err := store.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if rec := st.Steps[provision.StepPreflight]; rec == nil || rec.Status != state.StatusPending {
+		t.Errorf("preflight record = %+v, want pending (interrupted before any remote call)", rec)
+	}
+
+	// No remote mutation: the abort landed in the read-only preflight, so no
+	// fake service may have received a mutating call.
+	for _, key := range []string{
+		"conversions", "webhooks", "triggers", "secret.put",
+		"hookconfig.PATCH", "hookconfig.PUT", "hookconfig.POST",
+		"deployment.PATCH", "deployment.POST", "deployment.PUT", "deployment.DELETE",
+	} {
+		if got := services.count(key); got != 0 {
+			t.Errorf("remote mutation %s: %d calls, want zero", key, got)
+		}
+	}
+
 	// Dismiss via Close: the process exits non-zero.
 	resp, err = http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
 	if err != nil {
@@ -1475,6 +1508,9 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "Update stopped") {
 		t.Error("stderr missing the update-stopped report")
+	}
+	if !strings.Contains(stderr.String(), "Rerun `mistral-review update --release-version 0.1.1`") {
+		t.Error("stderr missing the update resume command")
 	}
 }
 

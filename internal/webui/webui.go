@@ -292,6 +292,10 @@ func (s *Server) SetOpenFunc(f func(url string) error) {
 
 // SetAbortFunc installs the abort handler called by the "Abort setup" button.
 // It typically cancels the setup context: the current step stays resumable.
+// The handler is invoked synchronously, BEFORE the acknowledgement is
+// written, so a client that has received the 200 already observes the
+// cancelled context; it must therefore be non-blocking (a context cancel
+// function qualifies).
 func (s *Server) SetAbortFunc(f func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1102,14 +1106,19 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "no abort handler installed")
 		return
 	}
-	// Write and flush the confirmation BEFORE invoking the handler: the
-	// cancellation can unwind the engine and exit the process immediately,
-	// and an unflushed response would be lost.
+	// Invoke the handler BEFORE writing the confirmation: the cancellation
+	// must be ordered before the acknowledgement, so that any client action
+	// triggered by the 200 (a blocked step released on the strength of the
+	// response, a page navigated away) observes an already-cancelled context
+	// and the engine unwinds as interrupted rather than as an ordinary
+	// failure. The handler is a context cancel function — non-blocking, and
+	// the engine unwinds in its own goroutine — so this cannot deadlock the
+	// response; the confirmation is still written and flushed right after.
+	f()
 	fmt.Fprintln(w, "abort requested; the current step will stop and stay resumable. You can close this page.")
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
 	}
-	go f()
 }
 
 // handleClose implements the "Close the assistant" button of the final

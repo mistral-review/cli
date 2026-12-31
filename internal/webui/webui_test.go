@@ -2164,30 +2164,69 @@ func TestCloseResponseCompleteBeforeShutdown(t *testing.T) {
 	waitClosedWithin(t, s, 3*time.Second)
 }
 
-// TestAbortResponseFlushedBeforeHandlerRuns proves the abort confirmation is
-// written and flushed BEFORE the abort handler is invoked: the handler
-// cancels the run context, which can unwind the engine and exit the process
-// immediately.
-func TestAbortResponseFlushedBeforeHandlerRuns(t *testing.T) {
+// TestAbortCancellationOrderedBeforeAcknowledgement proves the abort handler
+// is invoked synchronously BEFORE the confirmation is written: cancellation
+// must be ordered before the acknowledgement, so a client that has received
+// the 200 already observes the cancelled context (a blocked step released on
+// the strength of the response unwinds as interrupted, not as an ordinary
+// failure). The acknowledgement itself is still delivered complete.
+func TestAbortCancellationOrderedBeforeAcknowledgement(t *testing.T) {
 	s := newTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	ran := make(chan struct{})
-	s.SetAbortFunc(func() { close(ran) })
+	release := make(chan struct{})
+	s.SetAbortFunc(func() {
+		cancel()
+		close(ran)
+		<-release
+	})
 
-	resp, err := freshClient().PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
-	if err != nil {
-		t.Fatalf("abort: %v", err)
+	// Park the abort handler: while it is still running, no response byte may
+	// reach the client — the handler is invoked before the confirmation is
+	// written, not in a detached goroutine after it.
+	type result struct {
+		resp *http.Response
+		err  error
 	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("abort status = %d, want 200", resp.StatusCode)
-	}
-	if !strings.Contains(string(body), "abort requested") {
-		t.Errorf("abort response = %q", body)
-	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := freshClient().PostForm(s.URL()+"/api/abort", url.Values{"token": {s.Token()}})
+		resCh <- result{resp, err}
+	}()
 	select {
 	case <-ran:
 	case <-time.After(2 * time.Second):
 		t.Fatal("abort handler never ran")
+	}
+	select {
+	case r := <-resCh:
+		t.Fatalf("response observable while the abort handler was still running: %v", r.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+
+	// Once the handler returns, the acknowledgement arrives complete.
+	var r result
+	select {
+	case r = <-resCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acknowledgement never arrived after the abort handler returned")
+	}
+	if r.err != nil {
+		t.Fatalf("abort: %v", r.err)
+	}
+	body, _ := io.ReadAll(r.resp.Body)
+	r.resp.Body.Close()
+	if r.resp.StatusCode != http.StatusOK {
+		t.Fatalf("abort status = %d, want 200", r.resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "abort requested") {
+		t.Errorf("abort response = %q", body)
+	}
+	// The client received the acknowledgement only after the handler ran: the
+	// cancelled context is already observable at this point.
+	if ctx.Err() == nil {
+		t.Error("acknowledgement received before the cancellation took effect")
 	}
 }

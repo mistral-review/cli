@@ -339,6 +339,14 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 		e.log("step %s: already done, skipping", id)
 		return nil
 	}
+	// A cancellation that landed between steps is observed here, before any
+	// new work starts: no attempt is marked, no remote call is made, the
+	// step keeps its previous record, and the returned error wraps ctx.Err()
+	// so callers classify the run as interrupted rather than failed.
+	if err := ctx.Err(); err != nil {
+		e.log("step %s: interrupted before starting", id)
+		return fmt.Errorf("step %s interrupted before starting: %w", id, err)
+	}
 	if e.prev == nil {
 		e.prev = map[string]prevAttempt{}
 	}
