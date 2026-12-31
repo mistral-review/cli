@@ -12,7 +12,8 @@ body:
         https://github.com/mistral-review/cli/security/advisories/new.
         Never include credentials, tokens, personal data, or other sensitive
         information in this public issue. Remove secrets from descriptions and
-        logs, and never paste ~/.mistral-review/credentials.json.
+        logs, and never paste credential store contents (OS keychain entries,
+        vault-credentials.json, or legacy ~/.mistral-review/credentials.json).
   - type: textarea
     id: description
     attributes:

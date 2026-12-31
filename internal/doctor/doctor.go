@@ -6,6 +6,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
+	"github.com/mistral-review/cli/internal/vault"
 )
 
 // Status is one diagnostic result.
@@ -56,11 +58,14 @@ func (r *Report) OK() bool {
 
 // Deps groups the doctor dependencies.
 type Deps struct {
-	Store   *state.Store
-	Runner  preflight.Runner
-	GitHub  *github.Client
-	Mistral *mistralapi.Client
-	Now     func() time.Time
+	Store *state.Store
+	// Credentials is the installation-scoped credential store. When nil,
+	// doctor falls back to reading the legacy credentials.json file.
+	Credentials *state.CredentialStore
+	Runner      preflight.Runner
+	GitHub      *github.Client
+	Mistral     *mistralapi.Client
+	Now         func() time.Time
 }
 
 // Run performs every read-only check and returns the report. Secret values
@@ -82,18 +87,105 @@ func Run(ctx context.Context, deps Deps) *Report {
 	}
 	add("local state", StatusOK, "state file present (format v"+fmt.Sprint(st.FormatVersion)+")", "")
 
-	creds, err := deps.Store.LoadCredentials()
-	if err != nil {
-		add("credentials", StatusFail, "credentials file unreadable", "rerun setup to recreate the GitHub App credentials")
+	// --- Credentials (vault backend health, no secret values) ---------------
+	var creds *state.Credentials
+	if deps.Credentials != nil {
+		meta, metaErr := deps.Credentials.ReadCredentialMetadata()
+		switch {
+		case metaErr != nil:
+			add("credentials", StatusFail, "credential metadata unreadable: "+firstLine(metaErr.Error()), "rerun setup to recreate the GitHub App credentials")
+		case meta.Backend == "":
+			if meta.LegacyPresent {
+				add("credentials", StatusWarn, "legacy credentials.json present but not yet migrated to a vault backend", "rerun `mistral-review setup` to migrate credentials into the vault")
+			} else if meta.InstallationID != "" {
+				// Installation ID exists but no backend recorded — interrupted
+				// setup. Vault entries may exist under this ID.
+				add("credentials", StatusFail, fmt.Sprintf("interrupted setup: installation ID %s is recorded but no credential backend — vault entries may be orphaned", meta.InstallationID), "rerun `mistral-review setup` to complete credential storage, or run `mistral-review uninstall` to clean up")
+			} else {
+				add("credentials", StatusFail, "no credentials configured — setup has not created a GitHub App yet", "run `mistral-review setup` to create the GitHub App and store its credentials")
+			}
+		default:
+			// P2: Check state directory mismatch BEFORE probing the vault.
+			// A moved installation must be reported as a mismatch on the
+			// credentials line, not as healthy.
+			mismatchErr := deps.Credentials.CheckStateDirectoryMismatch()
+			if mismatchErr != nil {
+				var mismatch *state.StateDirectoryMismatchError
+				if errors.As(mismatchErr, &mismatch) {
+					add("credentials", StatusFail, fmt.Sprintf("state directory mismatch: recorded for %q but current directory resolves to %q — the installation may have been moved or copied", mismatch.RecordedDir, mismatch.CurrentDir), "restore the original --home path, or if this is a legitimate move, rerun with --adopt-state-dir")
+				} else {
+					add("credentials", StatusFail, "cannot verify state directory identity: "+firstLine(mismatchErr.Error()), "resolve the state directory issue and rerun doctor")
+				}
+			} else {
+				// Use ProbeCredentials for full failure-mode distinction.
+				status := deps.Credentials.ProbeCredentials()
+				switch {
+				case status.Error != nil && status.NotFound:
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q is reachable but credential entries are missing for installation %s", meta.Backend, meta.InstallationID), "rerun setup to recreate the GitHub App credentials")
+				case status.Error != nil && errors.Is(status.Error, vault.ErrLocked):
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q is LOCKED: %s", meta.Backend, firstLine(status.Error.Error())), "unlock the keyring (macOS: Keychain Access; Linux: gnome-keyring-daemon) and rerun doctor")
+				case status.Error != nil && errors.Is(status.Error, vault.ErrUnavailable):
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q is UNAVAILABLE: %s", meta.Backend, firstLine(status.Error.Error())), "restore backend access or explicitly select --credentials-backend file")
+				case status.Error != nil && errors.Is(status.Error, vault.ErrPermissionDenied):
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q DENIED permission: %s", meta.Backend, firstLine(status.Error.Error())), "check OS keychain/credential-manager permissions")
+				case status.Error != nil && errors.Is(status.Error, vault.ErrCorrupted):
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q has CORRUPTED entries: %s", meta.Backend, firstLine(status.Error.Error())), "rerun setup to recreate the GitHub App credentials; do not reuse corrupted entries")
+				case status.Error != nil:
+					add("credentials", StatusFail, fmt.Sprintf("vault backend %q error: %s", meta.Backend, firstLine(status.Error.Error())), "resolve the backend issue and rerun doctor")
+				case status.Present:
+					// For the file backend, also verify file permissions.
+					if meta.Backend == "file" {
+						vaultPath := filepath.Join(deps.Store.Dir(), state.VaultFile)
+						if permErr := state.CheckFilePermissions(vaultPath); permErr != nil {
+							add("credentials", StatusWarn, fmt.Sprintf("vault file %s permissions are not user-only: %s", vaultPath, firstLine(permErr.Error())), "restore user-only permissions (0600 / user-only DACL) on "+vaultPath)
+						} else {
+							detail := fmt.Sprintf("vault backend %q healthy; credentials present for installation %s, user-only file permissions (values not displayed)", meta.Backend, meta.InstallationID)
+							if meta.MigratedAt != "" {
+								detail += "; migrated from legacy credentials.json at " + meta.MigratedAt
+							}
+							add("credentials", StatusOK, detail, "")
+						}
+					} else {
+						detail := fmt.Sprintf("vault backend %q healthy; credentials present for installation %s (values not displayed)", meta.Backend, meta.InstallationID)
+						if meta.MigratedAt != "" {
+							detail += "; migrated from legacy credentials.json at " + meta.MigratedAt
+						}
+						add("credentials", StatusOK, detail, "")
+					}
+					if meta.LegacyPresent {
+						add("credentials", StatusWarn, "legacy credentials.json still present (migration may be incomplete)", "verify the vault contents, then remove the legacy file manually")
+					}
+				}
+			} // end else (no mismatch)
+		}
+		// Load credentials for the GitHub JWT checks below.
+		if loaded, loadErr := deps.Credentials.LoadCredentials(); loadErr == nil {
+			creds = loaded
+		}
 	} else {
-		credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
-		permErr := state.CheckFilePermissions(credPath)
-		if creds.GitHubAppID == 0 || creds.PEM == "" || creds.WebhookSecret == "" {
-			add("credentials", StatusFail, "credentials file is missing required fields", "rerun the github_app step")
-		} else if permErr != nil {
-			add("credentials", StatusWarn, "credentials file permissions are not user-only: "+firstLine(permErr.Error()), "restore user-only permissions on "+credPath)
+		// Legacy path: read credentials.json directly.
+		loaded, err := deps.Store.LoadCredentials()
+		if err != nil {
+			// Distinguish "no credentials ever created" (fresh install or
+			// incomplete setup) from "existing file is unreadable" (corrupt
+			// or permission-denied). The recovery guidance differs.
+			credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
+			if _, statErr := os.Stat(credPath); os.IsNotExist(statErr) {
+				add("credentials", StatusFail, "no credentials found — setup has not created a GitHub App yet", "run `mistral-review setup` to create the GitHub App and store its credentials")
+			} else {
+				add("credentials", StatusFail, "existing credentials file is unreadable: "+firstLine(err.Error()), "fix the file permissions or remove the corrupted file, then rerun `mistral-review setup`")
+			}
 		} else {
-			add("credentials", StatusOK, "credentials present, user-only permissions (values not displayed)", "")
+			creds = loaded
+			credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
+			permErr := state.CheckFilePermissions(credPath)
+			if creds.GitHubAppID == 0 || creds.PEM == "" || creds.WebhookSecret == "" {
+				add("credentials", StatusFail, "credentials file is missing required fields", "rerun the github_app step")
+			} else if permErr != nil {
+				add("credentials", StatusWarn, "credentials file permissions are not user-only: "+firstLine(permErr.Error()), "restore user-only permissions on "+credPath)
+			} else {
+				add("credentials", StatusOK, "credentials present in legacy credentials.json, user-only permissions (values not displayed)", "rerun `mistral-review setup` to migrate credentials into a vault backend")
+			}
 		}
 	}
 

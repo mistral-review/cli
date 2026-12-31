@@ -121,14 +121,83 @@ assistant.
 
 ## Credential handling
 
-- GitHub App credentials (PEM, client secret and webhook secret) live only in
-  the selected state directory's `credentials.json` (default
-  `~/.mistral-review/credentials.json`), with user-only permissions (0600 and
-  directory 0700, or the equivalent user-only ACL on Windows).
+- GitHub App credentials (PEM, client secret and webhook secret) are stored
+  through an injectable credential-store interface (`internal/vault`), scoped
+  to a random nonsecret installation identifier (crypto/rand, 16 hex
+  characters) generated once and persisted in `state.json`, bound to the
+  canonical state directory. Vault entries use the key format
+  `mistral-review/<installation-id>/<field>`, so two installations never
+  overwrite each other's entries.
+- **Secret values** (PEM, client secret, webhook secret) live exclusively in
+  the configured vault backend. **Non-secret metadata** (backend name,
+  installation ID, migration timestamp, GitHub App ID, App slug, client ID)
+  lives in `state.json`.
+- **Backends**:
+  - **Native OS vault** (`KeyringStore` via zalando/go-keyring v0.2.9):
+    macOS Keychain, Windows Credential Manager/DPAPI, Linux Secret Service
+    (D-Bus; GNOME Keyring/KWallet compatible). The `auto` selection probes
+    the native vault with a real canary Set/Get/Delete cycle using a unique
+    random key. When usable, the native vault is selected. When NOT usable,
+    `auto` **fails with actionable guidance** — it never silently selects
+    plaintext.
+  - `file`: the explicit restricted-file fallback — `vault-credentials.json`
+    in the state directory with user-only permissions (0600 file, 0700
+    directory on Unix; protected user-only DACL on Windows via
+    `internal/securefs`). Selected explicitly via `--credentials-backend
+    file` or `MISTRAL_REVIEW_CREDENTIALS_BACKEND=file` for headless/CI
+    environments. Every write validates the directory BEFORE any secret
+    bytes touch disk.
+  - `mock`: in-memory, for tests only. Never used in production.
+- **Size limits**: Windows Credential Manager limits passwords to 2560
+  bytes; macOS Keychain limits service+username+password to ~3000 bytes
+  combined. A 2048-bit RSA PEM (~1675 bytes) fits all backends. Larger
+  values fail safely with explicit guidance — they are never truncated or
+  split across entries.
+- **Native OS vault round-trip validation has NOT been executed** in this
+  build's verification environment. The backends are implemented against the
+  go-keyring API contract and tested with mock/file backends. Real
+  macOS/Windows/Linux vault validation remains a release check; see
+  [limits.md](limits.md).
+- **Platform access models and limitations**:
+  - **macOS**: go-keyring invokes `/usr/bin/security` as a subprocess,
+    passing the secret via stdin (never as a command-line argument, so it
+    does not appear in process listings). The first access may trigger a
+    macOS keychain authorization prompt; subsequent accesses depend on the
+    keychain's ACL for the creating application. Over SSH without a window
+    server session, `security` may fail with "User interaction is required"
+    (classified as locked) — use the explicit file backend in that case.
+  - **Windows**: go-keyring uses the Credential Manager API (CredWrite/
+    CredRead/CredDelete) with DPAPI protection at the OS level. Generic
+    credentials are limited to 2560 bytes per value.
+  - **Linux**: go-keyring uses the Secret Service D-Bus API. On headless
+    machines or over SSH without a D-Bus session bus, the call fails with
+    "Cannot autolaunch D-Bus" (classified as unavailable). When a keyring
+    daemon is running but locked, an unlock prompt may appear on the
+    session's display — over SSH this prompt is not visible and the call
+    may block until dismissed or timed out by the desktop environment.
+    For SSH/headless/CI, explicitly select `--credentials-backend file`.
+- **No silent plaintext fallback**: when the configured backend fails
+  (locked, unavailable, permission denied, corrupted), the error is returned
+  to the caller. The CLI never transparently writes credentials.json as a
+  fallback. A backend recorded in `state.json` from a previous run always
+  wins over the flag — there is no hidden downgrade after a previously
+  successful vault write.
+- **Legacy migration**: on upgrade, an existing `credentials.json` is
+  migrated safely: (1) the legacy file is parsed and validated (required
+  fields present, App identity consistent with `state.json`); (2) every
+  secret is written to the vault; (3) every secret is read back and verified
+  byte-for-byte; (4) non-secret metadata is persisted in `state.json`;
+  (5) ONLY THEN is the legacy file removed. Any failure before step 5
+  preserves the legacy file, making the migration resumable. The migration
+  refuses to overwrite existing vault entries that differ from the legacy
+  values. Ordinary deletion cannot guarantee erasure of old filesystem
+  backups or snapshots — after migration, old backups may still contain the
+  plaintext credentials and should be rotated or destroyed per your backup
+  policy.
 - `MISTRAL_API_KEY` is read from the environment at call time. If the CLI
   prompts for it, the value is held only in the process environment and cleared
   on exit; an exported key is not cleared by the CLI. It is not intentionally
-  persisted in state, credentials, logs or the deployed environment.
+  persisted in state, credentials, vault, logs or the deployed environment.
 - The store directory is created user-only on first use. A pre-existing custom
   `--home` directory is used only if it is already user-only; the CLI refuses
   to replace permissions or ACLs on a shared/third-party directory. Empty

@@ -638,7 +638,12 @@ export class FakeStack {
       TMP: this.tmp,
       TEMP: this.tmp,
       NO_COLOR: '1',
-      MISTRAL_REVIEW_E2E_CONTROL: this.controlPath
+      MISTRAL_REVIEW_E2E_CONTROL: this.controlPath,
+      // E2E tests run headless in CI without a native OS vault. Explicitly
+      // opt into the restricted-file backend — the product correctly refuses
+      // "auto" when no native vault is available, and tests must select the
+      // intended backend rather than failing during setup.
+      MISTRAL_REVIEW_CREDENTIALS_BACKEND: 'file'
     };
     if (apiKey !== null) env.MISTRAL_API_KEY = apiKey;
     if (this.runtime.goos === 'windows') {
@@ -650,7 +655,13 @@ export class FakeStack {
   }
 
   sensitiveValues() {
-    return [FAKE.mistralKey, FAKE.clientSecret, FAKE.webhookSecret, this.pem];
+    const raw = [FAKE.mistralKey, FAKE.clientSecret, FAKE.webhookSecret, this.pem];
+    // Also include JSON-escaped forms: when a secret is persisted inside a
+    // JSON file (state.json, vault-credentials.json), newlines and quotes
+    // are escaped (e.g. PEM newlines become literal backslash-n). Without
+    // the escaped forms, a PEM leaked into state.json would be undetected.
+    const escaped = raw.map((v) => JSON.stringify(v).slice(1, -1));
+    return [...raw, ...escaped];
   }
 
   async close() {

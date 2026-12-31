@@ -180,9 +180,11 @@ preflight -> config -> release -> github_app -> deploy -> secrets
 Every step is persisted in the selected state directory's `state.json`
 (default `~/.mistral-review/state.json`, mode 0600). Rerunning `setup` skips
 completed steps and does not intentionally recreate a resource whose
-identifier is already recorded. Credentials live in `credentials.json` in the
-same protected directory and are never copied into the release directory,
-displayed or committed.
+identifier is already recorded. Credentials live in the OS credential vault
+(macOS Keychain, Windows Credential Manager, Linux Secret Service) scoped to
+a random per-installation ID, or in `vault-credentials.json` in the same
+protected directory when the explicit file backend is selected. They are
+never copied into the release directory, displayed or committed.
 
 ## Web assistant experience
 
@@ -494,8 +496,8 @@ runs light preflight, release fetch/verification, deploy on the same target,
 secrets re-application and verification. `--from-disk` remains the default and
 is experimental in the external Mistral CLI; the manual pushed-commit fallback
 in the deploy step is unchanged. Update does not recreate the GitHub App,
-webhook, trigger or installation and does not intentionally touch
-`credentials.json`.
+webhook, trigger or installation and does not intentionally touch the
+credential vault entries or `vault-credentials.json`.
 
 ```bash
 # CLI v0.2.0+: discover the newest compatible stable worker; terminal (default)

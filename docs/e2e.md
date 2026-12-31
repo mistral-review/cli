@@ -117,8 +117,10 @@ credentials; no real product endpoint or credential is involved.
   are real. No JavaScript is used.
 - Failure output is redacted. Tests scan CLI output, browser HTML, non-secret
   `state.json`, downloaded/extracted worker files and deployment bindings for
-  the generated values. `credentials.json` is checked separately for exact
-  fake values and user-only permissions. Authorization headers are retained
+  the generated values (including JSON-escaped forms). `vault-credentials.json`
+  is checked separately for exact fake values, exact installation-scoped key
+  set, and user-only permissions. The legacy `credentials.json` must be absent.
+  Authorization headers are retained
   only in memory to prove the provisioning key is sent only to fake Mistral.
 
 There are **no production build tags, test endpoints, credential bypasses or

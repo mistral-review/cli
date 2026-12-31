@@ -3,9 +3,13 @@ package cli
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/mistral-review/cli/internal/state"
+	"github.com/mistral-review/cli/internal/vault"
 )
 
 // openerGuard records every URL the process-wide default opener is asked to
@@ -41,6 +45,20 @@ var guard = &openerGuard{}
 // the opener would open real browser tabs on the developer machine.
 func TestMain(m *testing.M) {
 	openBrowserFunc = func() func(string) error { return guard.open }
+	// Inject the file vault backend for all CLI tests: the real keyring probe
+	// would access the developer's OS keychain, which tests must never do.
+	// FileStore persists to disk within the test's temp directory, so
+	// credentials survive across setup/update runs within a single test.
+	// Tests that need a specific backend behavior override newVaultBackend
+	// themselves and restore it via t.Cleanup.
+	newVaultBackend = func(name, stateDir string, st *state.State) (vault.Store, error) {
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
+	}
+	// Also seam the read-only backend factory (used by doctor/uninstall) so
+	// those paths never touch the real OS keychain either.
+	newVaultBackendReadOnly = func(name, stateDir string) vault.Store {
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile))
+	}
 	os.Exit(m.Run())
 }
 

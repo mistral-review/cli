@@ -202,7 +202,7 @@
   <div class="command"><pre><code>mistral-review uninstall</code></pre></div>
   <ul class="ticks">
     <li>Credential cleanup: the temporary provisioning key can be revoked in the Mistral console — runtime does not depend on it. Later management commands may need a new key.</li>
-    <li>Local state lives in <code>~/.mistral-review</code> (<code>credentials.json</code>, mode 0600).</li>
+    <li>Local state lives in <code>~/.mistral-review</code>. Credentials are stored in the OS credential vault (macOS Keychain, Windows Credential Manager, Linux Secret Service) by default, or in <code>vault-credentials.json</code> (mode 0600) with the explicit file backend.</li>
   </ul>
 </section>
 {{end}}

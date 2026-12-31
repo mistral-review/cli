@@ -519,8 +519,13 @@ func TestSetupEndToEnd(t *testing.T) {
 	}
 
 	// Credentials on disk with user-only permissions; no secret in state.json or outputs.
-	if err := state.CheckFilePermissions(filepath.Join(home, state.CredentialsFile)); err != nil {
-		t.Errorf("credentials permissions: %v", err)
+	// Credentials live in the vault backend file (vault-credentials.json), not
+	// the legacy credentials.json.
+	if err := state.CheckFilePermissions(filepath.Join(home, state.VaultFile)); err != nil {
+		t.Errorf("vault credentials permissions: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, state.CredentialsFile)); !os.IsNotExist(err) {
+		t.Errorf("legacy credentials.json should not exist after vault-backed setup")
 	}
 	stateData, _ := os.ReadFile(filepath.Join(home, state.StateFile))
 	allOutput := stdout.String() + stderr.String() + string(stateData)

@@ -7,10 +7,6 @@ export function readState(home) {
   return JSON.parse(fs.readFileSync(path.join(home, 'state.json'), 'utf8'));
 }
 
-export function readCredentials(home) {
-  return JSON.parse(fs.readFileSync(path.join(home, 'credentials.json'), 'utf8'));
-}
-
 export function assertFinalReport(output, finalText = '', stack) {
   const combined = `${output}\n${finalText}`;
   assertNoSensitiveText(combined, stack, 'final report');
@@ -75,8 +71,9 @@ export function deriveExpectedSecrets(stack, home) {
   if (typeof namespace !== 'string' || !/^[0-9a-f]{32}$/.test(namespace)) {
     throw new Error(`state.json config.workspaceSecretNamespace is missing or malformed (expected 32 lowercase hex): ${JSON.stringify(namespace)}`);
   }
-  const credentials = readCredentials(home);
-  const slug = credentials.githubAppSlug || resources.githubAppSlug;
+  // GitHub App slug is non-secret metadata in state.json resources, not in
+  // the vault file (which only stores secret values).
+  const slug = resources.githubAppSlug;
   // Exact mirror of desiredWorkspaceSecretsInNamespace: when no bot login is
   // recorded, BOTH bot login and keyword are derived from the app slug.
   let botLogin = resources.botLogin || '';
@@ -112,7 +109,8 @@ export function deriveExpectedSecrets(stack, home) {
   add('GITHUB_APP_BOT_LOGIN', botLogin, WORKER_DEFAULTS.botLogin);
   const envVars = ['GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY', ...[...env.keys()].sort()];
   const nameFor = (envVar) => `mistral-review-${namespace}-${envVar.toLowerCase().replaceAll('_', '-')}`;
-  const appId = credentials.githubAppId || resources.githubAppId;
+  // GitHub App ID is non-secret metadata in state.json resources.
+  const appId = resources.githubAppId;
   const valueFor = (envVar) => {
     if (envVar === 'GITHUB_APP_ID') return String(appId);
     if (envVar === 'GITHUB_APP_PRIVATE_KEY') return stack.pem;
@@ -357,19 +355,84 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
   const stateText = fs.readFileSync(statePath, 'utf8');
   assertNoSensitiveText(stateText, stack, 'state.json');
   for (const html of browserHTML) assertNoSensitiveText(html, stack, 'browser HTML');
-  const credentialsPath = path.join(home, 'credentials.json');
-  const credentials = readCredentials(home);
-  if (credentials.clientSecret !== FAKE.clientSecret || credentials.webhookSecret !== FAKE.webhookSecret || credentials.pem !== stack.pem) {
-    throw new Error('credentials store does not contain exactly the generated fake GitHub credentials');
+  // Credentials live in vault-credentials.json (file backend) as a flat
+  // map of installation-scoped keys to secret values. The legacy
+  // credentials.json must NOT exist.
+  const legacyPath = path.join(home, 'credentials.json');
+  if (fs.existsSync(legacyPath)) {
+    throw new Error('legacy credentials.json must not exist after vault-backed setup');
   }
+  const vaultPath = path.join(home, 'vault-credentials.json');
+  const vaultRaw = fs.readFileSync(vaultPath, 'utf8');
+  const vault = JSON.parse(vaultRaw);
+  // Assert the EXACT expected key set: exactly 3 entries, all sharing one
+  // installation scope prefix, with the expected field suffixes. An extra
+  // copy of a secret under another key must not be hideable.
+  const vaultKeys = Object.keys(vault);
+  if (vaultKeys.length !== 3) {
+    throw new Error(`vault must have exactly 3 entries, got ${vaultKeys.length}: ${vaultKeys.join(', ')}`);
+  }
+  const prefixes = new Set(vaultKeys.map((k) => k.split('/').slice(0, 2).join('/')));
+  if (prefixes.size !== 1) {
+    throw new Error(`vault entries must share one installation scope, got: ${[...prefixes].join(', ')}`);
+  }
+  const prefix = [...prefixes][0];
+  // The vault scope prefix must match the installation ID recorded in
+  // state.json — this catches a mismatched or copied state directory where
+  // the vault entries belong to a different installation.
+  const stateForScope = readState(home);
+  const recordedInstallationId = stateForScope.config?.credentialsInstallationId;
+  if (recordedInstallationId && prefix !== `mistral-review/${recordedInstallationId}`) {
+    throw new Error(`vault scope prefix ${prefix} does not match state.json installation ID ${recordedInstallationId}`);
+  }
+  const expectedKeys = new Set([
+    `${prefix}/github-app-pem`,
+    `${prefix}/github-app-client-secret`,
+    `${prefix}/github-app-webhook-secret`,
+  ]);
+  for (const k of vaultKeys) {
+    if (!expectedKeys.has(k)) throw new Error(`unexpected vault key: ${k}`);
+  }
+  // Assert exact fake values for each expected key.
+  if (vault[`${prefix}/github-app-client-secret`] !== FAKE.clientSecret ||
+      vault[`${prefix}/github-app-webhook-secret`] !== FAKE.webhookSecret ||
+      vault[`${prefix}/github-app-pem`] !== stack.pem) {
+    throw new Error('vault does not contain exactly the generated fake GitHub credentials');
+  }
+  // Scan a SANITIZED representation of the vault for every OTHER sensitive
+  // value (especially FAKE.mistralKey, which must never be persisted). The
+  // three expected GitHub App secret values are replaced with a placeholder
+  // before scanning; any other sensitive value leaks are caught here.
+  // Both raw AND JSON-escaped forms are redacted: the vault file is JSON,
+  // so the PEM's newlines appear as literal backslash-n in the raw text.
+  const escapeJson = (v) => JSON.stringify(v).slice(1, -1);
+  let sanitizedVault = vaultRaw;
+  for (const [raw, label] of [[FAKE.clientSecret, 'CLIENT-SECRET'], [FAKE.webhookSecret, 'WEBHOOK-SECRET'], [stack.pem, 'PEM']]) {
+    sanitizedVault = sanitizedVault.split(raw).join(`[REDACTED-${label}]`);
+    sanitizedVault = sanitizedVault.split(escapeJson(raw)).join(`[REDACTED-${label}-ESCAPED]`);
+  }
+  assertNoSensitiveText(sanitizedVault, stack, 'vault-credentials.json (sanitized)');
   if (stack.runtime.goos !== 'windows') {
-    for (const [filename, mode] of [[credentialsPath, 0o600], [statePath, 0o600], [home, 0o700]]) {
+    for (const [filename, mode] of [[vaultPath, 0o600], [statePath, 0o600], [home, 0o700]]) {
       const actual = fs.statSync(filename).mode & 0o777;
       if (actual !== mode) throw new Error(`unexpected permissions on ${path.basename(filename)}: ${actual.toString(8)}`);
     }
   }
+  // Guard: ensure all path variables used in the scan are defined strings.
+  // An undefined path would cause a ReferenceError deep in the suite; fail
+  // fast here with a clear message instead.
+  for (const [name, value] of [['vaultPath', vaultPath], ['statePath', statePath], ['legacyPath', legacyPath], ['home', home]]) {
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new Error(`assertLocalSecurity: ${name} is undefined or empty — fix the helper before running the full suite`);
+    }
+  }
   for (const filename of filesBelow(home)) {
-    if (filename === credentialsPath) continue;
+    // The vault file is scanned above in sanitized form (expected secret
+    // values replaced, everything else checked). Skip the raw file here to
+    // avoid double-scanning; the sanitized scan is strictly stronger.
+    // The legacy credentials.json is NOT skipped: it must not exist (checked
+    // above), and if it somehow does, its contents are scanned raw.
+    if (filename === vaultPath) continue;
     // The state file was checked above; this also covers downloaded and
     // extracted worker archives and any accidental additional persistence.
     assertNoSensitiveText(fs.readFileSync(filename), stack, `persisted file ${path.relative(home, filename)}`);

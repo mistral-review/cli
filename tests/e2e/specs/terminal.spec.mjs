@@ -67,13 +67,13 @@ test('terminal clean setup, resume, update and read-only doctor preserve resourc
     assertAutomaticSecretProvisioning(stack, stack.home);
 
     const stateBefore = fs.readFileSync(path.join(stack.home, 'state.json'));
-    const credentialsBefore = fs.readFileSync(path.join(stack.home, 'credentials.json'));
+    const credentialsBefore = fs.readFileSync(path.join(stack.home, 'vault-credentials.json'));
     const doctorMark = stack.requests.length;
     doctor = await runTerminalDoctor(stack);
     expect(doctor.exit.code).toBe(0);
     assertNoRemoteMutations(stack, doctorMark);
     expect(fs.readFileSync(path.join(stack.home, 'state.json'))).toEqual(stateBefore);
-    expect(fs.readFileSync(path.join(stack.home, 'credentials.json'))).toEqual(credentialsBefore);
+    expect(fs.readFileSync(path.join(stack.home, 'vault-credentials.json'))).toEqual(credentialsBefore);
     assertLocalSecurity(stack, stack.home, setup.output + resume.output + update.output + doctor.output);
   } finally {
     for (const session of [setup?.session, resume?.session, update?.session, doctor?.session]) if (session) await session.stop();
@@ -91,14 +91,14 @@ test('missing or invalid key, rejected target and invalid terminal input stop be
         expect(result.exit.code).not.toBe(0);
         expect(result.output).toContain('MISTRAL_API_KEY');
         expect(stack.requests).toHaveLength(0);
-        expect(fs.existsSync(path.join(stack.home, 'credentials.json'))).toBe(false);
+        expect(fs.existsSync(path.join(stack.home, 'vault-credentials.json'))).toBe(false);
       } else if (scenario === 'invalid-key') {
         stack.mistralFailureStatus = 403;
         result = await runTerminalSetup(stack, { answers: [], manifest: false, timeout: 15_000 });
         expect(result.exit.code).not.toBe(0);
         expect(result.output).toMatch(/rejected|permission|role/i);
         assertNoRemoteMutations(stack);
-        expect(fs.existsSync(path.join(stack.home, 'credentials.json'))).toBe(false);
+        expect(fs.existsSync(path.join(stack.home, 'vault-credentials.json'))).toBe(false);
       } else if (scenario === 'rejected-target') {
         result = await runTerminalSetup(stack, { answers: ['n'], manifest: false, timeout: 15_000 });
         expect(result.exit.code).not.toBe(0);

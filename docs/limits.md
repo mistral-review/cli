@@ -45,6 +45,13 @@ fake credentials. Coverage includes:
   (namespace, key/name, expected env, workspace ID and metadata coherence),
   short-namespace and cross-workspace refusals, and ambiguous/legacy records
   reported without content;
+- credential vault store: installation-scoped save/load/delete round trips,
+  exact multiline PEM preservation, large payload handling, distinct
+  installation namespaces, migration success/failure/interruption/retry,
+  locked/unavailable/missing/corrupted backend handling, no silent plaintext
+  fallback, backend and installation ID mismatch refusal, scoped uninstall
+  (one installation's deletion never affects another), and metadata redaction
+  (no secret values in state.json);
 - installer fixtures and release-equivalent artifact checks described in
   [distribution.md](distribution.md) and [e2e.md](e2e.md).
 
@@ -109,6 +116,15 @@ real release environment, and remain explicit release checks:
     disposable real Mistral deployment covering consent, decline, integrity,
     resource preservation, reconciliation and billing. Fake endpoints do not
     satisfy these checks, and no such live validation is claimed here.
+14. **Real OS credential vault round-trips** on macOS (Keychain), Windows
+    (Credential Manager/DPAPI) and Linux (Secret Service / GNOME Keyring /
+    KWallet). Native vault backends ARE implemented (`KeyringStore` via
+    zalando/go-keyring v0.2.9) with canary probing, error classification and
+    size-limit handling. Mock-backed and file-backed tests cover all
+    lifecycle scenarios. However, **no real Keychain/Credential Manager/
+    Secret Service entries were created** during verification — real vault
+    round-trip validation remains a release check pending the maintainer's
+    own validation.
 
 ## Interfaces used defensively
 
