@@ -254,30 +254,47 @@ func (c *commonFlags) store() (*state.Store, error) {
 // uses newVaultBackendDefault; tests inject mock backends.
 var newVaultBackend = newVaultBackendDefault
 
-// newVaultBackendDefault returns the vault backend selected by name. The
-// "auto" selection prefers a native OS vault; since native backends are not
-// yet implemented in this build, "auto" resolves to the explicit file
-// fallback and the caller is informed. A backend recorded in state.json from
-// a previous run always wins over the flag: there is no hidden downgrade.
+// newVaultBackendDefault returns the vault backend selected by name.
+// "auto" probes the native OS vault (macOS Keychain, Windows Credential
+// Manager, Linux Secret Service) with a real canary round-trip. When the
+// native vault is usable it is selected. When it is NOT usable, "auto"
+// FAILS with actionable guidance — it never silently selects the plaintext
+// file backend. The file backend requires explicit opt-in via
+// --credentials-backend file. A backend recorded in state.json from a
+// previous run always wins over the flag: no hidden downgrade, and a safe
+// file-to-native migration path is provided when native support becomes
+// available.
 func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store, error) {
 	// If state.json already records a backend, honor it: never silently
 	// switch backends underneath an existing installation.
 	if st != nil {
-		if recorded, ok := st.Config[state.ConfigKeyCredentialsBackend].(string); ok && recorded != "" {
-			name = recorded
+		if r, ok := st.Config[state.ConfigKeyCredentialsBackend].(string); ok && r != "" {
+			name = r
 		}
 	}
 	switch name {
 	case "auto", "":
-		// Native OS vault backends (macOS Keychain, Windows Credential
-		// Manager, Linux Secret Service) are designed-for but not yet
-		// implemented in this build. Fall back to the explicit file backend
-		// and make the choice visible in doctor output and state metadata.
-		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
+		// Probe the native OS vault with a real canary Set/Get/Delete cycle.
+		native := vault.NewKeyringStore()
+		if err := native.Available(); err == nil {
+			return native, nil
+		} else {
+			// Native vault is not usable. Fail with actionable guidance
+			// rather than silently selecting plaintext.
+			return nil, fmt.Errorf("no usable native credential vault detected: %w\n\nTo proceed, either:\n  1. Make the native vault available (macOS: unlock Keychain; Windows: ensure Credential Manager is running; Linux: start gnome-keyring-daemon or a Secret Service provider), or\n  2. Explicitly opt into the restricted-file fallback: --credentials-backend file\n\nThe file backend stores secrets in vault-credentials.json with user-only permissions. This is an explicit, informed choice — it is never selected silently", err)
+		}
 	case "file":
+		// Explicit opt-in to the restricted-file fallback.
 		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
+	case vault.KeyringBackendMacOS, vault.KeyringBackendWindows, vault.KeyringBackendLinux, "keyring":
+		// Explicit native backend request.
+		native := vault.NewKeyringStore()
+		if err := native.Available(); err != nil {
+			return nil, fmt.Errorf("native vault backend %q is not usable: %w", name, err)
+		}
+		return native, nil
 	default:
-		return nil, fmt.Errorf("unknown credentials backend %q (supported: auto, file); native OS vault backends (keychain, wincred, secret-service) are not yet implemented in this build", name)
+		return nil, fmt.Errorf("unknown credentials backend %q (supported: auto, file, keychain, wincred, secret-service)", name)
 	}
 }
 

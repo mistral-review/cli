@@ -11,33 +11,20 @@ import (
 )
 
 // Credential metadata field names persisted in state.json (non-sensitive).
-// These record WHICH backend holds the secrets and the installation scope,
-// never any secret value.
 const (
-	// ConfigKeyCredentialsBackend records the vault backend name (e.g.
-	// "file", "mock", "keychain") that holds the credential secrets.
-	ConfigKeyCredentialsBackend = "credentialsBackend"
-	// ConfigKeyCredentialsInstallationID records the stable nonsecret
-	// installation identifier used to scope vault entries.
+	ConfigKeyCredentialsBackend        = "credentialsBackend"
 	ConfigKeyCredentialsInstallationID = "credentialsInstallationId"
-	// ConfigKeyCredentialsUpdatedAt records when credentials were last
-	// written to the vault (RFC 3339).
-	ConfigKeyCredentialsUpdatedAt = "credentialsUpdatedAt"
-	// ConfigKeyCredentialsMigratedAt records when a legacy credentials.json
-	// was successfully migrated into the vault (RFC 3339). Empty when the
-	// install never had a legacy file.
-	ConfigKeyCredentialsMigratedAt = "credentialsMigratedAt"
+	ConfigKeyCredentialsUpdatedAt      = "credentialsUpdatedAt"
+	ConfigKeyCredentialsMigratedAt     = "credentialsMigratedAt"
+	// ConfigKeyCredentialsStateDir records the canonical state directory the
+	// installation ID was generated for. Used to detect moved state dirs.
+	ConfigKeyCredentialsStateDir = "credentialsStateDir"
 )
 
 // CredentialStore manages the GitHub App credentials of one installation.
-// Secret values (PEM, client secret, webhook secret) live exclusively in the
-// injected vault backend, scoped to this installation. Non-sensitive metadata
-// (which backend, which installation ID, when migrated) lives in state.json.
-//
-// The store never silently falls back to plaintext: when the configured
-// backend fails, the error is returned to the caller. The legacy
-// credentials.json file is only read during an explicit migration and is
-// removed only after a verified vault round-trip.
+// Secret values live exclusively in the injected vault backend, scoped to a
+// random nonsecret installation ID generated once and persisted in state.json.
+// Non-sensitive metadata lives in state.json.
 type CredentialStore struct {
 	stateStore     *Store
 	vault          *vault.Namespaced
@@ -45,10 +32,9 @@ type CredentialStore struct {
 	now            func() time.Time
 }
 
-// NewCredentialStore returns a CredentialStore for the given state store and
-// vault backend. The installation ID is derived from the state directory
-// unless explicitly provided (tests may override it to simulate distinct
-// installations sharing one backend).
+// NewCredentialStore returns a CredentialStore. The installation ID is loaded
+// from state.json if present; otherwise a new random one is generated and
+// persisted. An explicit installationID overrides both (tests only).
 func NewCredentialStore(stateStore *Store, backend vault.Store, installationID string) (*CredentialStore, error) {
 	if stateStore == nil {
 		return nil, fmt.Errorf("state: nil state store for credential store")
@@ -57,11 +43,20 @@ func NewCredentialStore(stateStore *Store, backend vault.Store, installationID s
 		return nil, fmt.Errorf("state: nil vault backend for credential store")
 	}
 	if installationID == "" {
-		id, err := vault.InstallationID(stateStore.Dir())
-		if err != nil {
-			return nil, err
+		// Try to load a previously persisted installation ID.
+		if st, err := stateStore.Load(); err == nil {
+			if id, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && id != "" {
+				installationID = id
+			}
 		}
-		installationID = id
+		// Generate a new random ID if none was persisted.
+		if installationID == "" {
+			id, err := vault.GenerateInstallationID()
+			if err != nil {
+				return nil, err
+			}
+			installationID = id
+		}
 	}
 	ns, err := vault.NewNamespaced(backend, installationID)
 	if err != nil {
@@ -87,24 +82,39 @@ func (c *CredentialStore) BackendName() string { return c.vault.BackendName() }
 // VaultAvailable reports whether the configured backend is usable right now.
 func (c *CredentialStore) VaultAvailable() error { return c.vault.Available() }
 
-// HasCredentials reports whether all required credential fields are present
-// in the vault. It returns false when the backend is unreachable; callers
-// needing the failure mode must call LoadCredentials.
-func (c *CredentialStore) HasCredentials() bool {
-	for _, field := range vault.Fields {
-		if !c.vault.Has(field) {
-			return false
+// EnsureInstallationIDPersisted persists the installation ID and canonical
+// state directory in state.json if not already recorded. Called before any
+// credential write so the identity is durable.
+func (c *CredentialStore) EnsureInstallationIDPersisted() error {
+	st, err := c.stateStore.LoadOrNew()
+	if err != nil {
+		return err
+	}
+	if st.Config == nil {
+		st.Config = map[string]any{}
+	}
+	changed := false
+	if existing, _ := st.Config[ConfigKeyCredentialsInstallationID].(string); existing != c.installationID {
+		st.Config[ConfigKeyCredentialsInstallationID] = c.installationID
+		changed = true
+	}
+	abs, err := filepath.Abs(c.stateStore.Dir())
+	if err == nil {
+		abs = filepath.Clean(abs)
+		if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != abs {
+			st.Config[ConfigKeyCredentialsStateDir] = abs
+			changed = true
 		}
 	}
-	return true
+	if changed {
+		return c.stateStore.Save(st)
+	}
+	return nil
 }
 
-// LoadCredentials reads every credential secret from the vault and assembles
-// the Credentials struct. Non-secret identity fields (GitHubAppID,
-// GitHubAppSlug, ClientID) come from state.json metadata, which is where they
-// have always lived (state.Resources). It returns os.ErrNotExist (wrapped)
-// when no credential metadata is recorded, and the vault sentinel error when
-// the backend fails.
+// LoadCredentials reads every credential secret from the vault. It
+// distinguishes genuine not-found from locked/unavailable/corrupted/denied
+// backends — callers must NOT treat a locked vault as "no credentials".
 func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 	st, err := c.stateStore.Load()
 	if err != nil {
@@ -117,11 +127,9 @@ func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 	if backend != c.vault.BackendName() {
 		return nil, fmt.Errorf("state: credential backend mismatch: state.json records %q but the configured backend is %q; refusing to read from a different backend than the one that wrote the secrets", backend, c.vault.BackendName())
 	}
-	// Verify the installation ID is consistent: a mismatch means the state
-	// directory moved or the derivation changed, and the vault entries would
-	// be looked up under the wrong scope.
+	// Verify the installation ID matches what was persisted.
 	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
-		return nil, fmt.Errorf("state: installation ID mismatch: state.json records %q but the current state directory derives %q; the state directory may have moved — restore the original --home path or re-run setup", recordedID, c.installationID)
+		return nil, fmt.Errorf("state: installation ID mismatch: state.json records %q but the active installation ID is %q; the state directory may have been copied or moved — restore the original state or re-run setup", recordedID, c.installationID)
 	}
 	creds := &Credentials{
 		GitHubAppID:   st.Resources.GitHubAppID,
@@ -145,24 +153,69 @@ func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 	creds.PEM = pem
 	creds.ClientSecret = clientSecret
 	creds.WebhookSecret = webhookSecret
-	// ClientID is non-secret and persisted in state.json config.
 	if cid, ok := st.Config["githubClientID"].(string); ok {
 		creds.ClientID = cid
 	}
 	return creds, nil
 }
 
-// SaveCredentials writes every credential secret to the vault and persists
-// the non-secret metadata in state.json. The vault write happens FIRST: if
-// any secret write fails, no metadata is persisted and the previous state
-// (including any legacy credentials.json) is left untouched. After the vault
-// writes succeed, every value is read back and verified byte-for-byte before
-// the metadata is persisted — a truncated or corrupted write is detected
-// here, not on the next run.
-//
-// Non-secret identity fields (GitHubAppID, GitHubAppSlug, ClientID) are
-// persisted in state.json alongside the backend metadata.
+// CredentialsStatus probes the vault and returns a structured status
+// distinguishing all failure modes. Used by provision.New and doctor.
+type CredentialsStatus struct {
+	Present  bool   // All required fields present and readable
+	Backend  string // Recorded backend name
+	Error    error  // Nil when healthy; wraps a vault sentinel otherwise
+	NotFound bool   // True only when the backend is reachable but entries are absent
+}
+
+// ProbeCredentials checks the vault and returns a structured status. It
+// never collapses distinct failure modes into "missing".
+func (c *CredentialStore) ProbeCredentials() CredentialsStatus {
+	st, err := c.stateStore.Load()
+	if err != nil {
+		return CredentialsStatus{Error: err}
+	}
+	backend, _ := st.Config[ConfigKeyCredentialsBackend].(string)
+	status := CredentialsStatus{Backend: backend}
+	if backend == "" {
+		status.NotFound = true
+		status.Error = fmt.Errorf("%w: no credential backend recorded", os.ErrNotExist)
+		return status
+	}
+	if backend != c.vault.BackendName() {
+		status.Error = fmt.Errorf("backend mismatch: state records %q, configured %q", backend, c.vault.BackendName())
+		return status
+	}
+	// Try to read every field. The first error determines the status.
+	for _, field := range vault.Fields {
+		_, err := c.vault.Get(field)
+		if err != nil {
+			status.Error = err
+			status.NotFound = errors.Is(err, vault.ErrNotFound)
+			return status
+		}
+	}
+	status.Present = true
+	return status
+}
+
+// SaveCredentials writes every credential secret to the vault with an
+// overwrite guard: if the vault already holds credentials for a DIFFERENT
+// GitHub App ID, the save is refused unless the caller explicitly confirms
+// the overwrite. This prevents a deferred migration from being silently
+// overwritten by a different App.
 func (c *CredentialStore) SaveCredentials(creds *Credentials) error {
+	return c.saveCredentialsInternal(creds, false)
+}
+
+// SaveCredentialsOverwrite is SaveCredentials with the overwrite guard
+// explicitly lifted. Use only when the caller has verified the overwrite is
+// intended (e.g. the user confirmed replacing the GitHub App).
+func (c *CredentialStore) SaveCredentialsOverwrite(creds *Credentials) error {
+	return c.saveCredentialsInternal(creds, true)
+}
+
+func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverwrite bool) error {
 	if creds == nil {
 		return fmt.Errorf("state: refuse to save nil credentials")
 	}
@@ -172,19 +225,43 @@ func (c *CredentialStore) SaveCredentials(creds *Credentials) error {
 	if creds.PEM == "" {
 		return fmt.Errorf("state: refuse to save credentials with an empty PEM")
 	}
+	if creds.ClientSecret == "" {
+		return fmt.Errorf("state: refuse to save credentials with an empty client secret")
+	}
+	if creds.WebhookSecret == "" {
+		return fmt.Errorf("state: refuse to save credentials with an empty webhook secret")
+	}
+
+	// Overwrite guard: check if the vault already holds credentials for a
+	// different App ID.
+	if !allowOverwrite {
+		st, err := c.stateStore.Load()
+		if err == nil {
+			if existingID := st.Resources.GitHubAppID; existingID != 0 && existingID != creds.GitHubAppID {
+				// Check if vault entries actually exist for the old App.
+				if _, getErr := c.vault.Get(vault.FieldPEM); getErr == nil {
+					return fmt.Errorf("state: refuse to overwrite credentials: vault holds credentials for GitHub App ID %d but asked to save App ID %d; use SaveCredentialsOverwrite only after explicit user confirmation", existingID, creds.GitHubAppID)
+				}
+			}
+		}
+	}
+
+	// Persist the installation ID before writing secrets.
+	if err := c.EnsureInstallationIDPersisted(); err != nil {
+		return fmt.Errorf("state: persist installation ID before credential write: %w", err)
+	}
+
 	values := map[string]string{
 		vault.FieldPEM:           creds.PEM,
 		vault.FieldClientSecret:  creds.ClientSecret,
 		vault.FieldWebhookSecret: creds.WebhookSecret,
 	}
-	// Write every secret to the vault first.
 	for _, field := range vault.Fields {
 		if err := c.vault.Set(field, values[field]); err != nil {
 			return fmt.Errorf("state: save credential %s to vault backend %q: %w", field, c.vault.BackendName(), err)
 		}
 	}
-	// Read back and verify the round trip before persisting any metadata.
-	// A backend that truncates, drops or corrupts a value is caught here.
+	// Read back and verify the round trip before persisting metadata.
 	for _, field := range vault.Fields {
 		got, err := c.vault.Get(field)
 		if err != nil {
@@ -194,8 +271,7 @@ func (c *CredentialStore) SaveCredentials(creds *Credentials) error {
 			return fmt.Errorf("%w: credential %s round trip mismatch on backend %q: written %d bytes, read back %d bytes", vault.ErrCorrupted, field, c.vault.BackendName(), len(values[field]), len(got))
 		}
 	}
-	// All secrets are durably in the vault and verified. Now persist the
-	// non-secret metadata in state.json.
+	// Persist non-secret metadata.
 	st, err := c.stateStore.LoadOrNew()
 	if err != nil {
 		return fmt.Errorf("state: load state for credential metadata: %w", err)
@@ -216,11 +292,22 @@ func (c *CredentialStore) SaveCredentials(creds *Credentials) error {
 }
 
 // DeleteCredentials removes every credential secret of this installation
-// from the vault and clears the non-secret metadata from state.json. It only
-// ever touches entries scoped to this installation ID: other installations
-// sharing the same backend are not affected. Backend failures are returned;
-// the metadata is cleared only after every vault delete succeeded.
+// from the vault. It verifies the recorded installation ID matches the
+// active one BEFORE deleting, so an aliased or moved state directory cannot
+// cause entries to be orphaned while reporting success.
 func (c *CredentialStore) DeleteCredentials() error {
+	// Verify installation identity before deleting anything.
+	st, err := c.stateStore.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
+		return fmt.Errorf("state: refuse to delete credentials: state.json records installation ID %q but the active ID is %q; the state directory may have been copied or moved — refusing to delete entries that may be orphaned", recordedID, c.installationID)
+	}
+
 	var errs []string
 	for _, field := range vault.Fields {
 		if err := c.vault.Delete(field); err != nil {
@@ -230,17 +317,11 @@ func (c *CredentialStore) DeleteCredentials() error {
 	if len(errs) > 0 {
 		return fmt.Errorf("state: delete credentials from vault backend %q: %v", c.vault.BackendName(), errs)
 	}
-	st, err := c.stateStore.Load()
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil // nothing to clear
-		}
-		return err
-	}
 	delete(st.Config, ConfigKeyCredentialsBackend)
 	delete(st.Config, ConfigKeyCredentialsInstallationID)
 	delete(st.Config, ConfigKeyCredentialsUpdatedAt)
 	delete(st.Config, ConfigKeyCredentialsMigratedAt)
+	delete(st.Config, ConfigKeyCredentialsStateDir)
 	delete(st.Config, "githubClientID")
 	if err := c.stateStore.Save(st); err != nil {
 		return fmt.Errorf("state: clear credential metadata: %w", err)
@@ -248,28 +329,18 @@ func (c *CredentialStore) DeleteCredentials() error {
 	return nil
 }
 
-// LegacyCredentialsPresent reports whether a legacy credentials.json file
-// exists in the state directory (the pre-vault storage format).
+// LegacyCredentialsPresent reports whether a legacy credentials.json exists.
 func (c *CredentialStore) LegacyCredentialsPresent() bool {
 	return c.stateStore.HasCredentials()
 }
 
 // MigrateLegacyCredentials migrates an existing credentials.json into the
-// vault. The migration is safe and resumable:
+// vault. The migration is safe and resumable. Any failure before the final
+// step leaves the legacy file intact. The function validates ALL required
+// fields (nonempty PEM, client secret, webhook secret) and the App identity
+// against state.json. It refuses to overwrite differing vault entries.
 //
-//  1. The legacy file is parsed and validated (required fields present, App
-//     identity consistent with state.json when state.json records one).
-//  2. Every secret is written to the vault.
-//  3. Every secret is read back and verified byte-for-byte (round trip).
-//  4. The non-secret metadata is persisted in state.json.
-//  5. ONLY THEN is the legacy credentials.json removed.
-//
-// Any failure before step 5 leaves the legacy file intact, so the migration
-// can be retried. The function refuses to overwrite existing vault entries
-// that differ from the legacy values (a previous partial migration or a
-// conflicting installation): the caller must reconcile explicitly.
-//
-// It returns (false, nil) when no legacy file exists (nothing to migrate).
+// Returns (migrated, error). When no legacy file exists, returns (false, nil).
 func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 	legacyPath := filepath.Join(c.stateStore.Dir(), CredentialsFile)
 	if _, err := os.Lstat(legacyPath); err != nil {
@@ -279,25 +350,36 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 		return false, fmt.Errorf("state: inspect legacy credentials file: %w", err)
 	}
 
-	// Step 1: load and validate the legacy file.
+	// Step 1: load and validate the legacy file — ALL required fields.
 	legacy, err := c.stateStore.LoadCredentials()
 	if err != nil {
 		return false, fmt.Errorf("state: migrate: cannot read legacy credentials.json (file preserved): %w", err)
 	}
-	if legacy.GitHubAppID == 0 || legacy.PEM == "" {
-		return false, fmt.Errorf("state: migrate: legacy credentials.json is missing required fields (App ID or PEM); file preserved for manual recovery")
+	if legacy.GitHubAppID == 0 {
+		return false, fmt.Errorf("state: migrate: legacy credentials.json is missing the GitHub App ID; file preserved for manual recovery")
 	}
-	// Validate App identity against state.json when state records one: a
-	// mismatched file must never be migrated into this installation's vault
-	// scope.
-	if st, stErr := c.stateStore.Load(); stErr == nil && st.Resources.GitHubAppID != 0 {
-		if st.Resources.GitHubAppID != legacy.GitHubAppID {
-			return false, fmt.Errorf("state: migrate: legacy credentials.json App ID %d does not match the recorded App ID %d; refusing to migrate a mismatched identity (file preserved)", legacy.GitHubAppID, st.Resources.GitHubAppID)
-		}
+	if legacy.PEM == "" {
+		return false, fmt.Errorf("state: migrate: legacy credentials.json has an empty PEM; file preserved for manual recovery")
+	}
+	if legacy.ClientSecret == "" {
+		return false, fmt.Errorf("state: migrate: legacy credentials.json has an empty client secret; file preserved for manual recovery")
+	}
+	if legacy.WebhookSecret == "" {
+		return false, fmt.Errorf("state: migrate: legacy credentials.json has an empty webhook secret; file preserved for manual recovery")
 	}
 
-	// Refuse to overwrite differing existing vault entries: they may belong
-	// to a previous migration attempt or to a conflicting installation.
+	// Validate App identity against state.json — a load error here is FATAL,
+	// not ignorable: migrating without identity validation could strand
+	// credentials under the wrong App.
+	st, stErr := c.stateStore.Load()
+	if stErr != nil && !errors.Is(stErr, os.ErrNotExist) {
+		return false, fmt.Errorf("state: migrate: cannot load state.json for identity validation (legacy file preserved): %w", stErr)
+	}
+	if stErr == nil && st.Resources.GitHubAppID != 0 && st.Resources.GitHubAppID != legacy.GitHubAppID {
+		return false, fmt.Errorf("state: migrate: legacy credentials.json App ID %d does not match the recorded App ID %d; refusing to migrate a mismatched identity (file preserved)", legacy.GitHubAppID, st.Resources.GitHubAppID)
+	}
+
+	// Refuse to overwrite differing existing vault entries.
 	values := map[string]string{
 		vault.FieldPEM:           legacy.PEM,
 		vault.FieldClientSecret:  legacy.ClientSecret,
@@ -311,6 +393,11 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 		if getErr != nil && !errors.Is(getErr, vault.ErrNotFound) {
 			return false, fmt.Errorf("state: migrate: cannot check existing vault entry %s on backend %q (legacy file preserved): %w", field, c.vault.BackendName(), getErr)
 		}
+	}
+
+	// Persist installation ID before writing secrets.
+	if err := c.EnsureInstallationIDPersisted(); err != nil {
+		return false, fmt.Errorf("state: migrate: cannot persist installation ID (legacy file preserved): %w", err)
 	}
 
 	// Step 2: write every secret to the vault.
@@ -332,7 +419,7 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 	}
 
 	// Step 4: persist the non-secret metadata.
-	st, err := c.stateStore.LoadOrNew()
+	st, err = c.stateStore.LoadOrNew()
 	if err != nil {
 		return false, fmt.Errorf("state: migrate: cannot load state for metadata (legacy file preserved, secrets already in vault): %w", err)
 	}
@@ -350,9 +437,7 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 		return false, fmt.Errorf("state: migrate: cannot persist metadata (legacy file preserved, secrets already verified in vault): %w", err)
 	}
 
-	// Step 5: only now remove the legacy file. Ordinary deletion cannot
-	// guarantee erasure of old filesystem backups or snapshots; this is
-	// documented in docs/security.md.
+	// Step 5: only now remove the legacy file.
 	if err := os.Remove(legacyPath); err != nil {
 		return true, fmt.Errorf("state: migrate: secrets are verified in the vault and metadata is persisted, but the legacy file could not be removed: %w — delete %s manually after confirming the vault contents", err, legacyPath)
 	}
@@ -367,6 +452,7 @@ type CredentialMetadata struct {
 	UpdatedAt      string
 	MigratedAt     string
 	LegacyPresent  bool
+	StateDir       string
 }
 
 // ReadCredentialMetadata reads the non-sensitive credential metadata from
@@ -381,5 +467,6 @@ func (c *CredentialStore) ReadCredentialMetadata() (*CredentialMetadata, error) 
 	meta.InstallationID, _ = st.Config[ConfigKeyCredentialsInstallationID].(string)
 	meta.UpdatedAt, _ = st.Config[ConfigKeyCredentialsUpdatedAt].(string)
 	meta.MigratedAt, _ = st.Config[ConfigKeyCredentialsMigratedAt].(string)
+	meta.StateDir, _ = st.Config[ConfigKeyCredentialsStateDir].(string)
 	return meta, nil
 }

@@ -2,35 +2,26 @@
 // installer to persist GitHub App secrets (PEM private key, client secret,
 // webhook secret) outside the non-sensitive state.json.
 //
-// The interface is deliberately small (Get/Set/Delete/Has) so that native OS
-// backends (macOS Keychain, Windows Credential Manager, Linux Secret Service)
-// can be plugged in without changing the callers. This run ships two
-// backends:
+// Backends shipped in this build:
 //
+//   - KeyringStore: native OS vault via zalando/go-keyring (macOS Keychain,
+//     Windows Credential Manager/DPAPI, Linux Secret Service). Preferred by
+//     the "auto" backend selection when probeable.
+//   - FileStore: explicit restricted-file fallback (0600/0700 or user-only
+//     DACL), selected only when the user explicitly opts in on a headless
+//     machine where no native vault is reachable. NEVER a silent downgrade.
 //   - MockStore: in-memory, for tests only. Never used in production.
-//   - FileStore: the explicit restricted-file fallback (0600/0700), selected
-//     only when the user explicitly opts in on a headless machine where no
-//     native vault is reachable. It is NEVER a silent downgrade: selecting it
-//     requires an explicit choice, and a backend that previously succeeded
-//     writing to a native vault is never silently replaced by FileStore.
 //
-// Native OS vault backends (go-keyring or equivalent) are designed-for but
-// not implemented in this run: real macOS/Windows/Linux vault validation is
-// not authorized in the current verification environment. See
-// docs/security.md for the backend contract and docs/limits.md for the
-// simulated-versus-live verification boundary.
-//
-// All entries are scoped to a single installation through a stable,
-// nonsecret installation identifier derived from the canonical state
-// directory, so two installations never overwrite each other's entries.
+// All entries are scoped to a single installation through a random nonsecret
+// installation identifier generated once and persisted in state.json, bound
+// to the canonical state directory and exact GitHub App ID.
 package vault
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 )
 
@@ -68,9 +59,6 @@ type Store interface {
 	// Delete removes the entry under key. Deleting an absent key is not an
 	// error. It returns the appropriate sentinel error on backend failure.
 	Delete(key string) error
-	// Has reports whether key exists. It returns false on any backend error
-	// (the caller must use Get to distinguish the failure mode).
-	Has(key string) bool
 	// BackendName returns the stable identifier of this backend (e.g.
 	// "mock", "file", "keychain", "wincred", "secret-service"). It is
 	// persisted as non-sensitive metadata in state.json.
@@ -82,28 +70,17 @@ type Store interface {
 	Available() error
 }
 
-// InstallationID derives the stable, nonsecret installation identifier from
-// the canonical state directory. The absolute, cleaned path is hashed with
-// SHA-256 and truncated to 16 hex characters (64 bits): stable across runs
-// on the same machine, unique across installations, and revealing nothing
-// about the path itself.
-//
-// Symlinks are deliberately NOT resolved: EvalSymlinks returns different
-// results depending on whether the target directory exists yet (the state
-// directory may not exist on first run), which would produce a different
-// installation ID between the setup run that creates the directory and every
-// subsequent run. The absolute cleaned path is deterministic regardless of
-// filesystem state. Two different path strings that point to the same
-// directory through symlinks intentionally yield different installation IDs:
-// they are treated as distinct installations, which is the safe direction.
-func InstallationID(stateDir string) (string, error) {
-	abs, err := filepath.Abs(stateDir)
-	if err != nil {
-		return "", fmt.Errorf("vault: resolve state directory %q: %w", stateDir, err)
+// GenerateInstallationID returns a cryptographically random nonsecret
+// installation identifier (16 hex characters / 64 bits). It is generated
+// once per installation and persisted in state.json; it is NOT derived from
+// the state directory path, so moving or aliasing the directory does not
+// change the identity. The caller is responsible for persisting it.
+func GenerateInstallationID() (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("vault: generate installation ID: %w", err)
 	}
-	abs = filepath.Clean(abs)
-	sum := sha256.Sum256([]byte(abs))
-	return hex.EncodeToString(sum[:8]), nil
+	return hex.EncodeToString(buf), nil
 }
 
 // Key builds the installation-scoped vault key for one credential field.
@@ -178,9 +155,4 @@ func (n *Namespaced) Set(field, value string) error {
 // Delete removes the entry for the given bare field name.
 func (n *Namespaced) Delete(field string) error {
 	return n.inner.Delete(Key(n.installationID, field))
-}
-
-// Has reports whether the given bare field name has an entry.
-func (n *Namespaced) Has(field string) bool {
-	return n.inner.Has(Key(n.installationID, field))
 }

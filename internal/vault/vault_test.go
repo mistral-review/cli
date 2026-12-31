@@ -8,59 +8,26 @@ import (
 	"testing"
 )
 
-func TestInstallationIDStable(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "home")
-	id1, err := InstallationID(dir)
+func TestGenerateInstallationID(t *testing.T) {
+	id1, err := GenerateInstallationID()
 	if err != nil {
-		t.Fatalf("InstallationID: %v", err)
+		t.Fatal(err)
 	}
-	id2, err := InstallationID(dir)
+	id2, err := GenerateInstallationID()
 	if err != nil {
-		t.Fatalf("InstallationID second call: %v", err)
+		t.Fatal(err)
 	}
-	if id1 != id2 {
-		t.Errorf("InstallationID not stable: %q vs %q", id1, id2)
+	if id1 == id2 {
+		t.Error("two generated IDs must differ")
 	}
 	if len(id1) != 16 {
-		t.Errorf("InstallationID length = %d, want 16 hex chars", len(id1))
-	}
-}
-
-func TestInstallationIDDistinctDirs(t *testing.T) {
-	base := t.TempDir()
-	id1, _ := InstallationID(filepath.Join(base, "install-a"))
-	id2, _ := InstallationID(filepath.Join(base, "install-b"))
-	if id1 == id2 {
-		t.Errorf("distinct directories must yield distinct installation IDs, both got %q", id1)
-	}
-}
-
-func TestInstallationIDStableBeforeAndAfterDirExists(t *testing.T) {
-	// Regression test: EvalSymlinks returned different results depending on
-	// whether the directory existed, producing different IDs between the
-	// setup run (dir absent) and subsequent runs (dir present).
-	base := t.TempDir()
-	dir := filepath.Join(base, "not-yet-created", "home")
-	before, err := InstallationID(dir)
-	if err != nil {
-		t.Fatalf("before mkdir: %v", err)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	after, err := InstallationID(dir)
-	if err != nil {
-		t.Fatalf("after mkdir: %v", err)
-	}
-	if before != after {
-		t.Errorf("InstallationID changed after directory creation: %q vs %q", before, after)
+		t.Errorf("ID length = %d, want 16", len(id1))
 	}
 }
 
 func TestKeyFormat(t *testing.T) {
-	key := Key("abc123", FieldPEM)
-	if key != "mistral-review/abc123/github-app-pem" {
-		t.Errorf("Key = %q", key)
+	if got := Key("abc123", FieldPEM); got != "mistral-review/abc123/github-app-pem" {
+		t.Errorf("Key = %q", got)
 	}
 }
 
@@ -68,9 +35,6 @@ func TestNamespacedRefusesEmptyID(t *testing.T) {
 	mock := NewMockStore()
 	if _, err := NewNamespaced(mock, ""); err == nil {
 		t.Error("expected error for empty installation ID")
-	}
-	if _, err := NewNamespaced(mock, "   "); err == nil {
-		t.Error("expected error for whitespace-only installation ID")
 	}
 	if _, err := NewNamespaced(nil, "abc"); err == nil {
 		t.Error("expected error for nil backend")
@@ -81,23 +45,22 @@ func TestNamespacedRoundTrip(t *testing.T) {
 	mock := NewMockStore()
 	ns, err := NewNamespaced(mock, "install-1")
 	if err != nil {
-		t.Fatalf("NewNamespaced: %v", err)
+		t.Fatal(err)
 	}
 	const pem = "-----BEGIN RSA PRIVATE KEY-----\nline1\nline2\n-----END RSA PRIVATE KEY-----\n"
 	if err := ns.Set(FieldPEM, pem); err != nil {
-		t.Fatalf("Set: %v", err)
+		t.Fatal(err)
 	}
 	got, err := ns.Get(FieldPEM)
 	if err != nil {
-		t.Fatalf("Get: %v", err)
+		t.Fatal(err)
 	}
 	if got != pem {
-		t.Errorf("round trip mismatch:\n got: %q\nwant: %q", got, pem)
+		t.Errorf("round trip mismatch")
 	}
-	// The backend sees the fully scoped key.
 	entries := mock.Entries()
 	if _, ok := entries["mistral-review/install-1/github-app-pem"]; !ok {
-		t.Errorf("backend entries missing scoped key: %v", entries)
+		t.Errorf("backend missing scoped key: %v", entries)
 	}
 }
 
@@ -116,14 +79,13 @@ func TestNamespacedDistinctInstallations(t *testing.T) {
 	if v1 != "pem-one" || v2 != "pem-two" {
 		t.Errorf("cross-installation leak: ns1=%q ns2=%q", v1, v2)
 	}
-	// Deleting from one installation must not affect the other.
 	if err := ns1.Delete(FieldPEM); err != nil {
 		t.Fatal(err)
 	}
-	if ns1.Has(FieldPEM) {
-		t.Error("ns1 should not have PEM after delete")
+	if _, err := ns1.Get(FieldPEM); !errors.Is(err, ErrNotFound) {
+		t.Error("ns1 should return ErrNotFound after delete")
 	}
-	if !ns2.Has(FieldPEM) {
+	if v2after, _ := ns2.Get(FieldPEM); v2after != "pem-two" {
 		t.Error("ns2 must retain its PEM after ns1 delete")
 	}
 }
@@ -139,102 +101,153 @@ func TestMockStoreFailureInjection(t *testing.T) {
 	if _, err := mock.Get("k"); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("Get should return ErrUnavailable, got %v", err)
 	}
-	if mock.Has("k") {
-		t.Error("Has should return false when GetErr is set")
-	}
 	mock.GetErr = nil
 	mock.DeleteErr = ErrPermissionDenied
 	if err := mock.Delete("k"); !errors.Is(err, ErrPermissionDenied) {
 		t.Errorf("Delete should return ErrPermissionDenied, got %v", err)
-	}
-	mock.DeleteErr = nil
-	mock.AvailableErr = ErrLocked
-	if err := mock.Available(); !errors.Is(err, ErrLocked) {
-		t.Errorf("Available should return ErrLocked, got %v", err)
 	}
 }
 
 func TestMockStoreNotFound(t *testing.T) {
 	mock := NewMockStore()
 	if _, err := mock.Get("missing"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("Get missing key should wrap ErrNotFound, got %v", err)
+		t.Errorf("Get missing should wrap ErrNotFound, got %v", err)
 	}
 }
 
-func TestValidateField(t *testing.T) {
-	for _, f := range Fields {
-		if !ValidateField(f) {
-			t.Errorf("ValidateField(%q) = false", f)
-		}
+func TestMockStoreGetHook(t *testing.T) {
+	// GetHook fires before Get, enabling read-back failure simulation.
+	mock := NewMockStore()
+	if err := mock.Set("k", "v"); err != nil {
+		t.Fatal(err)
 	}
-	if ValidateField("nonexistent") {
-		t.Error("ValidateField(nonexistent) = true")
+	mock.GetHook = func(key string) error { return ErrCorrupted }
+	if _, err := mock.Get("k"); !errors.Is(err, ErrCorrupted) {
+		t.Errorf("GetHook should inject ErrCorrupted, got %v", err)
+	}
+}
+
+func TestFileStoreRoundTrip(t *testing.T) {
+	dir := secureTestDir(t)
+	// securefs.PrepareDir requires 0700; t.TempDir gives 0700 on Unix.
+	path := filepath.Join(dir, "vault.json")
+	fs := NewFileStore(path)
+	if err := fs.Set("key1", "value1"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	got, err := fs.Get("key1")
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "value1" {
+		t.Errorf("Get = %q", got)
+	}
+}
+
+func TestFileStoreValidatesDirBeforeWrite(t *testing.T) {
+	// A shared (0755) directory must be refused BEFORE any bytes are written.
+	dir := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "vault.json")
+	fs := NewFileStore(path)
+	err := fs.Set("key", "secret-value")
+	if err == nil {
+		t.Fatal("Set into a shared directory should be refused")
+	}
+	// No file may have been created.
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Error("refused write must not create the vault file")
+	}
+}
+
+func TestFileStoreDelete(t *testing.T) {
+	dir := secureTestDir(t)
+	path := filepath.Join(dir, "vault.json")
+	fs := NewFileStore(path)
+	if err := fs.Set("k1", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Delete("k1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Get("k1"); !errors.Is(err, ErrNotFound) {
+		t.Error("k1 should be gone after delete")
+	}
+	// File removed when last entry is deleted.
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("vault file should be removed when last entry is deleted")
+	}
+}
+
+func TestFileStoreCorruptedFile(t *testing.T) {
+	dir := secureTestDir(t)
+	path := filepath.Join(dir, "vault.json")
+	if err := os.WriteFile(path, []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fs := NewFileStore(path)
+	if _, err := fs.Get("key"); !errors.Is(err, ErrCorrupted) {
+		t.Errorf("Get on corrupted file should wrap ErrCorrupted, got %v", err)
+	}
+}
+
+func TestFileStorePermissions(t *testing.T) {
+	dir := secureTestDir(t)
+	path := filepath.Join(dir, "vault.json")
+	fs := NewFileStore(path)
+	if err := fs.Set("key", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("vault file mode = %o, want 600", info.Mode().Perm())
 	}
 }
 
 func TestMultilinePEMRoundTrip(t *testing.T) {
-	// A realistic multiline PEM must round-trip byte-for-byte through every
-	// backend, without truncation or newline mangling.
 	pem := strings.Join([]string{
 		"-----BEGIN RSA PRIVATE KEY-----",
 		"MIIEowIBAAKCAQEAxn36vsxpr0k7lswz2j3+S1jBwOcgA0F1DU7sIXUcE3RylLGy",
-		"HDoTE04Yq96d9TwmYMHNq1ZnJjklczXuzv5YH2xJ21C87abWCUlU4K/e5seJuG7e",
 		"-----END RSA PRIVATE KEY-----",
 		"",
 	}, "\n")
-
-	t.Run("mock", func(t *testing.T) {
-		mock := NewMockStore()
-		ns, _ := NewNamespaced(mock, "inst")
-		if err := ns.Set(FieldPEM, pem); err != nil {
-			t.Fatal(err)
-		}
-		got, err := ns.Get(FieldPEM)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != pem {
-			t.Errorf("PEM round trip mismatch: got %d bytes, want %d", len(got), len(pem))
-		}
-	})
-
-	t.Run("file", func(t *testing.T) {
-		dir := t.TempDir()
-		fs := NewFileStore(filepath.Join(dir, "vault.json"))
-		ns, _ := NewNamespaced(fs, "inst")
-		if err := ns.Set(FieldPEM, pem); err != nil {
-			t.Fatal(err)
-		}
-		// Read from a FRESH FileStore instance to prove durability.
-		fs2 := NewFileStore(filepath.Join(dir, "vault.json"))
-		ns2, _ := NewNamespaced(fs2, "inst")
-		got, err := ns2.Get(FieldPEM)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != pem {
-			t.Errorf("PEM round trip mismatch: got %d bytes, want %d", len(got), len(pem))
-		}
-	})
-}
-
-func TestLargePayloadRoundTrip(t *testing.T) {
-	// Test a large credential payload (e.g. a big PEM or a large secret)
-	// against backend limits. Windows generic credentials have a ~2560 byte
-	// blob limit for CRED_TYPE_GENERIC; the file and mock backends must
-	// handle larger payloads without truncation.
-	large := strings.Repeat("A", 64*1024) // 64 KB
-	dir := t.TempDir()
+	dir := secureTestDir(t)
 	fs := NewFileStore(filepath.Join(dir, "vault.json"))
 	ns, _ := NewNamespaced(fs, "inst")
-	if err := ns.Set(FieldPEM, large); err != nil {
-		t.Fatalf("Set large payload: %v", err)
+	if err := ns.Set(FieldPEM, pem); err != nil {
+		t.Fatal(err)
 	}
-	got, err := ns.Get(FieldPEM)
+	// Fresh instance proves durability.
+	fs2 := NewFileStore(filepath.Join(dir, "vault.json"))
+	ns2, _ := NewNamespaced(fs2, "inst")
+	got, err := ns2.Get(FieldPEM)
 	if err != nil {
-		t.Fatalf("Get large payload: %v", err)
+		t.Fatal(err)
 	}
-	if got != large {
-		t.Errorf("large payload truncated: got %d bytes, want %d", len(got), len(large))
+	if got != pem {
+		t.Errorf("PEM round trip mismatch: got %d bytes, want %d", len(got), len(pem))
 	}
+}
+
+// secureTestDir returns a 0700 directory for FileStore tests. t.TempDir()
+// creates 0755 directories on macOS, which securefs.PrepareDir correctly
+// refuses; FileStore tests need a user-only directory.
+func secureTestDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "home")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

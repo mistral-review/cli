@@ -247,22 +247,37 @@ func New(deps Deps) (*Engine, error) {
 	e := &Engine{deps: deps, st: st, pollInterval: 10 * time.Second}
 	if deps.Credentials != nil {
 		// Attempt migration of a legacy credentials.json before loading.
-		// Failure is non-fatal: the legacy file is preserved and the
-		// migration is retried on the next run.
+		// A migration failure with a VALID legacy file is FATAL: continuing
+		// with nil credentials could create a second GitHub App or deploy
+		// before failing on secrets. Only a missing/invalid legacy file is
+		// non-fatal (nothing valid to migrate).
 		migrated, migErr := deps.Credentials.MigrateLegacyCredentials()
 		if migErr != nil {
-			e.log("credential migration deferred: %v (legacy file preserved; will retry on next run)", migErr)
+			// Check if the legacy file still exists and is valid — if so,
+			// the migration failure is fatal.
+			if deps.Credentials.LegacyCredentialsPresent() {
+				if legacy, loadErr := deps.Store.LoadCredentials(); loadErr == nil && legacy.GitHubAppID != 0 && legacy.PEM != "" {
+					return nil, fmt.Errorf("credential migration failed with a valid legacy credentials.json present: %w — resolve the vault backend issue or remove the legacy file manually before continuing", migErr)
+				}
+			}
+			e.log("credential migration skipped: %v (no valid legacy file; will retry on next run)", migErr)
 		}
 		if migrated {
 			e.log("migrated legacy credentials.json into vault backend %q (installation %s)", deps.Credentials.BackendName(), deps.Credentials.InstallationID())
-			// Reload state: migration persisted updated metadata.
 			st, err = deps.Store.LoadOrNew()
 			if err != nil {
 				return nil, err
 			}
 			e.st = st
 		}
-		if deps.Credentials.HasCredentials() {
+		// Probe credentials with full error distinction. Only genuine
+		// not-found (reachable backend, absent entries) continues with nil
+		// credentials. Locked/unavailable/corrupted/denied are FATAL.
+		status := deps.Credentials.ProbeCredentials()
+		if status.Error != nil && !status.NotFound {
+			return nil, fmt.Errorf("credential vault backend %q is not usable: %w — resolve the backend issue before continuing; refusing to proceed with nil credentials", status.Backend, status.Error)
+		}
+		if status.Present {
 			creds, err := deps.Credentials.LoadCredentials()
 			if err != nil {
 				return nil, err

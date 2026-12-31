@@ -26,6 +26,9 @@ type MockStore struct {
 	SetHook func(key, value string)
 	// DeleteHook, when non-nil, runs after a successful Delete.
 	DeleteHook func(key string)
+	// GetHook, when non-nil, runs before a Get. Tests use it to simulate
+	// a backend that fails on read-back after a successful write.
+	GetHook func(key string) error
 }
 
 // NewMockStore returns an empty MockStore with backend name "mock".
@@ -52,11 +55,21 @@ func (m *MockStore) Available() error {
 // Get returns the stored value or the injected/lookup error.
 func (m *MockStore) Get(key string) (string, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	if m.GetHook != nil {
+		hook := m.GetHook
+		m.mu.Unlock()
+		if err := hook(key); err != nil {
+			return "", err
+		}
+		m.mu.Lock()
+	}
 	if m.GetErr != nil {
-		return "", m.GetErr
+		err := m.GetErr
+		m.mu.Unlock()
+		return "", err
 	}
 	v, ok := m.entries[key]
+	m.mu.Unlock()
 	if !ok {
 		return "", fmt.Errorf("%w: %s", ErrNotFound, key)
 	}
@@ -95,17 +108,6 @@ func (m *MockStore) Delete(key string) error {
 		hook(key)
 	}
 	return nil
-}
-
-// Has reports whether the key exists (false on injected Get error).
-func (m *MockStore) Has(key string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.GetErr != nil {
-		return false
-	}
-	_, ok := m.entries[key]
-	return ok
 }
 
 // Entries returns a copy of all stored entries, for test assertions. Keys

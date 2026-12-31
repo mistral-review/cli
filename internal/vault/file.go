@@ -6,23 +6,23 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/mistral-review/cli/internal/securefs"
 )
 
 // FileStore is the explicit restricted-file fallback backend. It persists
 // secrets in a single JSON file inside the state directory with user-only
-// permissions (0600 file, 0700 directory, or the equivalent user-only ACL on
-// Windows).
+// permissions enforced through the shared securefs package (0600 file, 0700
+// directory on Unix; protected user-only DACL on Windows).
 //
 // This backend exists for headless machines (SSH, WSL, CI) where no native OS
 // vault is reachable. It is NEVER selected silently: the caller must explicitly
-// opt in, and a backend that previously succeeded is never transparently
-// replaced by FileStore. The backend name "file" is persisted as non-sensitive
-// metadata in state.json so doctor and the user can always see which backend
-// holds the credentials.
+// opt in via --credentials-backend file, and a backend that previously
+// succeeded is never transparently replaced by FileStore.
 //
-// The file format is a flat JSON object mapping installation-scoped keys to
-// secret values. Multiline PEM values round-trip exactly (JSON string
-// escaping preserves newlines).
+// Every write validates the canonical directory (dangerous-path refusals,
+// symlink refusal, user-only permission verification) BEFORE any secret bytes
+// touch the disk. A refused write leaves no file and no entries behind.
 type FileStore struct {
 	mu   sync.Mutex
 	path string
@@ -32,7 +32,7 @@ type FileStore struct {
 const FileStoreName = "file"
 
 // NewFileStore returns a FileStore persisting entries in the given file.
-// The file should live inside the state directory so the existing directory
+// The file must live inside the state directory so the shared directory
 // permission checks apply.
 func NewFileStore(path string) *FileStore {
 	return &FileStore{path: path}
@@ -74,10 +74,16 @@ func (f *FileStore) Get(key string) (string, error) {
 	return v, nil
 }
 
-// Set stores value under key, atomically replacing the file.
+// Set stores value under key, atomically replacing the file. The directory
+// is validated BEFORE any secret bytes are written: a refused write leaves
+// no file and no entries behind.
 func (f *FileStore) Set(key, value string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Validate the directory BEFORE writing any secret material.
+	if err := securefs.PrepareDir(filepath.Dir(f.path)); err != nil {
+		return fmt.Errorf("vault: file backend: directory validation failed (no bytes written): %w", err)
+	}
 	entries, err := f.loadUnlocked()
 	if err != nil {
 		return err
@@ -109,16 +115,6 @@ func (f *FileStore) Delete(key string) error {
 	return f.saveUnlocked(entries)
 }
 
-// Has reports whether key exists.
-func (f *FileStore) Has(key string) bool {
-	entries, err := f.load()
-	if err != nil {
-		return false
-	}
-	_, ok := entries[key]
-	return ok
-}
-
 // load reads and decodes the backing file. A missing file is an empty store.
 func (f *FileStore) load() (map[string]string, error) {
 	f.mu.Lock()
@@ -144,12 +140,11 @@ func (f *FileStore) loadUnlocked() (map[string]string, error) {
 	return entries, nil
 }
 
-// saveUnlocked writes entries atomically with user-only permissions.
+// saveUnlocked writes entries atomically with user-only permissions enforced
+// through securefs (0600 on Unix, protected user-only DACL on Windows).
+// The directory has already been validated by Set before this is called.
 func (f *FileStore) saveUnlocked(entries map[string]string) error {
 	dir := filepath.Dir(f.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("vault: file backend: create dir %s: %w", dir, err)
-	}
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return fmt.Errorf("vault: file backend: marshal: %w", err)
@@ -168,7 +163,10 @@ func (f *FileStore) saveUnlocked(entries map[string]string) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("vault: file backend: close temp file: %w", err)
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
+	// Use securefs.SecureFile for platform-correct user-only permissions
+	// (0600 on Unix, protected user-only DACL on Windows). A bare
+	// os.Chmod(0600) sets no Windows ACL and would regress protection.
+	if err := securefs.SecureFile(tmpName); err != nil {
 		return fmt.Errorf("vault: file backend: secure temp file: %w", err)
 	}
 	if err := os.Rename(tmpName, f.path); err != nil {
