@@ -42,6 +42,11 @@ var (
 	// ErrCorrupted reports that an entry exists but its content cannot be
 	// decoded or failed integrity verification.
 	ErrCorrupted = errors.New("vault: entry corrupted")
+	// ErrTooLarge reports that a value exceeds the backend's size limit
+	// (e.g. Windows Credential Manager 2560-byte password limit, macOS
+	// Keychain ~3000-byte combined limit). Distinct from permission denied:
+	// the OS accepted the request but the value is too big.
+	ErrTooLarge = errors.New("vault: value exceeds backend size limit")
 )
 
 // Store is the injectable credential-store interface. Implementations must
@@ -135,6 +140,10 @@ func NewNamespaced(inner Store, installationID string) (*Namespaced, error) {
 
 // InstallationID returns the installation scope of this store.
 func (n *Namespaced) InstallationID() string { return n.installationID }
+
+// Inner returns the wrapped backend store, for type assertions in callers
+// that need backend-specific behavior (e.g. corruption checks).
+func (n *Namespaced) Inner() Store { return n.inner }
 
 // BackendName returns the wrapped backend's name.
 func (n *Namespaced) BackendName() string { return n.inner.BackendName() }

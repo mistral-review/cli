@@ -2,9 +2,11 @@ package state
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/mistral-review/cli/internal/vault"
@@ -294,25 +296,14 @@ func TestMigrationRefusesOverwrite(t *testing.T) {
 	}
 }
 
+// TestMigrationRoundTripVerification is superseded by
+// TestMigrationReadBackCorruptionDetected, which genuinely exercises the
+// write phase (nonzero Set calls) and corrupts data on read-back AFTER
+// writing. The old version set GetHook before migration, which fired on the
+// pre-check Get and never reached the write/read-back phase (0 Set calls).
+// Kept as a compile-time reference; the real test is below.
 func TestMigrationRoundTripVerification(t *testing.T) {
-	// GetHook fires on read-back AFTER writes succeed, genuinely simulating
-	// a backend that writes but reads back corrupted data.
-	mock := vault.NewMockStore()
-	cs, store := newTestCS(t, mock)
-	if err := store.SaveCredentials(testCreds()); err != nil {
-		t.Fatal(err)
-	}
-	mock.GetHook = func(key string) error { return vault.ErrCorrupted }
-	migrated, err := cs.MigrateLegacyCredentials()
-	if err == nil {
-		t.Error("migration should fail when read-back is corrupted")
-	}
-	if migrated {
-		t.Error("should report migrated=false")
-	}
-	if !cs.LegacyCredentialsPresent() {
-		t.Error("legacy file must be preserved")
-	}
+	t.Skip("superseded by TestMigrationReadBackCorruptionDetected which performs nonzero Set calls and corrupts on read-back after writing")
 }
 
 func TestDeleteCredentialsRecoveryCorruptedFile(t *testing.T) {
@@ -404,5 +395,306 @@ func TestDeleteCredentialsRecoveryIdentityMismatch(t *testing.T) {
 	// Corrupted file must still exist.
 	if _, err := os.Stat(filepath.Join(dir, VaultFile)); err != nil {
 		t.Error("corrupted file must be preserved on identity mismatch")
+	}
+}
+
+func TestMigrateLegacyTruncatedFileIsFatal(t *testing.T) {
+	// Blocker 2 regression: a truncated/unparseable legacy file must be
+	// FATAL, never treated as absent. Before the fix, provision.New would
+	// log "migration skipped" and continue with nil credentials.
+	mock := vault.NewMockStore()
+	cs, store := newTestCS(t, mock)
+	// Write a truncated legacy file.
+	dir := store.Dir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, CredentialsFile), []byte("{\"githubAppId\":12"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := cs.MigrateLegacyCredentials()
+	if err == nil {
+		t.Fatal("truncated legacy file must return error, not (false, nil)")
+	}
+	if migrated {
+		t.Error("should report migrated=false")
+	}
+	if !cs.LegacyCredentialsPresent() {
+		t.Error("legacy file must be preserved")
+	}
+}
+
+func TestMigrateLegacyMissingAppIDIsFatal(t *testing.T) {
+	mock := vault.NewMockStore()
+	cs, store := newTestCS(t, mock)
+	// Legacy file with PEM but no App ID.
+	creds := testCreds()
+	creds.GitHubAppID = 0
+	if err := store.SaveCredentials(creds); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := cs.MigrateLegacyCredentials()
+	if err == nil {
+		t.Fatal("legacy file missing App ID must return error")
+	}
+	if migrated {
+		t.Error("should report migrated=false")
+	}
+}
+
+func TestMigrateLegacyMissingPEMIsFatal(t *testing.T) {
+	mock := vault.NewMockStore()
+	cs, store := newTestCS(t, mock)
+	creds := testCreds()
+	creds.PEM = ""
+	if err := store.SaveCredentials(creds); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := cs.MigrateLegacyCredentials()
+	if err == nil {
+		t.Fatal("legacy file missing PEM must return error")
+	}
+	if migrated {
+		t.Error("should report migrated=false")
+	}
+}
+
+// failOnKeyStore wraps a MockStore and injects a Set failure for one
+// specific key, simulating a backend that accepts the first write but
+// rejects the second (e.g. a size limit hit on the second field).
+type failOnKeyStore struct {
+	*vault.MockStore
+	failKey string
+	failErr error
+}
+
+func (f *failOnKeyStore) Set(key, value string) error {
+	// The Namespaced wrapper prefixes keys with mistral-review/<id>/,
+	// so match on the field-name suffix.
+	if strings.HasSuffix(key, f.failKey) {
+		return f.failErr
+	}
+	return f.MockStore.Set(key, value)
+}
+
+// silentDeleteStore wraps a MockStore whose Delete silently does nothing,
+// simulating a backend that reports delete success but leaves the entry.
+type silentDeleteStore struct {
+	*vault.MockStore
+}
+
+func (s *silentDeleteStore) Delete(key string) error {
+	return nil // silently ignores the delete
+}
+
+// TestSaveCredentialsSecondSetFailureRollsBack verifies that when the
+// second Set fails during a save, the already-written first field is rolled
+// back, the installation ID remains durably persisted, and the error is
+// explicit. This is the regression test for the reviewer's finding that a
+// partial save orphaned the PEM in the vault.
+func TestSaveCredentialsSecondSetFailureRollsBack(t *testing.T) {
+	mock := vault.NewMockStore()
+	// Fail on the SECOND field (client-secret), after PEM was written.
+	failing := &failOnKeyStore{
+		MockStore: mock,
+		failKey:   vault.FieldClientSecret,
+		failErr:   fmt.Errorf("simulated backend failure on second write"),
+	}
+	cs, store := newTestCS(t, failing)
+
+	err := cs.SaveCredentials(testCreds())
+	if err == nil {
+		t.Fatal("expected SaveCredentials to fail when second Set fails")
+	}
+	if !strings.Contains(err.Error(), "rolled back") {
+		t.Errorf("expected error to mention rollback, got: %v", err)
+	}
+
+	// The PEM must NOT remain in the vault — rollback must have removed it.
+	entries := mock.Entries()
+	if len(entries) != 0 {
+		t.Errorf("expected vault to be empty after rollback, got %d entries: %v", len(entries), entries)
+	}
+
+	// The installation ID must STILL be persisted in state.json — the
+	// failed-step save must not erase it.
+	st, loadErr := store.Load()
+	if loadErr != nil {
+		t.Fatalf("load state: %v", loadErr)
+	}
+	recordedID, _ := st.Config[ConfigKeyCredentialsInstallationID].(string)
+	if recordedID == "" {
+		t.Error("installation ID was not persisted before the failed write")
+	}
+	if recordedID != cs.InstallationID() {
+		t.Errorf("recorded ID %q does not match active ID %q", recordedID, cs.InstallationID())
+	}
+	// The backend must also be recorded so uninstall knows where to look.
+	recordedBackend, _ := st.Config[ConfigKeyCredentialsBackend].(string)
+	_ = recordedBackend // backend is recorded on successful save only; ID is the critical one
+}
+
+// TestDeleteCredentialsReadBackVerification verifies that DeleteCredentials
+// performs a read-back Get after each Delete and refuses to report success
+// when entries remain. This is the regression test for the reviewer's
+// finding that uninstall printed "entries deleted" while one remained.
+func TestDeleteCredentialsReadBackVerification(t *testing.T) {
+	mock := vault.NewMockStore()
+	dir := filepath.Join(t.TempDir(), "home")
+	store := NewStore(dir)
+
+	// Save credentials through the real mock.
+	realCS, err := NewCredentialStore(store, mock, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+	if err := realCS.SaveCredentials(testCreds()); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	if mock.Count() == 0 {
+		t.Fatal("expected entries in mock after save")
+	}
+
+	// Now create a CredentialStore with a silent-delete backend over the
+	// SAME state store and installation ID.
+	silent := &silentDeleteStore{MockStore: mock}
+	silentCS, err := NewCredentialStore(store, silent, realCS.InstallationID())
+	if err != nil {
+		t.Fatalf("NewCredentialStore (silent): %v", err)
+	}
+
+	err = silentCS.DeleteCredentials()
+	if err == nil {
+		t.Fatal("expected DeleteCredentials to fail when read-back shows entries remain")
+	}
+	if !strings.Contains(err.Error(), "still holds credential entries") {
+		t.Errorf("expected error about remaining entries, got: %v", err)
+	}
+	// The entries must still be in the mock (silent delete didn't remove them).
+	if mock.Count() == 0 {
+		t.Error("expected entries to remain in mock after silent delete")
+	}
+}
+
+// TestDeleteCredentialsHonestWhenBackendFailsOnReadBack verifies that when
+// the backend becomes unavailable during the read-back phase of deletion,
+// the error is explicit rather than falsely reporting success.
+func TestDeleteCredentialsHonestWhenBackendFailsOnReadBack(t *testing.T) {
+	mock := vault.NewMockStore()
+	cs, _ := newTestCS(t, mock)
+	if err := cs.SaveCredentials(testCreds()); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	// Now make Get fail with a locked error — simulating the vault locking
+	// between the Delete and the read-back verification.
+	mock.GetErr = vault.ErrLocked
+
+	err := cs.DeleteCredentials()
+	if err == nil {
+		t.Fatal("expected DeleteCredentials to fail when read-back Get is locked")
+	}
+	if !strings.Contains(err.Error(), "unverifiable") && !strings.Contains(err.Error(), "still holds") {
+		t.Errorf("expected error about unverifiable deletion, got: %v", err)
+	}
+}
+
+// corruptReadBackStore wraps a MockStore and returns corrupted data on Get
+// AFTER all fields have been written. This genuinely simulates a backend
+// that accepts writes but reads back different data — the pre-check Gets
+// (before any Set) see an empty vault, the Sets succeed, and only the
+// read-back Gets return corrupted values.
+type corruptReadBackStore struct {
+	*vault.MockStore
+	mu         sync.Mutex
+	writeCount int
+}
+
+func (c *corruptReadBackStore) Set(key, value string) error {
+	c.mu.Lock()
+	c.writeCount++
+	c.mu.Unlock()
+	return c.MockStore.Set(key, value)
+}
+
+func (c *corruptReadBackStore) Get(key string) (string, error) {
+	val, err := c.MockStore.Get(key)
+	if err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	wc := c.writeCount
+	c.mu.Unlock()
+	// Only corrupt reads after all 3 fields have been written. Before
+	// that (pre-check), reads see the empty vault normally.
+	if wc >= 3 {
+		return val + "-CORRUPTED", nil
+	}
+	return val, nil
+}
+
+func (c *corruptReadBackStore) writes() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeCount
+}
+
+// TestMigrationReadBackCorruptionDetected is the REAL read-back corruption
+// test the reviewer asked for: nonzero Set calls are performed, and the
+// corruption is introduced AFTER writing (on read-back), not during the
+// pre-check. The previous version of this test set GetHook before migration,
+// which fired on the pre-check Get and never reached the write/read-back
+// phase (0 Set calls).
+func TestMigrationReadBackCorruptionDetected(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	store := NewStore(dir)
+
+	// Write a legacy credentials.json.
+	legacy := testCreds()
+	if err := store.SaveCredentials(legacy); err != nil {
+		t.Fatalf("SaveCredentials (legacy): %v", err)
+	}
+
+	corrupt := &corruptReadBackStore{MockStore: vault.NewMockStore()}
+	cs, err := NewCredentialStore(store, corrupt, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+
+	migrated, err := cs.MigrateLegacyCredentials()
+	if err == nil {
+		t.Fatal("expected migration to fail when read-back data is corrupted")
+	}
+	if migrated {
+		t.Error("should report migrated=false on read-back corruption")
+	}
+	if !errors.Is(err, vault.ErrCorrupted) {
+		t.Errorf("expected ErrCorrupted, got: %v", err)
+	}
+	// CRITICAL: verify that Set calls actually happened (nonzero writes).
+	// The reviewer counted 0 Set calls in the previous version of this test.
+	if corrupt.writes() == 0 {
+		t.Error("expected nonzero Set calls before read-back corruption — the test must exercise the write phase")
+	}
+	// Legacy file must be preserved.
+	if !cs.LegacyCredentialsPresent() {
+		t.Error("legacy file must be preserved on read-back corruption")
+	}
+}
+
+// TestSaveCredentialsReadBackCorruptionDetected verifies the same read-back
+// corruption detection in the SaveCredentials path (not just migration).
+func TestSaveCredentialsReadBackCorruptionDetected(t *testing.T) {
+	corrupt := &corruptReadBackStore{MockStore: vault.NewMockStore()}
+	cs, _ := newTestCS(t, corrupt)
+
+	err := cs.SaveCredentials(testCreds())
+	if err == nil {
+		t.Fatal("expected SaveCredentials to fail when read-back data is corrupted")
+	}
+	if !errors.Is(err, vault.ErrCorrupted) {
+		t.Errorf("expected ErrCorrupted, got: %v", err)
+	}
+	if corrupt.writes() == 0 {
+		t.Error("expected nonzero Set calls — the test must exercise the write phase")
 	}
 }

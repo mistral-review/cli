@@ -35,7 +35,10 @@ Reporting in the repository settings for this channel to accept reports.
 
 - **Never paste real credentials, API keys, tokens, or private keys.** Use
   placeholder values and reproduce with test accounts you own. In
-  particular, never share the contents of `~/.mistral-review/credentials.json`.
+  particular, never share the contents of your credential store — whether
+  that is the OS keychain/Credential Manager/Secret Service entry, the
+  `vault-credentials.json` file (explicit file backend), or a legacy
+  `~/.mistral-review/credentials.json`.
 - Do not include other users' data or code from private repositories.
 
 ## Response

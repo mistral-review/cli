@@ -247,20 +247,20 @@ func New(deps Deps) (*Engine, error) {
 	e := &Engine{deps: deps, st: st, pollInterval: 10 * time.Second}
 	if deps.Credentials != nil {
 		// Attempt migration of a legacy credentials.json before loading.
-		// A migration failure with a VALID legacy file is FATAL: continuing
-		// with nil credentials could create a second GitHub App or deploy
-		// before failing on secrets. Only a missing/invalid legacy file is
-		// non-fatal (nothing valid to migrate).
+		// ANY legacy file that exists but cannot be read, parsed, validated
+		// or migrated is FATAL — it must never be treated as absent.
+		// Continuing with nil credentials could create a second GitHub App
+		// or deploy before failing on secrets. The only non-fatal case is
+		// when no legacy file exists at all (fresh install).
 		migrated, migErr := deps.Credentials.MigrateLegacyCredentials()
 		if migErr != nil {
-			// Check if the legacy file still exists and is valid — if so,
-			// the migration failure is fatal.
 			if deps.Credentials.LegacyCredentialsPresent() {
-				if legacy, loadErr := deps.Store.LoadCredentials(); loadErr == nil && legacy.GitHubAppID != 0 && legacy.PEM != "" {
-					return nil, fmt.Errorf("credential migration failed with a valid legacy credentials.json present: %w — resolve the vault backend issue or remove the legacy file manually before continuing", migErr)
-				}
+				return nil, fmt.Errorf("credential migration failed and a legacy credentials.json exists: %w — resolve the vault backend issue, fix or remove the legacy file manually, then retry", migErr)
 			}
-			e.log("credential migration skipped: %v (no valid legacy file; will retry on next run)", migErr)
+			// Migration failed but no legacy file exists — this can happen
+			// when the file was removed between the existence check and the
+			// read. Log and continue; the next run will see a clean state.
+			e.log("credential migration failed but no legacy file present: %v", migErr)
 		}
 		if migrated {
 			e.log("migrated legacy credentials.json into vault backend %q (installation %s)", deps.Credentials.BackendName(), deps.Credentials.InstallationID())

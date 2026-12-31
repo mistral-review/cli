@@ -2,6 +2,7 @@ package vault
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -113,6 +114,16 @@ func (f *FileStore) Delete(key string) error {
 		return nil
 	}
 	return f.saveUnlocked(entries)
+}
+
+// IsCorrupted reports whether the backing file exists but cannot be parsed
+// as valid JSON. Used by recovery to detect corruption with typed errors
+// instead of substring matching on error messages.
+func (f *FileStore) IsCorrupted() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, err := f.loadUnlocked()
+	return errors.Is(err, ErrCorrupted)
 }
 
 // load reads and decodes the backing file. A missing file is an empty store.

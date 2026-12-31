@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/mistral-review/cli/internal/doctor"
 	"github.com/mistral-review/cli/internal/github"
@@ -228,7 +229,7 @@ func addCommonFlags(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.releaseBaseURL, "release-base-url", envOr("MISTRAL_REVIEW_RELEASE_BASE_URL", release.DefaultBaseURL), "worker release download base URL")
 	fs.StringVar(&c.githubAPIURL, "github-api-url", envOr("MISTRAL_REVIEW_GITHUB_API_URL", github.DefaultAPIBase), "GitHub API base URL")
 	fs.StringVar(&c.mistralAPIURL, "mistral-api-url", envOr("MISTRAL_REVIEW_MISTRAL_API_URL", mistralapi.DefaultBaseURL), "Mistral API base URL")
-	fs.StringVar(&c.credentialsBackend, "credentials-backend", envOr("MISTRAL_REVIEW_CREDENTIALS_BACKEND", "auto"), "credential storage backend: auto (native OS vault when available, explicit file fallback otherwise) or file (restricted-file fallback for headless/CI)")
+	fs.StringVar(&c.credentialsBackend, "credentials-backend", envOr("MISTRAL_REVIEW_CREDENTIALS_BACKEND", "auto"), "credential storage backend: auto (prefer native OS vault; FAILS with guidance when unavailable — never silent plaintext) or file (explicit restricted-file opt-in for headless/CI)")
 	return c
 }
 
@@ -261,9 +262,11 @@ var newVaultBackend = newVaultBackendDefault
 // FAILS with actionable guidance — it never silently selects the plaintext
 // file backend. The file backend requires explicit opt-in via
 // --credentials-backend file. A backend recorded in state.json from a
-// previous run always wins over the flag: no hidden downgrade, and a safe
-// file-to-native migration path is provided when native support becomes
-// available.
+// previous run always wins over the flag: no hidden downgrade. Users who
+// initially chose file and later want native vault storage can migrate by
+// running setup again with --credentials-backend auto after making the
+// native vault available; the overwrite guard requires explicit confirmation
+// via SaveCredentialsOverwrite.
 func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store, error) {
 	// If state.json already records a backend, honor it: never silently
 	// switch backends underneath an existing installation.
@@ -296,6 +299,68 @@ func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store
 	default:
 		return nil, fmt.Errorf("unknown credentials backend %q (supported: auto, file, keychain, wincred, secret-service)", name)
 	}
+}
+
+// newVaultBackendReadOnly is the seam for constructing a vault backend
+// without probing. Tests override it to inject mock backends. Production
+// uses newVaultBackendReadOnlyDefault.
+var newVaultBackendReadOnly = newVaultBackendReadOnlyDefault
+
+// newVaultBackendReadOnlyDefault constructs a vault backend by name WITHOUT
+// calling Available() (no canary probe). Used by doctor and uninstall.
+func newVaultBackendReadOnlyDefault(name, stateDir string) vault.Store {
+	switch name {
+	case "file":
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile))
+	default:
+		// "auto", "", and explicit native backend names all map to the
+		// keyring store. Availability is determined by read-only Get calls
+		// in ProbeCredentials, not by a Set/Delete canary.
+		return vault.NewKeyringStore()
+	}
+}
+
+// credentialStoreReadOnly builds the credential store WITHOUT probing the
+// vault backend. Used by doctor and uninstall, which must not trigger the
+// canary Set/Delete probe. Returns (nil, nil) when no credential backend is
+// recorded in state.json and no vault file exists — there is nothing in any
+// vault to read or delete, and callers (doctor, uninstall) handle a nil
+// store by falling back to legacy-file reporting/cleanup.
+func (c *commonFlags) credentialStoreReadOnly() (*state.CredentialStore, error) {
+	store, err := c.store()
+	if err != nil {
+		return nil, err
+	}
+	st, err := store.LoadOrNew()
+	if err != nil {
+		// Corrupt state.json: return the error so the caller can report it
+		// through its own reporting path (doctor's full report, uninstall's
+		// error message) rather than early-exiting with a bare error.
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("state: cannot load state.json: %w", err)
+		}
+		st = state.NewState(time.Now())
+	}
+	// Determine the backend name without probing.
+	name := c.credentialsBackend
+	recorded := false
+	if r, ok := st.Config[state.ConfigKeyCredentialsBackend].(string); ok && r != "" {
+		name = r
+		recorded = true
+	}
+	// Headless legacy recovery: when no backend was ever recorded and no
+	// vault file exists, there are no vault entries to read or delete.
+	// Return nil so uninstall can proceed with local-state wipe (which
+	// removes any legacy credentials.json) without requiring a native
+	// vault probe that would fail on a headless machine.
+	if !recorded && (name == "auto" || name == "") {
+		vaultPath := filepath.Join(store.Dir(), state.VaultFile)
+		if _, statErr := os.Stat(vaultPath); os.IsNotExist(statErr) {
+			return nil, nil
+		}
+	}
+	backend := newVaultBackendReadOnly(name, store.Dir())
+	return state.NewCredentialStore(store, backend, "")
 }
 
 // credentialStore builds the installation-scoped credential store for this
@@ -759,9 +824,13 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
-	credStore, err := common.credentialStore()
-	if err != nil {
-		return err
+	// Build the credential store without probing. If it fails (e.g. corrupt
+	// state.json), pass nil to doctor.Run — doctor loads state itself and
+	// reports the failure in its own full report format, rather than us
+	// early-exiting with a bare error that skips every other check.
+	credStore, credErr := common.credentialStoreReadOnly()
+	if credErr != nil {
+		credStore = nil
 	}
 	report := doctor.Run(ctx, doctor.Deps{
 		Store:       store,
@@ -796,9 +865,18 @@ func runUninstall(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	if err != nil {
 		return err
 	}
-	credStore, err := common.credentialStore()
-	if err != nil {
-		return err
+	// Use the read-only (no-probe) credential store for uninstall. A native
+	// vault probe does Set/Delete canary writes, which would fail on a
+	// headless machine and block uninstall entirely — even when the recorded
+	// backend is "file" and no probe is needed. When no backend was recorded
+	// and no vault file exists, credentialStoreReadOnly returns nil and
+	// uninstall proceeds with local-state wipe only (handling any legacy
+	// credentials.json via Store.Wipe). When the store cannot be built at
+	// all (e.g. corrupt state.json), pass nil so uninstall.Run can report
+	// the state failure through its own path.
+	credStore, credErr := common.credentialStoreReadOnly()
+	if credErr != nil {
+		credStore = nil
 	}
 	ui := terminalui.NewWithTheme(stdin, stdout, theme)
 	return uninstall.Run(ctx, uninstall.Deps{

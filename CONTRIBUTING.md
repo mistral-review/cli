@@ -46,9 +46,14 @@ such as `feat`, `fix`, `refactor`, `docs`, `test`, or `chore`.
 ## Secrets and credentials
 
 - Never commit secrets. The CLI reads `MISTRAL_API_KEY` from the
-  environment at call time and never persists it; credentials live only in
-  `~/.mistral-review/credentials.json` (0600, directory 0700). Never copy
-  that file or its contents into the repo, tests, logs, issues, or PRs.
+  environment at call time and never persists it. GitHub App credentials
+  are stored in the OS credential vault by default (macOS Keychain,
+  Windows Credential Manager, Linux Secret Service), scoped to a random
+  per-installation ID. The explicit `--credentials-backend file` fallback
+  stores them in `vault-credentials.json` (0600, directory 0700) inside
+  the state directory. Legacy installs may still have
+  `~/.mistral-review/credentials.json`. Never copy any of these or their
+  contents into the repo, tests, logs, issues, or PRs.
 - Read [docs/security.md](docs/security.md) before changing anything that
   handles credentials, the local web assistant, or the GitHub callback flow.
 - Release plumbing (`.goreleaser.yaml`, `.github/workflows/release.yaml`)

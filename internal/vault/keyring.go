@@ -126,7 +126,7 @@ func (k *KeyringStore) Get(key string) (string, error) {
 func (k *KeyringStore) Set(key, value string) error {
 	if err := keyring.Set(k.service, key, value); err != nil {
 		if errors.Is(err, keyring.ErrSetDataTooBig) {
-			return fmt.Errorf("%w: credential value of %d bytes exceeds the native vault size limit on this platform (Windows: 2560-byte password limit; macOS: ~3000 bytes combined). Use --credentials-backend file for large credentials, or use a smaller key. The value was NOT truncated or split", ErrPermissionDenied, len(value))
+			return fmt.Errorf("%w: credential value of %d bytes exceeds the native vault size limit on this platform (Windows: 2560-byte password limit; macOS: ~3000 bytes combined). Use --credentials-backend file for large credentials, or use a smaller key. The value was NOT truncated or split", ErrTooLarge, len(value))
 		}
 		return classifyKeyringError(err, "set")
 	}
@@ -143,6 +143,13 @@ func (k *KeyringStore) Delete(key string) error {
 }
 
 // classifyKeyringError maps go-keyring errors to vault sentinel errors.
+// Matching is done against the lowercased message with lowercased patterns
+// to avoid case-sensitivity bugs. Actual error forms per platform:
+//   - macOS: "exit status 36" (interaction not allowed / keychain locked),
+//     "exit status 51" (auth failed), "User interaction is required"
+//   - Windows: "Access is denied." (note: "is" between access and denied)
+//   - Linux: "failed to unlock correct collection" (prompt dismissed),
+//     "org.freedesktop.DBus.Error..." (no session bus), "Cannot autolaunch D-Bus"
 func classifyKeyringError(err error, op string) error {
 	if err == nil {
 		return nil
@@ -150,22 +157,39 @@ func classifyKeyringError(err error, op string) error {
 	if errors.Is(err, keyring.ErrNotFound) {
 		return fmt.Errorf("%w: %s", ErrNotFound, op)
 	}
+	if errors.Is(err, keyring.ErrSetDataTooBig) {
+		return fmt.Errorf("%w: %s: value exceeds native vault size limit", ErrTooLarge, op)
+	}
 	msg := strings.ToLower(err.Error())
 	switch {
+	// Locked: keychain/collection is locked or user interaction was
+	// dismissed. macOS exit status 36 = errSecInteractionNotAllowed.
 	case strings.Contains(msg, "locked"),
 		strings.Contains(msg, "user interaction is required"),
-		strings.Contains(msg, "could not unlock"):
+		strings.Contains(msg, "could not unlock"),
+		strings.Contains(msg, "failed to unlock"),
+		strings.Contains(msg, "exit status 36"),
+		strings.Contains(msg, "interaction not allowed"),
+		strings.Contains(msg, "prompt dismissed"):
 		return fmt.Errorf("%w: %s: %s (unlock the keyring and retry)", ErrLocked, op, err) //nolint:errorlint // sentinel wrapped with %w; original error included as context
+	// Permission denied: OS refused access. macOS exit status 51 =
+	// errSecAuthFailed. Windows: "Access is denied." (with "is").
 	case strings.Contains(msg, "permission"),
+		strings.Contains(msg, "access is denied"),
 		strings.Contains(msg, "access denied"),
-		strings.Contains(msg, "authorization"):
+		strings.Contains(msg, "authorization"),
+		strings.Contains(msg, "exit status 51"),
+		strings.Contains(msg, "auth failed"):
 		return fmt.Errorf("%w: %s: %s", ErrPermissionDenied, op, err) //nolint:errorlint // sentinel wrapped with %w; original error included as context
+	// Unavailable: no backend reachable. All patterns are lowercased to
+	// match against the lowercased message.
 	case strings.Contains(msg, "no such host"),
 		strings.Contains(msg, "connection refused"),
-		strings.Contains(msg, "org.freedesktop.DBus"),
+		strings.Contains(msg, "org.freedesktop.dbus"),
 		strings.Contains(msg, "secret service"),
 		strings.Contains(msg, "cannot autolaunch"),
-		strings.Contains(msg, "dbus"):
+		strings.Contains(msg, "dbus"),
+		strings.Contains(msg, "no session bus"):
 		return fmt.Errorf("%w: %s: %s (no accessible Secret Service daemon; on headless Linux use --credentials-backend file explicitly, or start gnome-keyring-daemon)", ErrUnavailable, op, err) //nolint:errorlint // sentinel wrapped with %w; original error included as context
 	default:
 		return fmt.Errorf("%w: %s: %s", ErrUnavailable, op, err) //nolint:errorlint // sentinel wrapped with %w; original error included as context

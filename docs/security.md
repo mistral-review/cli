@@ -158,6 +158,24 @@ assistant.
   go-keyring API contract and tested with mock/file backends. Real
   macOS/Windows/Linux vault validation remains a release check; see
   [limits.md](limits.md).
+- **Platform access models and limitations**:
+  - **macOS**: go-keyring invokes `/usr/bin/security` as a subprocess,
+    passing the secret via stdin (never as a command-line argument, so it
+    does not appear in process listings). The first access may trigger a
+    macOS keychain authorization prompt; subsequent accesses depend on the
+    keychain's ACL for the creating application. Over SSH without a window
+    server session, `security` may fail with "User interaction is required"
+    (classified as locked) — use the explicit file backend in that case.
+  - **Windows**: go-keyring uses the Credential Manager API (CredWrite/
+    CredRead/CredDelete) with DPAPI protection at the OS level. Generic
+    credentials are limited to 2560 bytes per value.
+  - **Linux**: go-keyring uses the Secret Service D-Bus API. On headless
+    machines or over SSH without a D-Bus session bus, the call fails with
+    "Cannot autolaunch D-Bus" (classified as unavailable). When a keyring
+    daemon is running but locked, an unlock prompt may appear on the
+    session's display — over SSH this prompt is not visible and the call
+    may block until dismissed or timed out by the desktop environment.
+    For SSH/headless/CI, explicitly select `--credentials-backend file`.
 - **No silent plaintext fallback**: when the configured backend fails
   (locked, unavailable, permission denied, corrupted), the error is returned
   to the caller. The CLI never transparently writes credentials.json as a

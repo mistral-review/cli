@@ -54,6 +54,11 @@ func TestMain(m *testing.M) {
 	newVaultBackend = func(name, stateDir string, st *state.State) (vault.Store, error) {
 		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
 	}
+	// Also seam the read-only backend factory (used by doctor/uninstall) so
+	// those paths never touch the real OS keychain either.
+	newVaultBackendReadOnly = func(name, stateDir string) vault.Store {
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile))
+	}
 	os.Exit(m.Run())
 }
 

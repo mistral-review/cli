@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/mistral-review/cli/internal/vault"
@@ -131,6 +130,19 @@ func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 	// Verify the installation ID matches what was persisted.
 	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
 		return nil, fmt.Errorf("state: installation ID mismatch: state.json records %q but the active installation ID is %q; the state directory may have been copied or moved — restore the original state or re-run setup", recordedID, c.installationID)
+	}
+	// Verify the recorded canonical state directory matches the current one.
+	// This catches copied state directories: copying state.json to another
+	// directory copies the installation ID too, but the recorded state dir
+	// won't match the current path.
+	if recordedDir, ok := st.Config[ConfigKeyCredentialsStateDir].(string); ok && recordedDir != "" {
+		currentDir, err := filepath.Abs(c.stateStore.Dir())
+		if err == nil {
+			currentDir = filepath.Clean(currentDir)
+			if recordedDir != currentDir {
+				return nil, fmt.Errorf("state: state directory mismatch: state.json was recorded for %q but the current directory is %q; the state directory may have been copied or moved — restore the original --home path or re-run setup", recordedDir, currentDir)
+			}
+		}
 	}
 	creds := &Credentials{
 		GitHubAppID:   st.Resources.GitHubAppID,
@@ -262,10 +274,25 @@ func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverw
 		vault.FieldClientSecret:  creds.ClientSecret,
 		vault.FieldWebhookSecret: creds.WebhookSecret,
 	}
+	// Track which fields were successfully written so we can roll back on
+	// partial failure. Without rollback, a failure on the second Set would
+	// orphan the first field's secret in the vault.
+	var written []string
 	for _, field := range vault.Fields {
 		if err := c.vault.Set(field, values[field]); err != nil {
-			return fmt.Errorf("state: save credential %s to vault backend %q: %w", field, c.vault.BackendName(), err)
+			// Roll back already-written fields on a best-effort basis.
+			var rollErrs []string
+			for _, wf := range written {
+				if rbErr := c.vault.Delete(wf); rbErr != nil {
+					rollErrs = append(rollErrs, fmt.Sprintf("%s: %v", wf, rbErr))
+				}
+			}
+			if len(rollErrs) > 0 {
+				return fmt.Errorf("state: save credential %s to vault backend %q: %w — ROLLBACK ALSO FAILED for %v; vault may contain orphaned entries for installation %s; run `mistral-review uninstall` to clean up or delete entries manually", field, c.vault.BackendName(), err, rollErrs, c.installationID)
+			}
+			return fmt.Errorf("state: save credential %s to vault backend %q: %w (rolled back %d already-written field(s))", field, c.vault.BackendName(), err, len(written))
 		}
+		written = append(written, field)
 	}
 	// Read back and verify the round trip before persisting metadata.
 	for _, field := range vault.Fields {
@@ -316,17 +343,23 @@ func (c *CredentialStore) DeleteCredentialsRecovery() (bool, error) {
 	if err == nil {
 		return false, nil
 	}
-	// If the error is NOT a corruption error, return it as-is.
-	if !errors.Is(err, vault.ErrCorrupted) {
-		// Check if any field delete failed with corruption.
-		if !strings.Contains(err.Error(), "corrupted") && !strings.Contains(err.Error(), "parse") {
-			return false, err
-		}
-	}
 	// Only recover for the file backend — native backends must never have
 	// their entries bulk-deleted.
 	if c.vault.BackendName() != vault.FileStoreName {
-		return false, fmt.Errorf("state: recovery only available for file backend, not %q: %w", c.vault.BackendName(), err)
+		return false, err
+	}
+	// Check for corruption using TYPED errors, not substring matching.
+	// Substring matching on "parse" or "corrupted" can false-positive on
+	// directory names (e.g. a state directory named "parser").
+	// Instead, directly probe the FileStore: if its load fails with
+	// ErrCorrupted, the file is genuinely corrupted.
+	fileBackend, ok := c.vaultBackendAsFileStore()
+	if !ok {
+		return false, err
+	}
+	if !fileBackend.IsCorrupted() {
+		// Not a corruption issue — return the original error as-is.
+		return false, err
 	}
 	// Verify installation identity before removing anything.
 	st, loadErr := c.stateStore.Load()
@@ -375,15 +408,52 @@ func (c *CredentialStore) DeleteCredentials() error {
 	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
 		return fmt.Errorf("state: refuse to delete credentials: state.json records installation ID %q but the active ID is %q; the state directory may have been copied or moved — refusing to delete entries that may be orphaned", recordedID, c.installationID)
 	}
+	// Also verify the recorded canonical state directory matches. This
+	// catches copied state directories where the installation ID was copied
+	// along with state.json but the directory path differs.
+	if recordedDir, ok := st.Config[ConfigKeyCredentialsStateDir].(string); ok && recordedDir != "" {
+		currentDir, err := filepath.Abs(c.stateStore.Dir())
+		if err == nil {
+			currentDir = filepath.Clean(currentDir)
+			if recordedDir != currentDir {
+				return fmt.Errorf("state: refuse to delete credentials: state.json was recorded for directory %q but the current directory is %q; the state directory may have been copied — refusing to delete entries that belong to the original installation", recordedDir, currentDir)
+			}
+		}
+	}
 
 	var errs []string
 	for _, field := range vault.Fields {
 		if err := c.vault.Delete(field); err != nil {
-			errs = append(errs, fmt.Sprintf("%s: %v", field, err))
+			// ErrNotFound on delete is fine — the entry is already gone.
+			if !errors.Is(err, vault.ErrNotFound) {
+				errs = append(errs, fmt.Sprintf("%s: %v", field, err))
+			}
 		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("state: delete credentials from vault backend %q: %v", c.vault.BackendName(), errs)
+	}
+	// Read-back verification: after Delete, every field MUST return
+	// ErrNotFound. If any field still returns a value, the deletion did not
+	// actually happen (e.g. a backend that silently ignores deletes) and we
+	// must NOT report success — the caller (uninstall) would otherwise
+	// print "entries deleted" while secrets remain in the vault.
+	var remaining []string
+	for _, field := range vault.Fields {
+		val, getErr := c.vault.Get(field)
+		if getErr == nil && val != "" {
+			remaining = append(remaining, field)
+			continue
+		}
+		if getErr != nil && !errors.Is(getErr, vault.ErrNotFound) {
+			// A locked/unavailable backend on read-back means we cannot
+			// confirm deletion. Report it honestly rather than claiming
+			// success.
+			remaining = append(remaining, fmt.Sprintf("%s (unverifiable: %v)", field, getErr))
+		}
+	}
+	if len(remaining) > 0 {
+		return fmt.Errorf("state: vault backend %q still holds credential entries after delete: %v — deletion could not be verified; resolve the backend issue and rerun uninstall", c.vault.BackendName(), remaining)
 	}
 	delete(st.Config, ConfigKeyCredentialsBackend)
 	delete(st.Config, ConfigKeyCredentialsInstallationID)
@@ -395,6 +465,20 @@ func (c *CredentialStore) DeleteCredentials() error {
 		return fmt.Errorf("state: clear credential metadata: %w", err)
 	}
 	return nil
+}
+
+// vaultBackendAsFileStore returns the underlying FileStore if the vault
+// backend is a file backend, or nil otherwise. Used by recovery to check
+// corruption with typed errors instead of substring matching.
+func (c *CredentialStore) vaultBackendAsFileStore() (*vault.FileStore, bool) {
+	fs, ok := c.vaultInner().(*vault.FileStore)
+	return fs, ok
+}
+
+// vaultInner returns the unwrapped backend store (bypassing the Namespaced
+// wrapper) for type assertions.
+func (c *CredentialStore) vaultInner() vault.Store {
+	return c.vault.Inner()
 }
 
 // LegacyCredentialsPresent reports whether a legacy credentials.json exists.

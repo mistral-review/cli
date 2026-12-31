@@ -377,6 +377,14 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
     throw new Error(`vault entries must share one installation scope, got: ${[...prefixes].join(', ')}`);
   }
   const prefix = [...prefixes][0];
+  // The vault scope prefix must match the installation ID recorded in
+  // state.json — this catches a mismatched or copied state directory where
+  // the vault entries belong to a different installation.
+  const stateForScope = readState(home);
+  const recordedInstallationId = stateForScope.config?.credentialsInstallationId;
+  if (recordedInstallationId && prefix !== `mistral-review/${recordedInstallationId}`) {
+    throw new Error(`vault scope prefix ${prefix} does not match state.json installation ID ${recordedInstallationId}`);
+  }
   const expectedKeys = new Set([
     `${prefix}/github-app-pem`,
     `${prefix}/github-app-client-secret`,
@@ -395,10 +403,14 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
   // value (especially FAKE.mistralKey, which must never be persisted). The
   // three expected GitHub App secret values are replaced with a placeholder
   // before scanning; any other sensitive value leaks are caught here.
-  const sanitizedVault = vaultRaw
-    .split(FAKE.clientSecret).join('[REDACTED-CLIENT-SECRET]')
-    .split(FAKE.webhookSecret).join('[REDACTED-WEBHOOK-SECRET]')
-    .split(stack.pem).join('[REDACTED-PEM]');
+  // Both raw AND JSON-escaped forms are redacted: the vault file is JSON,
+  // so the PEM's newlines appear as literal backslash-n in the raw text.
+  const escapeJson = (v) => JSON.stringify(v).slice(1, -1);
+  let sanitizedVault = vaultRaw;
+  for (const [raw, label] of [[FAKE.clientSecret, 'CLIENT-SECRET'], [FAKE.webhookSecret, 'WEBHOOK-SECRET'], [stack.pem, 'PEM']]) {
+    sanitizedVault = sanitizedVault.split(raw).join(`[REDACTED-${label}]`);
+    sanitizedVault = sanitizedVault.split(escapeJson(raw)).join(`[REDACTED-${label}-ESCAPED]`);
+  }
   assertNoSensitiveText(sanitizedVault, stack, 'vault-credentials.json (sanitized)');
   if (stack.runtime.goos !== 'windows') {
     for (const [filename, mode] of [[vaultPath, 0o600], [statePath, 0o600], [home, 0o700]]) {

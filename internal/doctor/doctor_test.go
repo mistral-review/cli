@@ -22,6 +22,7 @@ import (
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/mistralapi"
 	"github.com/mistral-review/cli/internal/state"
+	"github.com/mistral-review/cli/internal/vault"
 )
 
 type fakeRunner struct{}
@@ -487,5 +488,203 @@ func TestDoctorWarnsOnLegacyWorkspaceSecretMetadata(t *testing.T) {
 
 	if !strings.Contains(out, "legacy") && !strings.Contains(out, "namespace") {
 		t.Errorf("report missing legacy metadata warning:\n%s", out)
+	}
+}
+
+// countingStore wraps a vault.MockStore and counts Set/Delete calls.
+// Used to prove doctor performs ZERO vault writes (read-only contract).
+type countingStore struct {
+	*vault.MockStore
+	mu          sync.Mutex
+	setCalls    int
+	deleteCalls int
+}
+
+func (c *countingStore) Set(key, value string) error {
+	c.mu.Lock()
+	c.setCalls++
+	c.mu.Unlock()
+	return c.MockStore.Set(key, value)
+}
+
+func (c *countingStore) Delete(key string) error {
+	c.mu.Lock()
+	c.deleteCalls++
+	c.mu.Unlock()
+	return c.MockStore.Delete(key)
+}
+
+func (c *countingStore) counts() (sets, deletes int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.setCalls, c.deleteCalls
+}
+
+// TestDoctorPerformsZeroVaultWrites proves the read-only contract: doctor
+// must perform ZERO Set/Delete calls on the vault backend. The canary probe
+// (Available) does Set/Delete, so doctor must never call it.
+func TestDoctorPerformsZeroVaultWrites(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+
+	// Build a CredentialStore with a counting mock backend over the same
+	// state directory. Save credentials first so doctor has something to
+	// probe.
+	mock := vault.NewMockStore()
+	counting := &countingStore{MockStore: mock}
+	cs, err := state.NewCredentialStore(store, counting, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+	creds := &state.Credentials{
+		GitHubAppID:   42,
+		GitHubAppSlug: "my-app",
+		ClientID:      "cid",
+		ClientSecret:  "super-secret-client-value",
+		WebhookSecret: "super-secret-webhook-value",
+		PEM:           "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+	}
+	if err := cs.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	// Reset counters after setup — we only care about calls during doctor.
+	counting.mu.Lock()
+	counting.setCalls = 0
+	counting.deleteCalls = 0
+	counting.mu.Unlock()
+
+	ghClient := github.NewClient()
+	ghClient.APIBase = lastGHSrv.URL
+	ghClient.HTTP = lastGHSrv.Client()
+	iClient := mistralapi.NewClient("test-key")
+	iClient.BaseURL = lastISrv.URL
+	iClient.HTTP = lastISrv.Client()
+
+	report := Run(context.Background(), Deps{
+		Store:       store,
+		Credentials: cs,
+		Runner:      fakeRunner{},
+		GitHub:      ghClient,
+		Mistral:     iClient,
+	})
+
+	sets, deletes := counting.counts()
+	if sets != 0 {
+		t.Errorf("doctor performed %d Set calls on the vault — must be 0 (read-only contract)", sets)
+	}
+	if deletes != 0 {
+		t.Errorf("doctor performed %d Delete calls on the vault — must be 0 (read-only contract)", deletes)
+	}
+	_ = report
+}
+
+// TestDoctorReportsLockedVaultNotEarlyExit verifies that a locked vault
+// produces a distinct LOCKED report branch, not a bare early-exit error.
+func TestDoctorReportsLockedVaultNotEarlyExit(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+
+	mock := vault.NewMockStore()
+	cs, err := state.NewCredentialStore(store, mock, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+	creds := &state.Credentials{
+		GitHubAppID:   42,
+		GitHubAppSlug: "my-app",
+		ClientID:      "cid",
+		ClientSecret:  "super-secret-client-value",
+		WebhookSecret: "super-secret-webhook-value",
+		PEM:           "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+	}
+	if err := cs.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	// Now lock the vault.
+	mock.GetErr = vault.ErrLocked
+
+	ghClient := github.NewClient()
+	ghClient.APIBase = lastGHSrv.URL
+	ghClient.HTTP = lastGHSrv.Client()
+	iClient := mistralapi.NewClient("test-key")
+	iClient.BaseURL = lastISrv.URL
+	iClient.HTTP = lastISrv.Client()
+
+	report := Run(context.Background(), Deps{
+		Store:       store,
+		Credentials: cs,
+		Runner:      fakeRunner{},
+		GitHub:      ghClient,
+		Mistral:     iClient,
+	})
+
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	if !strings.Contains(out, "LOCKED") {
+		t.Errorf("expected LOCKED in doctor report for locked vault, got:\n%s", out)
+	}
+	// The report must still contain other checks (not early-exited).
+	if !strings.Contains(out, "local state") {
+		t.Errorf("expected full report with local state check, got:\n%s", out)
+	}
+}
+
+// TestDoctorReportsUnavailableVault verifies the unavailable backend
+// produces a distinct UNAVAILABLE report with actionable guidance.
+func TestDoctorReportsUnavailableVault(t *testing.T) {
+	store, _, _, _, _ := setupDoctorFixture(t, "https://hooks.mistral.example/wh-1")
+
+	mock := vault.NewMockStore()
+	cs, err := state.NewCredentialStore(store, mock, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+	creds := &state.Credentials{
+		GitHubAppID:   42,
+		GitHubAppSlug: "my-app",
+		ClientID:      "cid",
+		ClientSecret:  "super-secret-client-value",
+		WebhookSecret: "super-secret-webhook-value",
+		PEM:           "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+	}
+	if err := cs.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+	mock.GetErr = vault.ErrUnavailable
+
+	ghClient := github.NewClient()
+	ghClient.APIBase = lastGHSrv.URL
+	ghClient.HTTP = lastGHSrv.Client()
+	iClient := mistralapi.NewClient("test-key")
+	iClient.BaseURL = lastISrv.URL
+	iClient.HTTP = lastISrv.Client()
+
+	report := Run(context.Background(), Deps{
+		Store:       store,
+		Credentials: cs,
+		Runner:      fakeRunner{},
+		GitHub:      ghClient,
+		Mistral:     iClient,
+	})
+
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	if !strings.Contains(out, "UNAVAILABLE") {
+		t.Errorf("expected UNAVAILABLE in doctor report, got:\n%s", out)
+	}
+}
+
+// TestDoctorNoInstallationSaysRunSetup verifies that when no state.json
+// exists, doctor says "run setup" rather than failing on the vault.
+func TestDoctorNoInstallationSaysRunSetup(t *testing.T) {
+	store := state.NewStore(t.TempDir())
+	// No Credentials — simulates the nil path when credentialStoreReadOnly
+	// returns nil for a fresh machine.
+	report := Run(context.Background(), Deps{Store: store, Runner: fakeRunner{}})
+	var buf bytes.Buffer
+	report.Write(&buf)
+	out := buf.String()
+	if !strings.Contains(out, "setup") {
+		t.Errorf("expected setup guidance in report for no installation, got:\n%s", out)
 	}
 }

@@ -317,7 +317,8 @@ input normally.
 
 A prompted key is placed only in the CLI process environment and cleared when
 the command exits. An environment-provided key is left unchanged. The CLI does
-not intentionally write the key to `state.json`, `credentials.json`, logs or
+not intentionally write the key to `state.json`, the credential vault
+(`vault-credentials.json` or OS keychain entries), logs or
 the deployed environment. Later management commands may require a new key.
 
 ### Cleanup in supported shells
