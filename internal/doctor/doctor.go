@@ -137,8 +137,31 @@ func Run(ctx context.Context, deps Deps) *Report {
 		}
 	}
 
+	// --- Worker version (recorded vs verified, issue #17) -------------------
+	// The recorded version comes from local state only. The Mistral
+	// deployments API does not expose the deployed worker version in its
+	// documented response schema, so the actual remote version CANNOT be
+	// verified from the available read-only APIs. This check never claims
+	// otherwise: it reports the recorded version and states explicitly that
+	// the remote version is unverified.
+	switch {
+	case st.Resources.ReleaseVersion == "":
+		add("worker version", StatusWarn, "no worker version recorded in local state", "run `mistral-review setup` first")
+	default:
+		detail := "recorded worker version v" + st.Resources.ReleaseVersion + " (from local state; the actual remote deployment version is NOT verifiable from the available Mistral API — verify in Studio > Deployments)"
+		if st.Resources.DeploymentName != "" && deps.Mistral != nil && deps.Mistral.APIKey != "" {
+			// The deployment is reachable (checked below), but reachability
+			// does not verify the version: the API response carries no
+			// version field. Say so honestly.
+			detail = "recorded worker version v" + st.Resources.ReleaseVersion + " (local state). Deployment " + st.Resources.DeploymentName + " is checked separately below; the Mistral API does not expose the deployed worker version, so the remote version remains UNVERIFIED — confirm it in Studio > Deployments"
+			add("worker version", StatusWarn, detail, "the recorded version proves what was last deployed by this CLI, not what currently runs remotely")
+		} else {
+			add("worker version", StatusOK, detail, "")
+		}
+	}
+
 	// --- Worker deployment and bindings (read-only GETs) --------------------
-	if st.Resources.DeploymentName != "" && deps.Mistral.APIKey != "" {
+	if st.Resources.DeploymentName != "" && deps.Mistral != nil && deps.Mistral.APIKey != "" {
 		dep, err := deps.Mistral.GetDeployment(ctx, st.Resources.DeploymentName)
 		if err != nil {
 			add("worker deployment", StatusWarn, "could not read deployment "+st.Resources.DeploymentName+" (GET endpoint unverified): "+firstLine(err.Error()), "check Studio > Deployments manually")
@@ -163,7 +186,7 @@ func Run(ctx context.Context, deps Deps) *Report {
 	}
 	if st.Resources.TriggerID == "" {
 		add("trigger", StatusFail, "no trigger id recorded", "rerun setup")
-	} else if deps.Mistral.APIKey != "" {
+	} else if deps.Mistral != nil && deps.Mistral.APIKey != "" {
 		events, err := deps.Mistral.TriggerEvents(ctx, st.Resources.TriggerID)
 		if err != nil {
 			add("trigger", StatusWarn, "could not read trigger events: "+firstLine(err.Error()), "check Studio > Triggers manually")
@@ -176,7 +199,7 @@ func Run(ctx context.Context, deps Deps) *Report {
 	}
 
 	// --- GitHub side (read-only GETs with the app JWT) ----------------------
-	if creds != nil && creds.PEM != "" && creds.GitHubAppID != 0 {
+	if creds != nil && creds.PEM != "" && creds.GitHubAppID != 0 && deps.GitHub != nil {
 		jwt, err := github.SignAppJWT([]byte(creds.PEM), creds.GitHubAppID, deps.Now())
 		if err != nil {
 			add("github app jwt", StatusFail, "could not sign an app JWT from the stored PEM: "+firstLine(err.Error()), "the PEM may be corrupted; rerun the github_app step")
