@@ -46,6 +46,9 @@ jobs:
             runner: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -56,6 +59,80 @@ jobs:
       # -race needs CGO; all three hosted runner images ship a C toolchain.
       - name: Test with the race detector
         run: go test -race ./...
+      # --- Enforced quality gate (ubuntu leg only) -------------------------
+      # These steps block merges through the already-required
+      # `go (ubuntu-latest)` check; the job name is unchanged. Every binary
+      # is pinned by version and SHA-256 (verified at install time); every
+      # action is pinned by full commit SHA (see the header comment).
+      - name: Install golangci-lint v2.16.0 (pinned, checksum-verified)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o /tmp/golangci-lint.tar.gz \
+            https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz
+          echo "9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758  /tmp/golangci-lint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/golangci-lint.tar.gz -C /tmp
+          install /tmp/golangci-lint-2.16.0-linux-amd64/golangci-lint "$HOME/.local/bin/golangci-lint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Lint with golangci-lint (linux, darwin and windows build tags)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          for goos in linux darwin windows; do
+            echo "--- GOOS=$goos"
+            GOOS=$goos CGO_ENABLED=0 golangci-lint run ./...
+          done
+      - name: Install govulncheck v1.11.0 (pinned; Go verifies module checksums via sum.golang.org)
+        if: matrix.os == 'ubuntu-latest'
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: Scan dependencies for known vulnerabilities (govulncheck)
+        if: matrix.os == 'ubuntu-latest'
+        run: govulncheck ./...
+      - name: Install ShellCheck v0.12.0 (pinned, checksum-verified)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o /tmp/shellcheck.tar.xz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          echo "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  /tmp/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/shellcheck.tar.xz -C /tmp
+          install /tmp/shellcheck-v0.12.0/shellcheck "$HOME/.local/bin/shellcheck"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Lint the installers (shellcheck)
+        if: matrix.os == 'ubuntu-latest'
+        run: shellcheck install.sh tests/install/run.sh
+      - name: Install actionlint v1.7.12 (pinned, checksum-verified)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          install /tmp/actionlint "$HOME/.local/bin/actionlint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Lint the workflow files (actionlint; uses the pinned shellcheck above for run blocks)
+        if: matrix.os == 'ubuntu-latest'
+        run: actionlint .github/workflows/ci.yaml .github/workflows/release.yaml
+      - name: Install zizmor v1.34.0 (pinned, checksum-verified wheel)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -sSfL -o /tmp/zizmor.whl \
+            https://files.pythonhosted.org/packages/01/b6/cdf187f43f86d11135f0b6e18a3033cb8212d957ff0ba70293f7cc92412c/zizmor-1.34.0-py3-none-manylinux_2_28_x86_64.whl
+          echo "e571bfa5d8d97da8c5979bd03a8748a3abb9a3aab029bb9e7411572e49537e10  /tmp/zizmor.whl" | sha256sum -c -
+          # The wheel is self-contained (no Python dependencies): extract the
+          # standalone binary instead of involving pip.
+          python3 -m zipfile -e /tmp/zizmor.whl /tmp/zizmor-wheel/
+          install /tmp/zizmor-wheel/zizmor-1.34.0.data/scripts/zizmor "$HOME/.local/bin/zizmor"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Audit the workflow files (zizmor, medium severity and higher)
+        if: matrix.os == 'ubuntu-latest'
+        run: zizmor --min-severity medium .github/workflows/
 
   e2e:
     # Actual compiled/installed CLI journeys with loopback-only fake services.
@@ -76,6 +153,9 @@ jobs:
             runner: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -110,6 +190,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
@@ -143,6 +226,9 @@ jobs:
             runner: macos-26-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - name: Installer tests against local fixtures (syntax, shellcheck, checksum failures; no network, no real releases)
         run: sh tests/install/run.sh
 
@@ -151,6 +237,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - name: Installer tests against local fixtures (no network, no real releases)
         shell: pwsh
         run: pwsh -NoProfile -File ./tests/install/run.ps1
@@ -165,5 +254,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Read-only CI: no job pushes or needs git credentials later.
+          persist-credentials: false
       - name: OCI tag guard regression tests (guard extracted from release.yaml, stubbed oras)
         run: sh tests/release/test_oci_tag_guard.sh
