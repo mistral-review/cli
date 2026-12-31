@@ -17,6 +17,7 @@ import (
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/mistralapi"
 	"github.com/mistral-review/cli/internal/preflight"
+	"github.com/mistral-review/cli/internal/prompts"
 	"github.com/mistral-review/cli/internal/provision"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
@@ -55,6 +56,7 @@ Usage:
   mistral-review self-update [--version X.Y.Z]  update the local CLI binary without reading worker state or credentials
   mistral-review doctor    [flags]   read-only diagnostics
   mistral-review uninstall [flags]   inventory + guided removal
+  mistral-review prompts   <subcommand> [flags]  customized worker prompt lifecycle (show/init/validate/diff/apply/reset)
   mistral-review version [--worker]  print the CLI version; --worker also shows the recorded worker version
 
 Common flags:
@@ -144,6 +146,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runDoctor(ctx, args[1:], stdout, stderr)
 	case "uninstall":
 		err = runUninstall(ctx, args[1:], stdin, stdout, stderr)
+	case "prompts":
+		err = runPrompts(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		err = runVersion(args[1:], stdout, stderr)
 	case "help", "--help", "-h":
@@ -622,9 +626,12 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		GitHub:      common.githubClient(),
 		Mistral:     common.mistralClient(),
 		Deploy:      deployFunc,
-		UI:          ui,
-		Browser:     assistant,
-		Log:         logOutput,
+		// Carry recorded active custom prompt overlays across the deploy
+		// (cli issue #26); a no-op when none are recorded.
+		PromptOverlays: prompts.NewCarrier(prompts.NewStore(store)),
+		UI:             ui,
+		Browser:        assistant,
+		Log:            logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
@@ -825,8 +832,12 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		GitHub:      common.githubClient(),
 		Mistral:     common.mistralClient(),
 		Deploy:      deployFunc,
-		UI:          ui,
-		Log:         logOutput,
+		// Carry recorded active custom prompt overlays across the worker
+		// update (cli issue #26); a no-op when none are recorded. Drafts are
+		// never carried.
+		PromptOverlays: prompts.NewCarrier(prompts.NewStore(store)),
+		UI:             ui,
+		Log:            logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {

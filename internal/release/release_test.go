@@ -373,3 +373,90 @@ func TestReinjectDeploymentBlock(t *testing.T) {
 		t.Error("expected incoherent-block refusal")
 	}
 }
+
+func TestFetchRefusesPromptsCustomContent(t *testing.T) {
+	// The worker release contract refuses prompts/custom/ inside archives:
+	// overlays are deployment-local configuration, never shipped content.
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":             goodManifest,
+		"prompts/manifest.json":    "{}",
+		"prompts/review.md":        "# Default\n",
+		"prompts/custom/review.md": "# Smuggled overlay\n",
+	})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	if _, err := f.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("archive with prompts/custom/ content not refused: %v", err)
+	}
+
+	// The prompts/custom directory entry itself is refused too.
+	archiveDir := buildTarGz(t, map[string]string{
+		"mistral.json":      goodManifest,
+		"prompts/custom/":   "",
+		"prompts/review.md": "# Default\n",
+	})
+	srv2 := fakeReleaseServer(t, archiveDir, "")
+	f2 := Fetcher{BaseURL: srv2.URL, HTTP: srv2.Client()}
+	if _, err := f2.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("archive with prompts/custom/ directory not refused: %v", err)
+	}
+
+	// Defaults and the manifest themselves remain allowed.
+	archiveOK := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+		"prompts/security.md":   "# Security\n",
+	})
+	srv3 := fakeReleaseServer(t, archiveOK, "")
+	f3 := Fetcher{BaseURL: srv3.URL, HTTP: srv3.Client()}
+	if _, err := f3.Fetch(context.Background(), "0.1.0", t.TempDir()); err != nil {
+		t.Errorf("archive with prompts defaults refused: %v", err)
+	}
+}
+
+func TestExtractVerified(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+	})
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, AssetName("0.1.0"))
+	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(archive)
+	good := hex.EncodeToString(sum[:])
+	dest := filepath.Join(dir, "work", "0.1.0")
+
+	if err := ExtractVerified(archivePath, good, dest); err != nil {
+		t.Fatalf("ExtractVerified: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "prompts", "review.md"))
+	if err != nil || string(data) != "# Default\n" {
+		t.Errorf("extracted default mismatch: %q %v", data, err)
+	}
+
+	// A mismatched recorded SHA256 is refused before extraction.
+	if err := ExtractVerified(archivePath, strings.Repeat("0", 64), dest); err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") {
+		t.Errorf("SHA256 mismatch not refused: %v", err)
+	}
+	// A missing archive is refused.
+	if err := ExtractVerified(filepath.Join(dir, "absent.tar.gz"), good, dest); err == nil {
+		t.Error("missing archive not refused")
+	}
+	// An archive carrying prompts/custom/ is refused at extraction too.
+	evil := buildTarGz(t, map[string]string{
+		"mistral.json":             goodManifest,
+		"prompts/custom/review.md": "# Smuggled\n",
+	})
+	evilPath := filepath.Join(dir, "evil.tar.gz")
+	if err := os.WriteFile(evilPath, evil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evilSum := sha256.Sum256(evil)
+	if err := ExtractVerified(evilPath, hex.EncodeToString(evilSum[:]), dest); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("prompts/custom archive not refused by ExtractVerified: %v", err)
+	}
+}

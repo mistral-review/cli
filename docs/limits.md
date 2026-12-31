@@ -125,6 +125,13 @@ real release environment, and remain explicit release checks:
     Secret Service entries were created** during verification — real vault
     round-trip validation remains a release check pending the maintainer's
     own validation.
+15. **Live customized-prompt redeploys** (cli issue #26): `prompts
+    apply`/`reset` and update carry-forward are verified only with fake
+    archives, fake credentials and fake deploy targets. No real billed
+    redeploy with an overlay was performed; `prompts apply`/`reset` also use
+    the recorded confirmed deployment block without the full engine's live
+    pre-deploy target revalidation and post-deploy identity reconciliation
+    (see [custom-prompts.md](custom-prompts.md#limitations)).
 
 ## Interfaces used defensively
 

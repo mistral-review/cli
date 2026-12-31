@@ -159,6 +159,25 @@ type Browser interface {
 // deployment name. It wraps `mistral apps deploy`.
 type DeployFunc func(ctx context.Context, workDir, organization, workspace string, fromDisk bool, log io.Writer) (string, error)
 
+// OverlayCarrier carries the recorded active custom prompt overlays
+// (cli issue #26) into a verified release extraction and records the new
+// upstream base after a successful deploy. The implementation lives in the
+// prompts package; the engine only depends on this interface so the
+// provisioning core stays decoupled. A nil carrier disables overlay handling.
+//
+// Carry runs after the deploy consent and immediately before the deploy
+// operation: it writes every recorded active overlay into the verified
+// extraction at workDir, revalidating each against that release's own
+// manifest. A failure aborts the deploy BEFORE any remote call; the last
+// confirmed active set and all drafts are preserved. Drafts are never
+// carried. Committed runs after a successful deploy and refreshes the
+// recorded base version/default SHA256 of the active overlays; it mutates st
+// in memory and the engine persists it.
+type OverlayCarrier interface {
+	Carry(st *state.State, workDir, version string) error
+	Committed(st *state.State, workDir, version string) error
+}
+
 // Deps groups every external dependency of the engine.
 type Deps struct {
 	Store *state.Store
@@ -173,10 +192,15 @@ type Deps struct {
 	GitHub      *github.Client
 	Mistral     *mistralapi.Client
 	Deploy      DeployFunc
-	UI          UI
-	Browser     Browser
-	Now         func() time.Time
-	Log         io.Writer // redacted progress log (terminal)
+	// PromptOverlays carries recorded active custom prompt overlays into
+	// the verified extraction immediately before a deploy and records the
+	// new upstream base after a successful deploy (cli issue #26). Nil
+	// disables overlay handling.
+	PromptOverlays OverlayCarrier
+	UI             UI
+	Browser        Browser
+	Now            func() time.Time
+	Log            io.Writer // redacted progress log (terminal)
 }
 
 // SetupOptions configures a setup run.
@@ -1485,6 +1509,20 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	if !ok {
 		return ErrDeploymentDeclined
 	}
+	// Carry the recorded active custom prompt overlays (cli issue #26) into
+	// the verified extraction IMMEDIATELY before the deploy operation, after
+	// consent. A revalidation failure aborts before any remote call; the
+	// last confirmed active set and all drafts are preserved. Drafts are
+	// never carried.
+	if e.deps.PromptOverlays != nil {
+		deployVersion := e.st.Resources.ReleaseVersion
+		if e.updateRun && e.pendingRelease != nil {
+			deployVersion = e.pendingRelease.Version
+		}
+		if err := e.deps.PromptOverlays.Carry(e.st, workDir, deployVersion); err != nil {
+			return fmt.Errorf("deploy: refusing to deploy: %w — the last confirmed active set and all drafts are preserved; fix the overlay and rerun, or reset it with `mistral-review prompts reset <mode>`", err)
+		}
+	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("Running: mistral apps deploy --organization %s --workspace %s%s (this can take up to 15 minutes)...", orgArg, wsArg, map[bool]string{true: " --from-disk", false: ""}[fromDisk]))
 	if err := e.markRemoteCall(StepDeploy); err != nil {
 		return err
@@ -1593,6 +1631,15 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 		e.st.Resources.ArchivePath = e.pendingRelease.ArchivePath
 		e.st.Resources.WorkDir = e.pendingRelease.WorkDir
 		e.pendingRelease = nil
+	}
+	// Record the new upstream base of the carried active prompt overlays
+	// (cli issue #26). A bookkeeping failure here is non-fatal: the deploy
+	// succeeded and the overlays remain active; the next apply or update
+	// refreshes the record. The warning is shown, never silent.
+	if e.deps.PromptOverlays != nil {
+		if err := e.deps.PromptOverlays.Committed(e.st, workDir, e.st.Resources.ReleaseVersion); err != nil {
+			e.deps.UI.Show(ctx, "Warning: the deploy succeeded but the prompt overlay base metadata could not be refreshed: "+err.Error()+" — the overlays remain active; the next apply or update refreshes the record.")
+		}
 	}
 	if err := e.save(); err != nil {
 		return err
