@@ -353,8 +353,11 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 // as the concise network error after the bounded budget is exhausted.
 func (e *Engine) narrateDNSRetries(ctx context.Context) {
 	note := func(policyMax int) func(int, error) {
-		return func(attempt int, err error) {
-			e.deps.UI.Show(ctx, fmt.Sprintf("Network: %s — retrying (attempt %d/%d)...", firstLineErr(err), attempt+1, policyMax))
+		return func(attempt int, _ error) {
+			// Do not format the transport error here. In particular, a
+			// url.Error for manifest conversion contains the temporary code in
+			// its URL; retry narration must never echo request URLs or codes.
+			e.deps.UI.Show(ctx, fmt.Sprintf("Network: temporary DNS failure — retrying (attempt %d/%d)...", attempt+1, policyMax))
 		}
 	}
 	if e.deps.Mistral != nil && e.deps.Mistral.DNSRetry.MaxAttempts > 1 {
@@ -1425,7 +1428,8 @@ func (e *Engine) stepWebhook(ctx context.Context) error {
 	}
 	// Duplicate guard on retry after an ambiguous attempt (failed, or
 	// interrupted/crashed after the creation POST may have succeeded).
-	if e.ambiguous(StepWebhook) {
+	ambiguousAttempt := e.ambiguous(StepWebhook)
+	if ambiguousAttempt {
 		existing, err := e.deps.UI.Ask(ctx, "A previous webhook creation attempt ended ambiguously. If Studio > Webhooks already shows a webhook with this name, paste its ID here to reuse it; leave empty to create a new one.", "")
 		if err != nil {
 			return err
@@ -1446,7 +1450,16 @@ func (e *Engine) stepWebhook(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName))
+	creationPrompt := fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName)
+	confirmCreation := e.confirmRoutine
+	if ambiguousAttempt {
+		// A blank ID does not prove that the previous POST failed. Keep the
+		// creation gate at the safe default-No Confirm instead of allowing
+		// Enter on ConfirmRoutine to authorize a duplicate POST.
+		creationPrompt = "No existing webhook ID was supplied after an ambiguous creation attempt; creating a new webhook may duplicate the remote resource. Reconcile Studio > Webhooks first. " + creationPrompt
+		confirmCreation = e.deps.UI.Confirm
+	}
+	ok, err := confirmCreation(ctx, creationPrompt)
 	if err != nil {
 		return err
 	}
@@ -1489,7 +1502,8 @@ func (e *Engine) stepTrigger(ctx context.Context) error {
 	if e.st.Resources.WebhookID == "" {
 		return fmt.Errorf("no webhook id available; run the webhook step first")
 	}
-	if e.ambiguous(StepTrigger) {
+	ambiguousAttempt := e.ambiguous(StepTrigger)
+	if ambiguousAttempt {
 		existing, err := e.deps.UI.Ask(ctx, "A previous trigger creation attempt ended ambiguously. If Studio > Triggers already shows this trigger, paste its ID here to reuse it; leave empty to create a new one.", "")
 		if err != nil {
 			return err
@@ -1504,7 +1518,16 @@ func (e *Engine) stepTrigger(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID))
+	creationPrompt := fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID)
+	confirmCreation := e.confirmRoutine
+	if ambiguousAttempt {
+		// As with webhooks, a blank reuse ID is not proof that the previous
+		// POST failed. Enter must not turn that uncertainty into a duplicate
+		// trigger creation.
+		creationPrompt = "No existing trigger ID was supplied after an ambiguous creation attempt; creating a new trigger may duplicate the remote resource. Reconcile Studio > Triggers first. " + creationPrompt
+		confirmCreation = e.deps.UI.Confirm
+	}
+	ok, err := confirmCreation(ctx, creationPrompt)
 	if err != nil {
 		return err
 	}
@@ -1538,6 +1561,11 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if previous, ok := e.prev[StepHookURL]; ok && (previous.remoteCalled || previous.status == state.StatusInProgress) {
+		// An in_progress record is also fail-closed: a crash can happen after
+		// MarkStep cleared the old marker but before reconciliation restored it.
+		return e.reconcileAmbiguousHookURL(ctx, jwt)
+	}
 	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
 	if err != nil {
 		return err
@@ -1545,10 +1573,55 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 	if !ok {
 		return e.manualHookURL(ctx, "Webhook URL update refused; falling back to the manual path.")
 	}
+	return e.updateHookURL(ctx, jwt)
+}
+
+// reconcileAmbiguousHookURL resolves a previous PATCH whose outcome may have
+// reached GitHub. The read-back is read-only and the confirmation uses the
+// safe default-No Confirm gate: Enter never authorizes a replay. A matching
+// read-back can be recorded without a PATCH; otherwise the explicit confirmation
+// authorizes exactly one fresh PATCH.
+func (e *Engine) reconcileAmbiguousHookURL(ctx context.Context, jwt string) error {
+	// MarkStep cleared the current attempt's marker before this function.
+	// Restore it before any possible refusal or read-back error so a later
+	// resume cannot forget that the earlier PATCH was ambiguous.
 	if err := e.markRemoteCall(StepHookURL); err != nil {
 		return err
 	}
-	err = e.deps.GitHub.UpdateHookConfig(ctx, jwt, github.HookConfig{
+	current, err := e.deps.GitHub.GetHookConfig(ctx, jwt)
+	if err != nil {
+		return fmt.Errorf("hook_url: previous PATCH outcome is ambiguous and its current configuration could not be read back; no retry was sent. Restore read access and reconcile the GitHub App webhook settings before rerunning")
+	}
+	matches := current.URL == e.st.Resources.WebhookURL &&
+		current.ContentType == "json" &&
+		(current.InsecureSSL == "" || current.InsecureSSL == "0")
+	stateDescription := "the read-back DIFFERS from the desired URL, content type or SSL setting; one fresh PATCH will be required"
+	if matches {
+		stateDescription = "the read-back matches the desired URL, JSON content type and SSL setting; no new PATCH is needed"
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Reconciliation required for the GitHub App webhook URL. A previous PATCH ended ambiguously. %s. Verify the URL, JSON content type and signing secret in GitHub App settings. Confirm only after reconciling and authorizing either recording the matching read-back or ONE fresh PATCH; Enter refuses and sends no PATCH.", stateDescription))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("hook_url: reconciliation refused; no PATCH was sent")
+	}
+	if matches {
+		e.deps.UI.Show(ctx, "GitHub App webhook configuration reconciled by read-back and explicit confirmation; no PATCH was replayed.")
+		return nil
+	}
+	return e.updateHookURL(ctx, jwt)
+}
+
+// updateHookURL performs the marked PATCH. A DNS error is provably pre-send,
+// so its remote-call marker is cleared before the existing failed-state save;
+// this preserves the safe DNS resume without weakening the ambiguous-write
+// guard for every other transport error.
+func (e *Engine) updateHookURL(ctx context.Context, jwt string) error {
+	if err := e.markRemoteCall(StepHookURL); err != nil {
+		return err
+	}
+	err := e.deps.GitHub.UpdateHookConfig(ctx, jwt, github.HookConfig{
 		URL:         e.st.Resources.WebhookURL,
 		ContentType: "json",
 		Secret:      e.creds.WebhookSecret,
@@ -1556,11 +1629,14 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 	})
 	if err != nil {
 		if netutil.IsDNSError(err) {
-			// Pre-send DNS failure: the PATCH provably never reached
-			// GitHub, so the step is safely resumable. Stop with the
-			// concise network error instead of blaming the API key or
-			// demanding a manual URL confirmation; rerunning the command
-			// retries this step (completed steps are skipped).
+			rec := e.deps.Store.Step(e.st, StepHookURL)
+			rec.RemoteCalled = false
+			if saveErr := e.deps.Store.Save(e.st); saveErr != nil {
+				return fmt.Errorf("hook_url: pre-send DNS failure could not be recorded safely: %v; reconcile before retrying", saveErr)
+			}
+			// Stop with the concise network error instead of blaming the API
+			// key or demanding a manual URL confirmation. The next run can
+			// retry because no byte reached GitHub.
 			return err
 		}
 		e.deps.UI.Show(ctx, "API update failed: "+e.redact(err.Error()))

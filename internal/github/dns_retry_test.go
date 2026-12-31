@@ -146,6 +146,26 @@ func TestUpdateHookConfigNeverReplaysAmbiguousWrite(t *testing.T) {
 	}
 }
 
+func TestConvertManifestCodeAmbiguousErrorDoesNotLeakURLOrCode(t *testing.T) {
+	const code = "manifest-code-ambiguous-secret"
+	c := NewClient()
+	c.APIBase = "https://api.github.com"
+	c.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "write", Net: "tcp", Err: errors.New("connection reset by peer")}
+	})}
+	c.DNSRetry = netutil.RetryPolicy{MaxAttempts: 3, Sleep: noSleep}
+
+	_, err := c.ConvertManifestCode(context.Background(), code)
+	if err == nil {
+		t.Fatal("ConvertManifestCode succeeded, want ambiguous transport error")
+	}
+	for _, leak := range []string{code, "/app-manifests/", "https://api.github.com"} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("terminal error leaked %q: %v", leak, err)
+		}
+	}
+}
+
 func TestUpdateHookConfigHTTPErrorStatusNotRetried(t *testing.T) {
 	var calls int32
 	srv := hookConfigServer(t, http.StatusUnprocessableEntity)

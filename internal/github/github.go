@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -75,6 +76,21 @@ type AppCredentials struct {
 	PEM           string `json:"pem"`
 }
 
+// safeManifestConversionError keeps the typed, concise DNS error intact but
+// removes the url.Error layer from other transport failures. That layer
+// includes the request URL, whose path contains the single-use manifest code.
+func safeManifestConversionError(err error) error {
+	var dnsErr *netutil.DNSError
+	if errors.As(err, &dnsErr) {
+		return err
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
+}
+
 // ConvertManifestCode exchanges the temporary code received on the loopback
 // callback against the App credentials. The code must be exchanged within one
 // hour of the redirect (GitHub documented limit).
@@ -94,7 +110,7 @@ func (c *Client) ConvertManifestCode(ctx context.Context, code string) (*AppCred
 	}
 	resp, err := c.DNSRetry.Do(ctx, c.http(), newRequest)
 	if err != nil {
-		return nil, fmt.Errorf("github: manifest conversion: %w", err)
+		return nil, fmt.Errorf("github: manifest conversion: %w", safeManifestConversionError(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
