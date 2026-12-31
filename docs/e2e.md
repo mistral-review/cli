@@ -14,7 +14,7 @@ schema, without building or installing the CLI (see below).
 
 ## Run locally
 
-Prerequisites: Go 1.24+, Node.js 22.17+, pnpm 11.25.0, and a C toolchain for
+Prerequisites: Go 1.25+, Node.js 22.17+, pnpm 11.25.0, and a C toolchain for
 the repository's normal race tests. All product upstreams used by the tests
 are loopback fakes. Installing Playwright itself may download browser binaries;
 that is test tooling setup, not a GitHub/Mistral product call.

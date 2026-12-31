@@ -104,7 +104,7 @@ and report which check failed:
    `https://api.github.com/repos/mistral-review/cli/releases/latest` (or the
    pinned tag). Confirm the expected OS/architecture archive and
    `checksums.txt` are actually listed. With no usable CLI release, the
-   supported alternative is building from source in a clone with Go 1.24+:
+   supported alternative is building from source in a clone with Go 1.25+:
    `go build -o mistral-review ./cmd/mistral-review`.
 2. **Worker** - query the exact requested tag, or the default `0.1.0`, at
    `https://api.github.com/repos/mistral-review/workflow/releases/tags/vX.Y.Z`.

@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Go CLI (`github.com/mistral-review/cli`, Go 1.24) that provisions, updates,
+Go CLI (`github.com/mistral-review/cli`, Go 1.25) that provisions, updates,
 and diagnoses the Mistral Review worker from the local machine. The worker
 itself runs on Mistral Apps afterwards; this repository is the local
 installer only. Deployment currently wraps the external Mistral CLI; direct
