@@ -8,7 +8,10 @@ export function readState(home) {
 }
 
 export function readCredentials(home) {
-  return JSON.parse(fs.readFileSync(path.join(home, 'credentials.json'), 'utf8'));
+  // Credentials live in vault-credentials.json (file backend), not the
+  // legacy credentials.json. The file backend stores installation-scoped
+  // keys mapping to secret values.
+  return JSON.parse(fs.readFileSync(path.join(home, 'vault-credentials.json'), 'utf8'));
 }
 
 export function assertFinalReport(output, finalText = '', stack) {
@@ -357,13 +360,33 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
   const stateText = fs.readFileSync(statePath, 'utf8');
   assertNoSensitiveText(stateText, stack, 'state.json');
   for (const html of browserHTML) assertNoSensitiveText(html, stack, 'browser HTML');
-  const credentialsPath = path.join(home, 'credentials.json');
-  const credentials = readCredentials(home);
-  if (credentials.clientSecret !== FAKE.clientSecret || credentials.webhookSecret !== FAKE.webhookSecret || credentials.pem !== stack.pem) {
-    throw new Error('credentials store does not contain exactly the generated fake GitHub credentials');
+  // Credentials live in vault-credentials.json (file backend) as a flat
+  // map of installation-scoped keys to secret values. The legacy
+  // credentials.json must NOT exist.
+  const legacyPath = path.join(home, 'credentials.json');
+  if (fs.existsSync(legacyPath)) {
+    throw new Error('legacy credentials.json must not exist after vault-backed setup');
+  }
+  const vaultPath = path.join(home, 'vault-credentials.json');
+  const vault = JSON.parse(fs.readFileSync(vaultPath, 'utf8'));
+  // Find values by key suffix (the installation ID is a random hex string).
+  const findBySuffix = (suffix) => {
+    const entry = Object.entries(vault).find(([k]) => k.endsWith(suffix));
+    if (!entry) throw new Error(`vault missing entry ending with ${suffix}; keys: ${Object.keys(vault).join(', ')}`);
+    return entry[1];
+  };
+  if (findBySuffix('/github-app-client-secret') !== FAKE.clientSecret ||
+      findBySuffix('/github-app-webhook-secret') !== FAKE.webhookSecret ||
+      findBySuffix('/github-app-pem') !== stack.pem) {
+    throw new Error('vault does not contain exactly the generated fake GitHub credentials');
+  }
+  // All keys must share the same installation scope prefix.
+  const prefixes = new Set(Object.keys(vault).map((k) => k.split('/').slice(0, 2).join('/')));
+  if (prefixes.size !== 1) {
+    throw new Error(`vault entries must share one installation scope, got: ${[...prefixes].join(', ')}`);
   }
   if (stack.runtime.goos !== 'windows') {
-    for (const [filename, mode] of [[credentialsPath, 0o600], [statePath, 0o600], [home, 0o700]]) {
+    for (const [filename, mode] of [[vaultPath, 0o600], [statePath, 0o600], [home, 0o700]]) {
       const actual = fs.statSync(filename).mode & 0o777;
       if (actual !== mode) throw new Error(`unexpected permissions on ${path.basename(filename)}: ${actual.toString(8)}`);
     }

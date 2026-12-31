@@ -118,15 +118,13 @@ real release environment, and remain explicit release checks:
     satisfy these checks, and no such live validation is claimed here.
 14. **Real OS credential vault round-trips** on macOS (Keychain), Windows
     (Credential Manager/DPAPI) and Linux (Secret Service / GNOME Keyring /
-    KWallet). The vault interface (`internal/vault`) is implemented and
-    mock-backed tests cover all lifecycle scenarios (save/load/delete,
-    migration success/failure/retry, locked/unavailable/corrupted backends,
-    installation scoping, multiline PEM round trips, scoped uninstall), but
-    native OS vault backends are NOT yet implemented in this build — the
-    `auto` selection resolves to the explicit `file` fallback. Real vault
-    validation with go-keyring or equivalent remains a release check. A
-    headless no-vault scenario is covered by mock-backed tests verifying the
-    explicit fallback/refusal behavior.
+    KWallet). Native vault backends ARE implemented (`KeyringStore` via
+    zalando/go-keyring v0.2.9) with canary probing, error classification and
+    size-limit handling. Mock-backed and file-backed tests cover all
+    lifecycle scenarios. However, **no real Keychain/Credential Manager/
+    Secret Service entries were created** during verification — real vault
+    round-trip validation remains a release check pending the maintainer's
+    own validation.
 
 ## Interfaces used defensively
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mistral-review/cli/internal/securefs"
 )
 
 func TestGenerateInstallationID(t *testing.T) {
@@ -203,12 +205,11 @@ func TestFileStorePermissions(t *testing.T) {
 	if err := fs.Set("key", "secret"); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 {
-		t.Errorf("vault file mode = %o, want 600", info.Mode().Perm())
+	// Use securefs.CheckFilePermissions for platform-correct verification:
+	// 0600 mode on Unix, protected user-only DACL on Windows. A bare
+	// os.Stat().Mode().Perm() check is meaningless on Windows.
+	if err := securefs.CheckFilePermissions(path); err != nil {
+		t.Errorf("vault file permissions: %v", err)
 	}
 }
 
@@ -237,16 +238,20 @@ func TestMultilinePEMRoundTrip(t *testing.T) {
 	}
 }
 
-// secureTestDir returns a 0700 directory for FileStore tests. t.TempDir()
-// creates 0755 directories on macOS, which securefs.PrepareDir correctly
-// refuses; FileStore tests need a user-only directory.
+// secureTestDir returns a user-only protected directory for FileStore tests.
+// t.TempDir() creates 0755 directories on macOS and inherited-DACL directories
+// on Windows, both of which securefs.PrepareDir correctly refuses. FileStore
+// tests need a directory secured through the proper securefs helper.
 func secureTestDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "home")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	// Use securefs.SecureDir for platform-correct protection: 0700 on Unix,
+	// protected user-only DACL on Windows. A bare os.Chmod is a no-op for
+	// DACL on Windows.
+	if err := securefs.SecureDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	return dir

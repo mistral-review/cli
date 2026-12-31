@@ -123,28 +123,41 @@ assistant.
 
 - GitHub App credentials (PEM, client secret and webhook secret) are stored
   through an injectable credential-store interface (`internal/vault`), scoped
-  to a stable nonsecret installation identifier derived from the canonical
-  state directory (SHA-256, truncated to 16 hex characters). Vault entries
-  use the key format `mistral-review/<installation-id>/<field>`, so two
-  installations never overwrite each other's entries.
+  to a random nonsecret installation identifier (crypto/rand, 16 hex
+  characters) generated once and persisted in `state.json`, bound to the
+  canonical state directory. Vault entries use the key format
+  `mistral-review/<installation-id>/<field>`, so two installations never
+  overwrite each other's entries.
 - **Secret values** (PEM, client secret, webhook secret) live exclusively in
   the configured vault backend. **Non-secret metadata** (backend name,
   installation ID, migration timestamp, GitHub App ID, App slug, client ID)
   lives in `state.json`.
-- **Backends**: the interface (`Get/Set/Delete/Has/BackendName/Available`)
-  is designed for native OS vaults (macOS Keychain, Windows Credential
-  Manager, Linux Secret Service). This build ships two backends:
-  - `file` (default via `auto`): the explicit restricted-file fallback —
-    `vault-credentials.json` in the state directory with user-only
-    permissions (0600 file, 0700 directory, or equivalent user-only ACL on
-    Windows). Selected explicitly via `--credentials-backend file` or
-    `MISTRAL_REVIEW_CREDENTIALS_BACKEND=file` for headless/CI environments.
+- **Backends**:
+  - **Native OS vault** (`KeyringStore` via zalando/go-keyring v0.2.9):
+    macOS Keychain, Windows Credential Manager/DPAPI, Linux Secret Service
+    (D-Bus; GNOME Keyring/KWallet compatible). The `auto` selection probes
+    the native vault with a real canary Set/Get/Delete cycle using a unique
+    random key. When usable, the native vault is selected. When NOT usable,
+    `auto` **fails with actionable guidance** — it never silently selects
+    plaintext.
+  - `file`: the explicit restricted-file fallback — `vault-credentials.json`
+    in the state directory with user-only permissions (0600 file, 0700
+    directory on Unix; protected user-only DACL on Windows via
+    `internal/securefs`). Selected explicitly via `--credentials-backend
+    file` or `MISTRAL_REVIEW_CREDENTIALS_BACKEND=file` for headless/CI
+    environments. Every write validates the directory BEFORE any secret
+    bytes touch disk.
   - `mock`: in-memory, for tests only. Never used in production.
-- **Native OS vault backends are not yet implemented in this build.** Real
-  macOS/Windows/Linux vault validation has NOT been executed; see
-  [limits.md](limits.md) for the verification boundary. The `auto` selection
-  currently resolves to the `file` backend and records this choice visibly
-  in `state.json` metadata and `doctor` output.
+- **Size limits**: Windows Credential Manager limits passwords to 2560
+  bytes; macOS Keychain limits service+username+password to ~3000 bytes
+  combined. A 2048-bit RSA PEM (~1675 bytes) fits all backends. Larger
+  values fail safely with explicit guidance — they are never truncated or
+  split across entries.
+- **Native OS vault round-trip validation has NOT been executed** in this
+  build's verification environment. The backends are implemented against the
+  go-keyring API contract and tested with mock/file backends. Real
+  macOS/Windows/Linux vault validation remains a release check; see
+  [limits.md](limits.md).
 - **No silent plaintext fallback**: when the configured backend fails
   (locked, unavailable, permission denied, corrupted), the error is returned
   to the caller. The CLI never transparently writes credentials.json as a

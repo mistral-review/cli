@@ -314,3 +314,95 @@ func TestMigrationRoundTripVerification(t *testing.T) {
 		t.Error("legacy file must be preserved")
 	}
 }
+
+func TestDeleteCredentialsRecoveryCorruptedFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	store := NewStore(dir)
+	// Create the directory with proper permissions.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fs := vault.NewFileStore(filepath.Join(dir, VaultFile))
+	cs, err := NewCredentialStore(store, fs, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Save credentials first.
+	if err := cs.SaveCredentials(testCreds()); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the vault file.
+	if err := os.WriteFile(filepath.Join(dir, VaultFile), []byte("{corrupted json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Normal delete should fail.
+	if err := cs.DeleteCredentials(); err == nil {
+		t.Fatal("DeleteCredentials on corrupted file should fail")
+	}
+	// Recovery should succeed.
+	recovered, err := cs.DeleteCredentialsRecovery()
+	if err != nil {
+		t.Fatalf("DeleteCredentialsRecovery: %v", err)
+	}
+	if !recovered {
+		t.Error("should report recovered=true for corrupted file")
+	}
+	// Vault file should be gone.
+	if _, err := os.Stat(filepath.Join(dir, VaultFile)); !os.IsNotExist(err) {
+		t.Error("corrupted vault file should be removed")
+	}
+}
+
+func TestDeleteCredentialsRecoveryNativeBackendRefused(t *testing.T) {
+	mock := vault.NewMockStoreNamed("keychain")
+	cs, _ := newTestCS(t, mock)
+	if err := cs.SaveCredentials(testCreds()); err != nil {
+		t.Fatal(err)
+	}
+	// Inject corruption error.
+	mock.GetErr = vault.ErrCorrupted
+	mock.DeleteErr = vault.ErrCorrupted
+	recovered, err := cs.DeleteCredentialsRecovery()
+	if err == nil {
+		t.Error("recovery on native backend should be refused")
+	}
+	if recovered {
+		t.Error("should report recovered=false for native backend")
+	}
+}
+
+func TestDeleteCredentialsRecoveryIdentityMismatch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	store := NewStore(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fs := vault.NewFileStore(filepath.Join(dir, VaultFile))
+	cs, err := NewCredentialStore(store, fs, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.SaveCredentials(testCreds()); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the vault file.
+	if err := os.WriteFile(filepath.Join(dir, VaultFile), []byte("{corrupted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Create a store with a different installation ID.
+	cs2, err := NewCredentialStore(store, fs, "different-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := cs2.DeleteCredentialsRecovery()
+	if err == nil {
+		t.Error("recovery with identity mismatch should be refused")
+	}
+	if recovered {
+		t.Error("should report recovered=false on identity mismatch")
+	}
+	// Corrupted file must still exist.
+	if _, err := os.Stat(filepath.Join(dir, VaultFile)); err != nil {
+		t.Error("corrupted file must be preserved on identity mismatch")
+	}
+}

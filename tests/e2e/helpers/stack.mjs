@@ -638,7 +638,12 @@ export class FakeStack {
       TMP: this.tmp,
       TEMP: this.tmp,
       NO_COLOR: '1',
-      MISTRAL_REVIEW_E2E_CONTROL: this.controlPath
+      MISTRAL_REVIEW_E2E_CONTROL: this.controlPath,
+      // E2E tests run headless in CI without a native OS vault. Explicitly
+      // opt into the restricted-file backend — the product correctly refuses
+      // "auto" when no native vault is available, and tests must select the
+      // intended backend rather than failing during setup.
+      MISTRAL_REVIEW_CREDENTIALS_BACKEND: 'file'
     };
     if (apiKey !== null) env.MISTRAL_API_KEY = apiKey;
     if (this.runtime.goos === 'windows') {

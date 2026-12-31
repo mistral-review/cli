@@ -292,10 +292,16 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 		// installation's namespace are touched; other installations sharing
 		// the same backend are unaffected.
 		if deps.Credentials != nil {
-			if err := deps.Credentials.DeleteCredentials(); err != nil {
+			recovered, err := deps.Credentials.DeleteCredentialsRecovery()
+			if err != nil {
 				return fmt.Errorf("uninstall: could not delete vault entries for installation %s: %w — the local state directory was NOT wiped; resolve the vault backend issue and rerun uninstall", deps.Credentials.InstallationID(), err)
 			}
-			fmt.Fprintln(out, "Vault credential entries for this installation deleted (backend: "+deps.Credentials.BackendName()+").")
+			if recovered {
+				fmt.Fprintln(out, "WARNING: the vault file was corrupted and could not be read. The corrupted file was removed without individual entry verification. Any credentials it contained are destroyed.")
+				fmt.Fprintln(out, "Vault credential file removed (corrupted, backend: "+deps.Credentials.BackendName()+").")
+			} else {
+				fmt.Fprintln(out, "Vault credential entries for this installation deleted (backend: "+deps.Credentials.BackendName()+").")
+			}
 		}
 		if err := deps.Store.Wipe(); err != nil {
 			return err

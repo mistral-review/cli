@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/mistral-review/cli/internal/vault"
@@ -173,6 +174,11 @@ type CredentialsStatus struct {
 func (c *CredentialStore) ProbeCredentials() CredentialsStatus {
 	st, err := c.stateStore.Load()
 	if err != nil {
+		// A missing state file means a fresh install with no credentials
+		// yet — this is a genuine not-found, not a backend failure.
+		if errors.Is(err, os.ErrNotExist) {
+			return CredentialsStatus{NotFound: true, Error: err}
+		}
 		return CredentialsStatus{Error: err}
 	}
 	backend, _ := st.Config[ConfigKeyCredentialsBackend].(string)
@@ -289,6 +295,68 @@ func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverw
 		return fmt.Errorf("state: persist credential metadata (secrets are already in the vault): %w", err)
 	}
 	return nil
+}
+
+// DeleteCredentialsRecovery attempts credential deletion with a recovery
+// path for corrupted file backends. When the file backend's backing file is
+// corrupted (unparseable JSON), the entries cannot be read or individually
+// deleted — the only safe recovery is to remove the entire corrupted file,
+// which affects ONLY this installation's file (the file lives inside this
+// installation's state directory). Native keyring backends are NEVER
+// affected by this recovery path: their entries are deleted individually
+// through the normal DeleteCredentials path.
+//
+// Returns (recovered, error). recovered=true means the corrupted file was
+// removed and metadata cleared. The caller must inform the user that the
+// corrupted file's contents were destroyed without individual entry
+// verification.
+func (c *CredentialStore) DeleteCredentialsRecovery() (bool, error) {
+	// First try the normal deletion path.
+	err := c.DeleteCredentials()
+	if err == nil {
+		return false, nil
+	}
+	// If the error is NOT a corruption error, return it as-is.
+	if !errors.Is(err, vault.ErrCorrupted) {
+		// Check if any field delete failed with corruption.
+		if !strings.Contains(err.Error(), "corrupted") && !strings.Contains(err.Error(), "parse") {
+			return false, err
+		}
+	}
+	// Only recover for the file backend — native backends must never have
+	// their entries bulk-deleted.
+	if c.vault.BackendName() != vault.FileStoreName {
+		return false, fmt.Errorf("state: recovery only available for file backend, not %q: %w", c.vault.BackendName(), err)
+	}
+	// Verify installation identity before removing anything.
+	st, loadErr := c.stateStore.Load()
+	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		return false, fmt.Errorf("state: recovery: cannot verify installation identity: %w", loadErr)
+	}
+	if loadErr == nil {
+		if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
+			return false, fmt.Errorf("state: recovery: refuse to remove corrupted file: installation ID mismatch (%q vs %q)", recordedID, c.installationID)
+		}
+	}
+	// Remove the corrupted vault file. It lives inside this installation's
+	// state directory, so this affects only this installation.
+	vaultPath := filepath.Join(c.stateStore.Dir(), VaultFile)
+	if err := os.Remove(vaultPath); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("state: recovery: cannot remove corrupted vault file %s: %w", vaultPath, err)
+	}
+	// Clear metadata from state.json.
+	if loadErr == nil {
+		delete(st.Config, ConfigKeyCredentialsBackend)
+		delete(st.Config, ConfigKeyCredentialsInstallationID)
+		delete(st.Config, ConfigKeyCredentialsUpdatedAt)
+		delete(st.Config, ConfigKeyCredentialsMigratedAt)
+		delete(st.Config, ConfigKeyCredentialsStateDir)
+		delete(st.Config, "githubClientID")
+		if err := c.stateStore.Save(st); err != nil {
+			return true, fmt.Errorf("state: recovery: corrupted file removed but metadata clear failed: %w", err)
+		}
+	}
+	return true, nil
 }
 
 // DeleteCredentials removes every credential secret of this installation

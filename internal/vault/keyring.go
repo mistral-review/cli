@@ -79,13 +79,18 @@ func (k *KeyringStore) Available() error {
 }
 
 // probe performs a real Set/Get/Delete cycle with a canary value to verify
-// the native vault is reachable and usable.
+// the native vault is reachable and usable. The canary uses a unique random
+// key per probe — it never overwrites an existing user entry and cleans up
+// only its own canary. The canary value is nonsecret.
 func (k *KeyringStore) probe() error {
-	const canaryKey = "mistral-review/__availability-probe__"
+	// Generate a unique random canary key so the probe never collides with
+	// or overwrites a real user entry.
+	canaryID, err := GenerateInstallationID()
+	if err != nil {
+		return fmt.Errorf("%w: probe: generate canary ID: %s", ErrUnavailable, err) //nolint:errorlint // sentinel wrapped; original error as context
+	}
+	canaryKey := "mistral-review/__probe__" + canaryID
 	const canaryValue = "mistral-review-availability-probe-nonsecret"
-
-	// Clean up any stale canary from a previous interrupted probe.
-	_ = keyring.Delete(k.service, canaryKey)
 
 	if err := keyring.Set(k.service, canaryKey, canaryValue); err != nil {
 		return classifyKeyringError(err, "probe set")
@@ -99,6 +104,7 @@ func (k *KeyringStore) probe() error {
 		_ = keyring.Delete(k.service, canaryKey)
 		return fmt.Errorf("%w: probe round-trip mismatch on native vault", ErrCorrupted)
 	}
+	// Clean up ONLY our own canary — never touch other entries.
 	if err := keyring.Delete(k.service, canaryKey); err != nil {
 		return classifyKeyringError(err, "probe delete")
 	}
