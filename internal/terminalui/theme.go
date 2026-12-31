@@ -172,3 +172,45 @@ func colorFGBGDark(value string) (dark bool, ok bool) {
 	}
 	return n <= 6 || n == 8, true
 }
+
+// parseOSCBackground extracts the rgb:RRRR/GGGG/BBBB answer of an OSC 11
+// response and reports whether the background is dark, using Rec. 709
+// luma on the normalized components. ok is false when the response carries
+// no usable color (unsupported terminal, cursor-position answer only).
+// It is pure string processing and lives in the untagged file so tests
+// compile on every platform.
+func parseOSCBackground(resp string) (dark bool, ok bool) {
+	idx := strings.Index(resp, "]11;rgb:")
+	if idx < 0 {
+		return false, false
+	}
+	rest := resp[idx+len("]11;rgb:"):]
+	// The color spec ends at the response terminator (BEL or ST) or at any
+	// byte that cannot belong to it.
+	end := len(rest)
+	for i, c := range rest {
+		if c == '\a' || c == '\x1b' || c == ';' || c == '[' || c == 'R' {
+			end = i
+			break
+		}
+	}
+	parts := strings.Split(rest[:end], "/")
+	if len(parts) != 3 {
+		return false, false
+	}
+	var comp [3]float64
+	for i, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || len(p) > 4 {
+			return false, false
+		}
+		v, err := strconv.ParseUint(p, 16, 32)
+		if err != nil {
+			return false, false
+		}
+		max := float64(uint64(1)<<(4*uint(len(p))) - 1)
+		comp[i] = float64(v) / max
+	}
+	luma := 0.2126*comp[0] + 0.7152*comp[1] + 0.0722*comp[2]
+	return luma < 0.5, true
+}
