@@ -17,7 +17,7 @@ fake credentials. Coverage includes:
 - release download, SHA256 verification, safe extraction, archive contract
   refusals, credential-file scans, deployment-block read-back/reinjection and
   update staging/refusal behavior;
-- issue #17 source tests with fake release endpoints for CLI latest/pinned
+- CLI v0.2.0+ source tests with fake release endpoints for CLI latest/pinned
   resolution, checksum/archive/staged-version refusals and binary preservation,
   plus simulated worker discovery, compatibility metadata, pins/downgrades,
   pending-target resume and declined/deploy-guard outcomes. These are
@@ -103,7 +103,7 @@ real release environment, and remain explicit release checks:
 12. Real packaged TTY and SSH journeys, including port forwarding, browser
     location, screen readers and mobile/accessibility behavior. Fake browser
     and non-TTY process coverage does not prove these environments.
-13. Issue #17 live update journeys: official GitHub CLI latest/pinned downloads
+13. CLI v0.2.0+ live update journeys: official GitHub CLI latest/pinned downloads
     and local replacement on each supported OS/architecture (including locked
     Windows cleanup and rollback), live worker discovery, and an authorized
     disposable real Mistral deployment covering consent, decline, integrity,
@@ -183,9 +183,9 @@ real release environment, and remain explicit release checks:
   prompt, automatic namespaced workspace secrets, stable workspace/deployment
   ID recording, resume identity recovery, and the workspace-secret inventory
   in `doctor`/`uninstall` require a newer CLI (build from `main` or wait for
-  the next release). Issue #17 `self-update`, worker discovery,
-  `--allow-downgrade` and `version --worker` are separately **source-only**
-  (no published release includes them yet). On published v0.1.0/older,
+  the next release). CLI v0.2.0+ `self-update`, worker discovery,
+  `--allow-downgrade` and `version --worker` are introduced in CLI v0.2.0.
+  On published v0.1.0/older,
   bootstrap or upgrade with the official installer, keep
   `update --release-version X.Y.Z` explicit, prefer `--ui terminal`, provide
   `MISTRAL_API_KEY` through safe shell input (for example
@@ -201,8 +201,8 @@ real release environment, and remain explicit release checks:
   installations, and reuse the same home to resume one.
 - **Published v0.1.0 has no latest-worker discovery or self-update.** It
   requires explicit `update --release-version X.Y.Z`; bootstrap/upgrade the CLI
-  with the official installer. Issue #17 behaviors exist only in a release that
-  includes them (none published yet).
+  with the official installer. CLI v0.2.0+ behaviors exist only in a release that
+  includes them (introduced in CLI v0.2.0).
 - **Discovery is fail-closed, not a blanket compatibility guarantee.** Worker
   `0.1.0` is the baseline; later versions need a reviewed entry or a valid
   satisfied `minimum-cli-version: X.Y.Z` marker. Missing/malformed/duplicate
@@ -217,7 +217,7 @@ real release environment, and remain explicit release checks:
   Windows can retain a reported `.mistral-review.old.*` image after success;
   follow the printed cleanup/rollback path and never elevate.
 - **Recorded worker version is not remote verification.** `version` reports the
-  local CLI binary; issue #17 `version --worker` adds local worker/pending
+  local CLI binary; CLI v0.2.0+ `version --worker` adds local worker/pending
   recordings. The available Mistral API does not expose the deployed worker
   version, so reachability does not prove what is running; verify in
   Studio > Deployments.
@@ -241,9 +241,9 @@ mention. Observe billing and cleanup rather than assuming them. For direct
 REST, additionally complete every packing, signed-upload, rollout, hardened
 runtime, identity and migration check listed in
 [deployment-identity.md](deployment-identity.md#direct-rest-deploy-evaluation-only-external-cli-retained).
-For issue #17, also exercise official latest/pinned self-update on each native
+For CLI v0.2.0+, also exercise official latest/pinned self-update on each native
 OS/architecture (including Windows lock/rollback), live compatible discovery,
 and a disposable real worker update with decline, resume/reconciliation,
 resource-preservation and billing observations. Until then, describe the
-installation and issue #17 update journeys as simulated or unverified, not as
+installation and CLI v0.2.0+ update journeys as simulated or unverified, not as
 live-proven setup or fully validated updates.

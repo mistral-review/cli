@@ -29,7 +29,7 @@ through safe shell input themselves (never in chat), and expect the manual
 Studio secrets flow — v0.1.0 has no identity recovery. Never promise a
 capability the installed version does not have.
 
-**Issue #17 is separately source-only** (no published release includes it):
+**CLI v0.2.0** introduces:
 `self-update`, worker discovery when `update` omits `--release-version`,
 `--allow-downgrade` and `version --worker` must not be assumed merely because a
 binary is newer than v0.1.0. On v0.1.0 or older, bootstrap/upgrade via the
@@ -48,7 +48,7 @@ is <https://github.com/mistral-review/cli/tree/main/docs>:
   reconciliation;
 - `docs/deployment-identity.md` - stable target/deployment identity and the
   direct REST evaluation;
-- `docs/distribution.md` - installers and issue #17 CLI self-update contract;
+- `docs/distribution.md` - installers and CLI v0.2.0+ CLI self-update contract;
 - `docs/release-contract.md` - artifacts, compatibility and downgrade policy;
 - `docs/limits.md` - tested scope and unverified live interfaces.
 
@@ -60,11 +60,11 @@ Run the matching CLI command and relay its output. `setup`, `update`,
 `doctor` and `uninstall` support `--home DIR` (default `~/.mistral-review`
 or `$MISTRAL_REVIEW_HOME`). Use the same home when resuming an existing
 installation; a different home is a separate installation. `version --worker`
-reads that home too; issue #17 `self-update` has no `--home` or credential
+reads that home too; CLI v0.2.0+ `self-update` has no `--home` or credential
 flow — it reads no installation state and replaces only the binary.
 
-Rows marked *(issue #17)* exist only in a release that includes issue #17
-(none published yet).
+Rows marked *(CLI v0.2.0+)* exist only in a release that includes CLI v0.2.0+
+(introduced in CLI v0.2.0).
 
 | User intent | Command |
 | --- | --- |
@@ -72,20 +72,20 @@ Rows marked *(issue #17)* exist only in a release that includes issue #17
 | Install with terminal prompts | `mistral-review setup --ui terminal` |
 | Install without automatic browser opening | `mistral-review setup --ui terminal --no-browser` |
 | Install a specific worker release | `mistral-review setup --release-version X.Y.Z` (default `0.1.0`) |
-| Upgrade the local CLI to latest stable *(issue #17)* | `mistral-review self-update` |
-| Pin the local CLI to an exact release *(issue #17)* | `mistral-review self-update --version X.Y.Z` |
-| Discover and update an eligible worker *(issue #17)* | `mistral-review update` (terminal UI by default) |
-| Discover and confirm a worker update on the web assistant *(issue #17)* | `mistral-review update --ui web` |
+| Upgrade the local CLI to latest stable *(CLI v0.2.0+)* | `mistral-review self-update` |
+| Pin the local CLI to an exact release *(CLI v0.2.0+)* | `mistral-review self-update --version X.Y.Z` |
+| Discover and update an eligible worker *(CLI v0.2.0+)* | `mistral-review update` (terminal UI by default) |
+| Discover and confirm a worker update on the web assistant *(CLI v0.2.0+)* | `mistral-review update --ui web` |
 | Update an eligible existing worker to an explicit release | `mistral-review update --release-version X.Y.Z` (required on v0.1.0) |
-| Explicitly downgrade a pinned worker *(issue #17)* | `mistral-review update --release-version X.Y.Z --allow-downgrade` |
+| Explicitly downgrade a pinned worker *(CLI v0.2.0+)* | `mistral-review update --release-version X.Y.Z --allow-downgrade` |
 | Read-only diagnostics | `mistral-review doctor` |
 | Inventory and guided removal | `mistral-review uninstall` |
 | Print local CLI version | `mistral-review version` |
-| Also print locally recorded worker/pending target *(issue #17)* | `mistral-review version --worker` |
+| Also print locally recorded worker/pending target *(CLI v0.2.0+)* | `mistral-review version --worker` |
 
 `setup` flags include `--ui web|terminal`, `--no-browser`, `--verbose`, and
 `--from-disk` (default `true`; experimental in the external Mistral CLI).
-`update` also accepts `--ui` and `--from-disk`; in issue #17 releases,
+`update` also accepts `--ui` and `--from-disk`; in CLI v0.2.0+,
 `--allow-downgrade` applies only to an explicit older `--release-version`, never
 to discovery, and never bypasses compatibility or integrity checks.
 `self-update` accepts only an optional `--version X.Y.Z` pin (bare version, no
@@ -133,7 +133,7 @@ only; they never block `doctor` or resumption of an existing installation.
    Keep v0.1.0 worker updates explicit: `mistral-review update --release-version
    X.Y.Z`. The installer upgrades only the CLI, not the worker or remote state.
 
-2. **CLI update in an issue #17 release:** run only `mistral-review self-update`
+2. **CLI update in CLI v0.2.0+:** run only `mistral-review self-update`
    (latest stable) or `mistral-review self-update --version X.Y.Z` (exact pin).
    Provide no Mistral credentials and touch no installation state, GitHub App or
    deployment. Relay running/target/already-up-to-date output. The command uses
@@ -141,10 +141,11 @@ only; they never block `doctor` or resumption of an existing installation.
    extraction and the staged binary's version before replacement; failures
    before replacement retain the working binary. Latest resolution never
    downgrades; relay the warning of an explicit older pin. On Windows, relay any
-   `.mistral-review.old.*` cleanup path and never elevate. Fall back to the
-   installer, never an alternate source.
+   `.mistral-review.old.*` cleanup path and never elevate or delete arbitrary
+   backups; follow the Windows crash-recovery guidance in `docs/security.md`.
+   Fall back to the installer, never an alternate source.
 
-3. **Worker update in an issue #17 release:** choose terminal
+3. **Worker update in CLI v0.2.0+:** choose terminal
    `mistral-review update` or web `mistral-review update --ui web` for
    discovery, or preserve an explicit `mistral-review update --release-version
    X.Y.Z` target. Discovery selects only the newest published stable compatible
@@ -163,8 +164,10 @@ only; they never block `doctor` or resumption of an existing installation.
    installation, webhook, trigger and secret bindings. Use `--allow-downgrade`
    only for a user-requested older explicit pin; it never bypasses policy.
    After interruption, reuse the same home and the printed pinned resume
-   command. Ambiguous identity/outcomes require Studio reconciliation, not
-   resource recreation or blind billable retries. `version` reports the local
+   command. A clean pre-mutation refusal instead restores prior completed steps
+   and clears the pin, allowing rediscovery or a different explicit pin.
+   Ambiguous identity/outcomes require Studio reconciliation, not resource
+   recreation or blind billable retries. `version` reports the local
    CLI binary; `version --worker` adds **locally recorded** worker/pending
    versions — neither verifies the actual remote version (the Mistral API does
    not expose it); direct the user to Studio > Deployments. Do not claim live
@@ -281,11 +284,11 @@ the links it printed. For `self-update`, report only the local binary result;
 do not imply a worker or remote deployment changed. For `update`, distinguish
 discovered from pinned targets and updated from already-up-to-date, declined,
 no-compatible, CLI-upgrade-required and failed outcomes; relay the exact
-resolved resume command. For `doctor`, relay every `[FAIL]` and `[WARN]` line
+outcome and any resolved resume or rediscovery guidance. For `doctor`, relay every `[FAIL]` and `[WARN]` line
 with its hint; doctor never modifies resources and never displays secret
 values. Keep recorded local worker state separate from the unverified actual
 remote version. Always state what was not verified, including skipped, resumed
-or legacy steps and the absence of live issue #17 validation.
+or legacy steps and the absence of live CLI v0.2.0+ validation.
 
 When setup or update finishes, relay the key cleanup guidance:
 

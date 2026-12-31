@@ -470,6 +470,18 @@ func printWorkerUpdateOutcome(stdout io.Writer, outcome *WorkerUpdateOutcome) {
 	fmt.Fprintln(stdout, "Diagnostics: `mistral-review doctor`.")
 }
 
+func isInformationalWorkerUpdateOutcome(outcome *WorkerUpdateOutcome) bool {
+	if outcome == nil {
+		return false
+	}
+	switch outcome.Status {
+	case "up-to-date", "no-compatible", "cli-upgrade-required", "declined":
+		return true
+	default:
+		return false
+	}
+}
+
 func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -577,10 +589,19 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		UI:         ui,
 		CLIVersion: Version,
 	}, workerOpts)
-	if outcome != nil && (outcome.Status == "updated" || outcome.Status == "failed" || outcome.Status == "declined") && outcome.Version != "" {
+	if outcome != nil && (outcome.Status == "updated" || outcome.Status == "failed") && outcome.Version != "" {
 		// Also cover errors returned before OnResolved could be used by a
 		// caller, and keep the web final page on the exact attempted target.
 		resume = updateResumeCommandWithFlags(outcome.Version, *fromDisk, *allowDowngrade)
+		if assistant != nil {
+			assistant.SetRunInfo("update", resume)
+		}
+	}
+	if outcome != nil && outcome.Status == "declined" {
+		// A clean refusal has no pinned resume target. If an ambiguous or
+		// post-write target was preserved, the persisted-state check below
+		// replaces this bare rediscovery command with the exact resume.
+		resume = workerUpdateResumeCommand("")
 		if assistant != nil {
 			assistant.SetRunInfo("update", resume)
 		}
@@ -620,10 +641,9 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	case outcome != nil && outcome.Status != "updated":
 		// Do not print the generic "Update finished" for up-to-date or
 		// incompatible runs. The web page receives the same explicit notice
-		// rather than a false completion screen.
+		// through FinishInformational rather than a false completion/error.
 		printWorkerUpdateOutcome(stdout, outcome)
 		printKeyFootnotesWithUI(termUI, *verbose)
-		webOutcomeErr = errors.New(outcome.Message)
 	default:
 		printCommandOutcome(stdout, stderr, termUI, "Update", resume, nil, *verbose)
 	}
@@ -632,7 +652,11 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	// the final page; automation without a browser exits immediately.
 	if assistant != nil && keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
 		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
-		assistant.Finish(webOutcomeErr)
+		if isInformationalWorkerUpdateOutcome(outcome) {
+			assistant.FinishInformational(outcome.Message)
+		} else {
+			assistant.Finish(webOutcomeErr)
+		}
 		assistant.WaitClosed(ctx)
 	}
 	if err != nil {

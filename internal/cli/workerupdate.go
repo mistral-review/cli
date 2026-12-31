@@ -150,6 +150,12 @@ func ResolveWorkerVersion(ctx context.Context, deps WorkerUpdateDeps, opts Worke
 		// No state file: fresh installation, nothing recorded.
 		st = state.NewState(time.Now())
 	}
+	if st.Resources.GitHubAppID == 0 {
+		// Refuse before discovery or plan rendering. Apart from being more
+		// actionable, this prevents a missing installation from causing
+		// unrelated release-metadata network calls.
+		return nil, fmt.Errorf("update: no existing installation found (run setup first)")
+	}
 
 	installed := st.Resources.ReleaseVersion
 	pending := st.Resources.PendingReleaseVersion
@@ -262,8 +268,12 @@ func resolveDiscovered(ctx context.Context, deps WorkerUpdateDeps, installed str
 			res.CandidateVersion, displayVersion(installed))
 	case "up-to-date":
 		resolution.Version = res.CandidateVersion
-		resolution.Message = fmt.Sprintf("Worker v%s is already the latest compatible stable release (installed: %s). Nothing to do.",
-			res.CandidateVersion, displayVersion(installed))
+		if installed != "" && res.CandidateVersion != "" && release.CompareVersions(installed, res.CandidateVersion) > 0 {
+			resolution.Message = fmt.Sprintf("Installed worker v%s is newer than the best compatible published release v%s. Nothing to do; discovery never downgrades.", installed, res.CandidateVersion)
+		} else {
+			resolution.Message = fmt.Sprintf("Worker v%s is already the latest compatible stable release (installed: %s). Nothing to do.",
+				res.CandidateVersion, displayVersion(installed))
+		}
 	case "cli-upgrade-required":
 		resolution.Version = res.CandidateVersion
 		resolution.MinimumCLI = res.MinimumCLI
@@ -302,6 +312,25 @@ func workerUpdateResumeCommand(version string) string {
 		return "mistral-review update"
 	}
 	return "mistral-review update --release-version " + version
+}
+
+// workerUpdateDeclinedMessage distinguishes a clean pre-mutation refusal from
+// a refusal on a preserved ambiguous or post-write resume. The engine has
+// already decided whether rollback is safe when this message is built.
+func workerUpdateDeclinedMessage(store *state.Store, resolution *WorkerVersionResolution, opts WorkerUpdateOptions) string {
+	st, err := store.Load()
+	if err != nil {
+		return fmt.Sprintf("Update declined for worker v%s; no new deployment was made, but the local target state could not be re-read. Inspect the state before rediscovery or choosing a different pin.", resolution.Version)
+	}
+	pending := st.Resources.PendingReleaseVersion
+	if pending == "" {
+		return fmt.Sprintf("Update declined for worker v%s; no deployment was made and no update target remains pinned. Rerun `mistral-review update` to discover a release again, or pass `--release-version X.Y.Z` to choose a different version.", resolution.Version)
+	}
+	resume := updateResumeCommandWithFlags(pending, opts.FromDisk, opts.AllowDowngrade)
+	if len(findAmbiguousUpdateSteps(st)) > 0 {
+		return fmt.Sprintf("Update declined for worker v%s; no new deployment was made. The recorded target v%s remains pending and its earlier remote outcome is ambiguous. Inspect Mistral Studio > Deployments/Secrets, reconcile the outcome, then rerun `%s` and explicitly confirm reconciliation; do not switch versions until it is resolved.", resolution.Version, pending, resume)
+	}
+	return fmt.Sprintf("Update declined for worker v%s; no new deployment was made. The recorded target v%s remains pending because earlier update work may have completed. Rerun `%s` to resume that target; reconcile it before choosing a different version.", resolution.Version, pending, resume)
 }
 
 // RunWorkerUpdateWithOutcome is the CLI-facing form of RunWorkerUpdate. It
@@ -372,7 +401,7 @@ func RunWorkerUpdateWithOutcome(ctx context.Context, engine *provision.Engine, d
 	if err != nil {
 		if errors.Is(err, provision.ErrDeploymentDeclined) {
 			outcome.Status = "declined"
-			outcome.Message = fmt.Sprintf("Update declined for worker v%s; no deployment was made. Rerun `%s` to retry the same target.", resolution.Version, updateResumeCommandWithFlags(resolution.Version, opts.FromDisk, opts.AllowDowngrade))
+			outcome.Message = workerUpdateDeclinedMessage(deps.Store, resolution, opts)
 			deps.UI.Show(ctx, outcome.Message)
 			return outcome, &WorkerUpdateDeclinedError{Reason: outcome.Message}
 		}

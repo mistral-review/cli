@@ -22,9 +22,9 @@
   </div>
 </header>
 <main id="main" class="wrap main">
-{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error"))}}<h1 class="visually-hidden">Mistral Review local {{.Kind}} assistant</h1>{{end}}
+{{if not (or (eq .State "welcome") (eq .State "done") (eq .State "error") (eq .State "info"))}}<h1 class="visually-hidden">Mistral Review local {{.Kind}} assistant</h1>{{end}}
 
-{{if .HasStages}}
+{{if and .HasStages (ne .State "info")}}
 <nav class="steps-nav" aria-label="Setup progress">
   <p class="steps-nav__summary">{{.StageSummary}}</p>
   <ol class="steps" tabindex="0" aria-label="Setup stages">
@@ -145,6 +145,21 @@
   <p>The installer starts on its own. This page refreshes itself every {{.RefreshSeconds}} seconds and shows the first question as soon as one is asked.</p>
 </section>
 {{end}}
+{{end}}
+
+{{if eq .State "info"}}
+<div class="page-head">
+  <h1>{{.Noun}} status</h1>
+  <p class="page-head__lede">This is an informational result, not a successful redeployment.</p>
+</div>
+<div class="notice notice--info" role="status">
+  <p class="notice__title">{{.Noun}} outcome</p>
+  <p>{{.Final.Message}}</p>
+</div>
+<section class="card" aria-labelledby="info-next">
+  <h2 class="card__title" id="info-next">What to do next</h2>
+  <p>Follow the status above before retrying, upgrading the CLI, or choosing another version. No new deployment is reported by this outcome.</p>
+</section>
 {{end}}
 
 {{if eq .State "done"}}

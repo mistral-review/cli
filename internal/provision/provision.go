@@ -177,7 +177,6 @@ type Deps struct {
 type SetupOptions struct {
 	ReleaseVersion string
 	FromDisk       bool // deploy the extracted archive with --from-disk (experimental)
-	AssumeYes      bool // skip optional confirmations (never skips target confirmation)
 }
 
 // UpdateOptions configures an update run.
@@ -200,6 +199,10 @@ type Engine struct {
 	// is staged and only becomes the active one after a successful deploy.
 	updateRun      bool
 	pendingRelease *release.Artifact
+	// updateRemoteCalled records a successfully persisted remote-call marker
+	// during the current update. A clean refusal may roll back only when this
+	// is false and the prior pending target has no remote evidence.
+	updateRemoteCalled bool
 	// updateReconciled records explicit, per-process authorization to retry
 	// an ambiguous update step once. It is never persisted: a crash or a new
 	// process must ask for reconciliation again before another remote call.
@@ -289,6 +292,9 @@ func (e *Engine) markRemoteCall(id string) error {
 		rec.RemoteCalled = false
 		return fmt.Errorf("step %s: cannot persist the remote-call marker, refusing to call remotely: %w", id, err)
 	}
+	if e.updateRun {
+		e.updateRemoteCalled = true
+	}
 	return nil
 }
 
@@ -349,13 +355,22 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 	err := fn(ctx)
 	if err == nil {
 		if mErr := e.deps.Store.MarkStep(e.st, id, state.StatusDone, ""); mErr != nil {
-			// The step succeeded (possibly remotely) but its completion was
-			// not persisted: a rerun would replay it. Stop and demand
-			// reconciliation instead of silently continuing.
+			// MarkStep mutates the in-memory record before Save. Do not leave
+			// the only ambiguity marker in memory: recover the persisted record
+			// explicitly, and distinguish a remote attempt from read-only work.
 			if wasAmbiguous || rec.RemoteCalled {
 				rec.RemoteCalled = true
+				detail := "completion could not be persisted after a remote attempt; outcome remains ambiguous"
+				if recoveryErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, detail); recoveryErr != nil {
+					return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — the remote outcome is ambiguous and the warning could not be persisted: %v; reconcile the remote state before retrying", id, mErr, recoveryErr)
+				}
+				return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — the remote outcome remains ambiguous; reconcile the remote state before retrying", id, mErr)
 			}
-			return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — rerun will treat the step as ambiguous; reconcile the remote state before retrying", id, mErr)
+			detail := "completion could not be persisted; no remote call was recorded"
+			if recoveryErr := e.deps.Store.MarkStep(e.st, id, state.StatusPending, detail); recoveryErr != nil {
+				return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — no remote call was recorded, but the clean retry state could not be persisted: %v; inspect the step and state before retrying", id, mErr, recoveryErr)
+			}
+			return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — no remote call was recorded; the step was reset for a clean retry of read-only/local work", id, mErr)
 		}
 		e.log("step %s: done", id)
 		return nil
@@ -513,13 +528,44 @@ func (e *Engine) confirmUpdateReconciliation(ctx context.Context, id, version st
 	return nil
 }
 
+// snapshotUpdateState returns a deep copy of the persisted, non-sensitive
+// state before an update resets any step records. JSON round-tripping also
+// copies the configuration maps and raw deployment block without aliasing.
+func snapshotUpdateState(st *state.State) (*state.State, error) {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot state: %w", err)
+	}
+	var snapshot state.State
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, fmt.Errorf("snapshot state: %w", err)
+	}
+	return &snapshot, nil
+}
+
+// pendingUpdateHasRemoteEvidence reports whether a pending target may belong
+// to a remote write or an unresolved remote attempt. Baseline setup records
+// are irrelevant when no target is pending; once a target is pending, any
+// remote-called update record is conserved rather than rolled back.
+func pendingUpdateHasRemoteEvidence(st *state.State) bool {
+	if st.Resources.PendingReleaseVersion == "" {
+		return false
+	}
+	for _, id := range UpdateSteps {
+		if rec := st.Steps[id]; rec != nil && rec.RemoteCalled {
+			return true
+		}
+	}
+	return false
+}
+
 // Update downloads a new worker release and redeploys it on the same target.
 // It preserves the GitHub App, configuration, secrets, webhook and trigger.
 // The fetched release is STAGED: the recorded active release only changes
 // after a successful deploy, so a failed update leaves the previous active
 // state untouched. PendingReleaseVersion makes the target of an interrupted
 // update durable and prevents a retry from silently selecting another version.
-func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
+func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) {
 	if e.st.Resources.GitHubAppID == 0 {
 		return fmt.Errorf("update: no existing installation found (run setup first)")
 	}
@@ -532,6 +578,35 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
 	if err := release.ValidateDeploymentBlock(e.st.Resources.DeploymentBlock); err != nil {
 		return fmt.Errorf("update: the recorded deployment target is incoherent (%v); refusing to guess — redeploy manually or rerun setup", err)
 	}
+
+	// A refusal before any remote write is a cancelled transaction, not an
+	// interrupted deployment. Keep a snapshot so it can restore the prior
+	// completed steps instead of leaving setup with a reset deploy record.
+	e.updateRun = false
+	e.updateRemoteCalled = false
+	e.prev = nil
+	snapshot, snapshotErr := snapshotUpdateState(e.st)
+	if snapshotErr != nil {
+		return fmt.Errorf("update: cannot snapshot state before starting: %w", snapshotErr)
+	}
+	preservePending := pendingUpdateHasRemoteEvidence(snapshot)
+	defer func() {
+		if !errors.Is(retErr, ErrDeploymentDeclined) || e.updateRemoteCalled || preservePending {
+			return
+		}
+		// No remote evidence exists in either the current attempt or the
+		// prior pending target. Abandon the target and restore the exact
+		// pre-update state; real ambiguous/post-write resumes never enter
+		// this branch.
+		snapshot.Resources.PendingReleaseVersion = ""
+		e.st = snapshot
+		e.pendingRelease = nil
+		e.updateRun = false
+		e.prev = nil
+		if err := e.save(); err != nil {
+			retErr = fmt.Errorf("%w; clean refusal could not restore the pre-update state: %v — no deployment call was made, but inspect the local state before retrying", retErr, err)
+		}
+	}()
 
 	pendingVersion := e.st.Resources.PendingReleaseVersion
 	resuming := pendingVersion != ""
@@ -633,7 +708,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
 			return e.stepRelease(ctx, SetupOptions{ReleaseVersion: opts.ReleaseVersion, FromDisk: opts.FromDisk})
 		}},
 		{StepDeploy, func(ctx context.Context) error {
-			return e.stepDeploy(ctx, SetupOptions{FromDisk: opts.FromDisk, AssumeYes: true})
+			return e.stepDeploy(ctx, SetupOptions{FromDisk: opts.FromDisk})
 		}},
 		{StepSecrets, func(ctx context.Context) error {
 			// Re-applying the same binding list is idempotent and keeps secrets.

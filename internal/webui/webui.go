@@ -136,9 +136,10 @@ const (
 // (provision.Engine.redact) before they reach the terminal — and this page —
 // so the message is safe to render; html/template additionally escapes it.
 type finalOutcome struct {
-	err     error
-	message string
-	aborted bool // the run was interrupted (abort button, Ctrl-C)
+	err           error
+	message       string
+	aborted       bool // the run was interrupted (abort button, Ctrl-C)
+	informational bool // an honest no-op/upgrade/decline status, not success or failure
 }
 
 type manifestEntry struct {
@@ -328,14 +329,26 @@ func (s *Server) SetFinalWindow(graceAfterServe, hardCap time.Duration) {
 // engine's returned error, already redacted of credential values; nil means
 // success. Finish is idempotent: only the first call counts.
 func (s *Server) Finish(setupErr error) {
+	outcome := &finalOutcome{err: setupErr, aborted: errors.Is(setupErr, context.Canceled)}
+	if setupErr != nil {
+		outcome.message = setupErr.Error()
+	}
+	s.finish(outcome)
+}
+
+// FinishInformational records an honest no-op, upgrade-required or declined
+// outcome. It uses the same bounded final-page lifecycle as Finish but renders
+// an informational status instead of claiming a successful update or an
+// engine failure. The CLI may still return a non-zero status for a decline.
+func (s *Server) FinishInformational(message string) {
+	s.finish(&finalOutcome{message: message, informational: true})
+}
+
+func (s *Server) finish(outcome *finalOutcome) {
 	s.mu.Lock()
 	if s.final != nil {
 		s.mu.Unlock()
 		return
-	}
-	outcome := &finalOutcome{err: setupErr, aborted: errors.Is(setupErr, context.Canceled)}
-	if setupErr != nil {
-		outcome.message = setupErr.Error()
 	}
 	grace, hardCap := s.finalGrace, s.finalHardCap
 	s.final = outcome
@@ -859,9 +872,12 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	finalFailed := s.final != nil && s.final.err != nil
+	finalInformational := s.final != nil && s.final.informational
 	switch {
 	case data.Pending != nil:
 		data.State = "prompt"
+	case finalInformational:
+		data.State = "info"
 	case finalFailed:
 		data.State = "error"
 	case s.final != nil:
@@ -879,7 +895,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	// The final page was served: start the bounded shutdown countdown. The
 	// page is static HTML, so once delivered it stays readable in the
 	// browser even after the server closes.
-	if data.Final != nil && (data.State == "done" || data.State == "error") {
+	if data.Final != nil && (data.State == "done" || data.State == "error" || data.State == "info") {
 		s.finalServedOnce.Do(func() { close(s.finalServed) })
 	}
 	if data.HasStages {

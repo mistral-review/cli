@@ -95,7 +95,7 @@ delivery; use the resume and doctor commands printed there.
 Both `setup` and `update` web runs use this lifecycle, and the final pages
 name the command that actually ran: an update run renders its own outcome,
 its own resume command (`mistral-review update --release-version X.Y.Z`) and
-only the stages an update re-runs — never setup instructions. For issue #17
+only the stages an update re-runs — never setup instructions. For CLI v0.2.0+
 discovery, `X.Y.Z` must be the **resolved** candidate (or the explicit pin),
 never a freshly rediscovered target on retry; non-deploy outcomes must not
 render a successful deployment. `self-update` is terminal-only and starts no
@@ -148,13 +148,42 @@ assistant.
   withheld because they may echo secrets.
 - Release archives are scanned for credential-like files before use, and the
   directory sent to Mistral is isolated from the state directory.
-- Issue #17 `self-update` is deliberately independent of this credential
+- CLI v0.2.0+ `self-update` is deliberately independent of this credential
   system: it reads no state directory or Mistral credentials, makes only
   unauthenticated official GitHub HTTPS requests, and mutates no remote
   deployment or GitHub App; its staged `version` subprocess receives a filtered
   environment with credential-like variables removed. Only the running
   executable is replaced; see
-  [release-contract.md](release-contract.md#cli-self-update-issue-17).
+  [release-contract.md](release-contract.md#cli-self-update-cli-v020).
+- Worker commands expose `--github-api-url` (or
+  `MISTRAL_REVIEW_GITHUB_API_URL`) for GitHub/worker release **metadata** and
+  `--release-base-url` (or `MISTRAL_REVIEW_RELEASE_BASE_URL`) for worker
+  archive downloads. These overrides are intended for explicit fake services
+  and advanced trusted configurations. The GitHub endpoint can receive
+  credential-bearing App requests, so use a trusted HTTPS host (loopback HTTP
+  only for isolated tests); never point it at an untrusted service. Overrides
+  do not bypass target verification, compatibility policy, or checksum checks.
+  CLI `self-update` deliberately ignores them and uses only its hardcoded
+  official HTTPS endpoints.
+
+### Windows self-update interruption recovery
+
+Windows replacement uses two renames because a running executable is locked:
+the current binary is moved to a specific `.mistral-review.old.<random>` backup,
+then the staged binary is renamed into place. A crash between those renames can
+leave the normal executable path absent and the backup beside it. Close all
+`mistral-review` processes, identify the exact backup named by the error or by
+its path and timestamp, verify that it is the intended previous binary, and
+restore only that specific file with the official installer or a careful manual
+rename. If both paths exist or ownership is unclear, stop and ask a maintainer
+rather than overwriting either one.
+
+Never delete or overwrite arbitrary `.mistral-review.old.*` or
+`.mistral-review.new.*` files: they may be the only recoverable binary or another
+process's in-flight update. The updater removes only the exact backup it created
+after a successful replacement, best-effort; a leftover backup is reported for
+manual cleanup after the process exits. A failed rollback names the exact
+backup to preserve for recovery.
 
 ## Response headers and embedded assets
 
@@ -189,7 +218,7 @@ journey coverage remains a validation item in [limits.md](limits.md).
   can exercise real executable and form behavior without real accounts, but
   they do not prove live GitHub/Mistral API schemas, permissions or review
   delivery. See [e2e.md](e2e.md) and [limits.md](limits.md).
-- Issue #17 self-update and discovery are documented from source and
+- CLI v0.2.0+ self-update and discovery are documented from source and
   fake-endpoint contracts only, not live validation.
 - Payload encryption on the Mistral side is not enabled by the worker; review
   Mistral's payload-encryption guidance before sending repositories or

@@ -265,6 +265,26 @@ func TestDiscoverCLIUpgradeRequired(t *testing.T) {
 	}
 }
 
+func TestDiscoverOlderIncompatibleIsNotUpgrade(t *testing.T) {
+	// The only candidate is equal to the installed worker and requires a
+	// newer CLI. It is not a newer-than-best upgrade path.
+	body := "[" +
+		releaseJSON("v0.1.0", false, false, "minimum-cli-version: 0.2.0", AssetName("0.1.0"), ChecksumsFile) +
+		"]"
+	srv := fakeGitHubReleases(t, http.StatusOK, body)
+	d := Discoverer{APIBase: srv.URL, HTTP: srv.Client()}
+	res, err := d.ResolveDiscovery(context.Background(), "0.1.0", "0.1.0")
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if res.Status != "no-compatible" {
+		t.Fatalf("status = %q, want no-compatible for an older/equal incompatible candidate", res.Status)
+	}
+	if res.CandidateVersion != "" {
+		t.Errorf("candidate = %q, want no upgrade candidate", res.CandidateVersion)
+	}
+}
+
 func TestDiscoverMinimumCLISatisfied(t *testing.T) {
 	// Running CLI 0.2.0 satisfies the minimum-cli-version: 0.2.0 marker.
 	body := "[" +

@@ -5,17 +5,17 @@ Workflows app that reviews pull requests on your own GitHub account and in
 your own Mistral workspace. The CLI runs on your machine during installation;
 the worker runs on Mistral afterwards.
 
-> **Release availability:** published **v0.1.0** predates the issue #17
+> **Release availability:** published **v0.1.0** predates the CLI v0.2.0+
 > behaviors marked below — `self-update`, worker discovery when `update` omits
-> `--release-version`, `--allow-downgrade`, `version --worker`. They exist only
-> in a CLI release that includes issue #17 (none published yet). On v0.1.0 or
+> `--release-version`, `--allow-downgrade`, `version --worker`. They are
+> introduced in CLI v0.2.0. On v0.1.0 or
 > older, bootstrap/upgrade with the official installer and keep passing an
 > explicit `update --release-version X.Y.Z`. Policy:
 > [docs/release-contract.md](docs/release-contract.md#version-compatibility).
 
 ```text
 mistral-review setup      guided provisioning (web by default, terminal available)
-mistral-review self-update  upgrade the local CLI binary (issue #17 releases only)
+mistral-review self-update  upgrade the local CLI binary (CLI v0.2.0+ only)
 mistral-review update     discover a compatible worker or redeploy an explicit release
 mistral-review doctor     read-only diagnostics; never displays secrets or modifies resources
 mistral-review uninstall  inventory, confirmation, local cleanup and a manual remote checklist
@@ -66,8 +66,7 @@ afterwards.
 
 Published v0.1.0 predates `self-update`: rerun the appropriate installer above
 to bootstrap or upgrade that binary. The installer remains the fallback for
-older CLIs, development builds and unsupported platforms; `self-update` (issue
-#17 releases only) replaces just the running CLI binary, never the worker.
+older CLIs, development builds and unsupported platforms; `self-update` (CLI v0.2.0+ only) replaces just the running CLI binary, never the worker.
 
 CLI and worker releases are independent. Installing or upgrading the CLI does
 not publish or upgrade the worker. Before a new installation, verify both the
@@ -267,9 +266,9 @@ automatic or guarantee a seamless update:
   choice before reviews can work.
 - Upgrade the CLI binary independently of the worker release: on published
   v0.1.0/older rerun the official installer; `self-update` exists only in
-  issue #17 releases and migrates nothing. Verify the requested worker release
+  CLI v0.2.0+ and migrates nothing. Verify the requested worker release
   separately, then use `setup` to resume/migrate or `update --release-version
-  X.Y.Z` when the recorded target is complete (issue #17 releases may omit the
+  X.Y.Z` when the recorded target is complete (CLI v0.2.0+ may omit the
   pin for compatible discovery).
 
 See [docs/release-contract.md](docs/release-contract.md#version-compatibility)
@@ -277,7 +276,7 @@ and [docs/limits.md](docs/limits.md) for the exact limits.
 
 ## Update, diagnose and uninstall
 
-### CLI self-update (issue #17 releases only)
+### CLI self-update (CLI v0.2.0+)
 
 ```bash
 mistral-review version
@@ -294,11 +293,11 @@ the staged binary's version before replacement, and never elevates. Latest
 resolution never downgrades; an explicit older pin warns and proceeds. Windows
 can leave a reported `.mistral-review.old.*` file after success — remove it
 manually. Full contract:
-[docs/release-contract.md](docs/release-contract.md#cli-self-update-issue-17).
+[docs/release-contract.md](docs/release-contract.md#cli-self-update-cli-v020).
 
 ### Worker update: discovery or an explicit pin
 
-Published v0.1.0 supports only the explicit form. In an issue #17 release:
+Published v0.1.0 supports only the explicit form. In an CLI v0.2.0+:
 
 ```bash
 # discover the newest compatible stable worker; terminal UI (default)
@@ -327,10 +326,13 @@ target and the billing warning before explicit consent; declining or an
 already-up-to-date result deploys nothing. Update stages and verifies the
 archive and changes the recorded active release only after a successful deploy,
 preserving the GitHub App, configuration, webhook, trigger, installation and
-secret bindings; an absent or incoherent target stops the update. An
-interrupted update resumes its recorded target on the same state directory —
-discovery cannot replace it; ambiguous outcomes require Studio reconciliation,
-never resource recreation or a blind billable retry. Unlike self-update, worker
+secret bindings; an absent or incoherent target stops the update. A clean
+refusal before any remote write restores the prior completed steps and leaves
+no pending pin, so a bare `update` can rediscover or a different explicit pin
+can be chosen. An interrupted update with a preserved pending target resumes
+that target on the same state directory — discovery cannot replace it;
+ambiguous outcomes require Studio reconciliation, never resource recreation or
+a blind billable retry. Unlike self-update, worker
 update uses the usual Mistral login and provisioning key.
 
 Policy: [docs/release-contract.md](docs/release-contract.md#version-compatibility);
@@ -338,7 +340,7 @@ procedure: [docs/provisioning.md](docs/provisioning.md#update).
 
 ### Recorded versions, doctor and uninstall
 
-`mistral-review version` reports the **local CLI binary**; in issue #17
+`mistral-review version` reports the **local CLI binary**; in CLI v0.2.0+
 releases `version --worker` adds the **locally recorded** worker version and
 any interrupted target. Neither verifies the actual remote version — the
 Mistral deployment API does not expose it — so doctor marks the remote version
@@ -377,7 +379,7 @@ billing result or review delivery is guaranteed. Browser/process harnesses use
 fake upstreams; real account, permission, API-schema, packaging and end-to-end
 review validation remain explicit release checks.
 
-Issue #17 behaviors are described from source and fake-endpoint tests, not
+CLI v0.2.0+ behaviors are described from source and fake-endpoint tests, not
 live validation. See [docs/limits.md](docs/limits.md) and
 [docs/e2e.md](docs/e2e.md).
 

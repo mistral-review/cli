@@ -262,10 +262,10 @@ pwsh -NoProfile -File install.ps1 -Version 1.2.3
   `install.ps1` appends the install dir to the **user** PATH (no admin)
   unless `-NoPathUpdate` is passed; restart the terminal afterwards.
 
-### CLI self-update (issue #17 releases only)
+### CLI self-update (CLI v0.2.0+)
 
 Published v0.1.0 and older binaries do not have `self-update`; use the
-installers above to bootstrap or upgrade them. In an issue #17 release:
+installers above to bootstrap or upgrade them. In an CLI v0.2.0+:
 
 ```bash
 mistral-review self-update                  # latest stable CLI
@@ -284,7 +284,7 @@ resolution never downgrades; an explicit older pin warns and proceeds. On
 Windows a reported `.mistral-review.old.*` file can remain after success —
 remove it manually. Only the CLI executable is replaced, not the worker, state,
 credentials or `PATH`. Full contract:
-[release-contract.md](release-contract.md#cli-self-update-issue-17).
+[release-contract.md](release-contract.md#cli-self-update-cli-v020).
 
 ### Upgrading an existing v0.1.0 installation
 
@@ -352,7 +352,7 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
 
 ## Verification status and limits
 
-The issue #17 self-update section describes source behavior and fake-endpoint
+The CLI v0.2.0+ self-update section describes source behavior and fake-endpoint
 test contracts, not live release validation; see [limits.md](limits.md) and
 [e2e.md](e2e.md).
 

@@ -121,6 +121,27 @@ func TestRunWorkerUpdateOutcomeDistinguishesUpToDate(t *testing.T) {
 	}
 }
 
+func TestResolveDiscoveredReportsInstalledNewerThanBest(t *testing.T) {
+	store := setupWorkerUpdateState(t, "0.2.0")
+	body := "[" + workerReleaseJSON("v0.1.0", "", release.AssetName("0.1.0"), release.ChecksumsFile) + "]"
+	srv := fakeReleaseListServer(t, body)
+	deps := WorkerUpdateDeps{
+		Store:      store,
+		Discoverer: release.Discoverer{APIBase: srv.URL, HTTP: srv.Client()},
+		CLIVersion: "0.1.0",
+	}
+	resolution, err := ResolveWorkerVersion(context.Background(), deps, WorkerUpdateOptions{})
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if resolution.Status != "up-to-date" {
+		t.Fatalf("status = %q, want up-to-date", resolution.Status)
+	}
+	if !strings.Contains(resolution.Message, "newer than the best compatible published release v0.1.0") {
+		t.Fatalf("newer-than-best outcome is inaccurate: %q", resolution.Message)
+	}
+}
+
 func TestResolveLegacyAmbiguousStateAllowsExplicitPin(t *testing.T) {
 	store := setupWorkerUpdateStateWithSteps(t, "0.1.0", map[string]*state.StepRecord{
 		provision.StepDeploy: {

@@ -92,11 +92,11 @@ irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
 See [distribution.md](distribution.md) for pinned versions, the ghcr.io mirror
 and public-visibility activation.
 
-### CLI self-update (issue #17)
+### CLI self-update (CLI v0.2.0+)
 
 > **Availability:** published v0.1.0 has no `self-update`; bootstrap or
-> upgrade it with `install.sh` / `install.ps1` above. The command exists only
-> in a CLI release that includes issue #17 — none is published yet.
+> upgrade it with `install.sh` / `install.ps1` above. The command is
+> introduced in CLI v0.2.0.
 
 ```bash
 mistral-review self-update                  # latest stable CLI
@@ -176,14 +176,14 @@ on both sides.
 - **Published v0.1.0:** `update` requires an explicit `--release-version X.Y.Z`
   and the CLI binary is upgraded by rerunning the installer; it has no
   `self-update`, discovery, `--allow-downgrade` or `version --worker`.
-- **Issue #17 (source only, no published release yet):** `update` without a
+- **CLI v0.2.0:** `update` without a
   pin discovers the newest compatible stable worker; the explicit pin remains
   available. Discovery applies to `update`, not to the setup default.
 - No live compatibility guarantee is made for future worker lines such as
   0.2.0; blanket compatibility across `0.1.x` or a CLI major line is not
   assumed. Revalidate the supported range when the worker contract changes.
 
-### Worker discovery and explicit pins (issue #17)
+### Worker discovery and explicit pins (CLI v0.2.0+)
 
 Without a pin, `mistral-review update` queries the official
 `mistral-review/workflow` releases: drafts, prereleases, malformed tags and
@@ -206,7 +206,7 @@ or checksum verification.
 
 ### Baseline, reviewed versions and metadata marker
 
-The issue #17 compatibility policy fails closed:
+The CLI v0.2.0+ compatibility policy fails closed:
 
 1. **Baseline:** worker `0.1.0` is the reviewed known-good baseline.
 2. **Reviewed versions:** a later worker is supported when the running CLI
@@ -275,7 +275,7 @@ resource can be migrated automatically:
   `ALLOWED_REPOSITORIES` or `ALLOWED_TRIGGER_AUTHORS` bindings refuses every
   event until explicit lists or an explicit global choice are rebound.
 - Upgrade the CLI binary separately from the worker: on published v0.1.0 or
-  older rerun the official installer (issue #17 flags do not exist there); a
+  older rerun the official installer (CLI v0.2.0+ flags do not exist there); a
   later release's `self-update` replaces only the CLI binary and migrates
   nothing. Use the same `--home` or `MISTRAL_REVIEW_HOME` when resuming; a
   different home starts a separate installation and cannot resume the old

@@ -8,17 +8,17 @@ provisioning engine and the same resumable state:
 | `mistral-review setup` | Web wizard on the loopback assistant; this is the setup default. |
 | `mistral-review setup --ui terminal` | Prompts in the terminal; the full web wizard is not opened. |
 | `mistral-review setup --ui terminal --no-browser` | Terminal prompts and copyable URLs without automatic browser opening. |
-| `mistral-review self-update [--version X.Y.Z]` | Local CLI binary update (issue #17 releases only); terminal only, no web assistant. |
-| `mistral-review update` | Discover a compatible worker (issue #17 releases only); terminal UI by default. |
+| `mistral-review self-update [--version X.Y.Z]` | Local CLI binary update (CLI v0.2.0+ only); terminal only, no web assistant. |
+| `mistral-review update` | Discover a compatible worker (CLI v0.2.0+ only); terminal UI by default. |
 | `mistral-review update --release-version X.Y.Z` | Explicit worker update, terminal UI by default; required on published v0.1.0. |
-| `mistral-review update --ui web [--release-version X.Y.Z]` | Worker plan and confirmation in the loopback web assistant; omitting the pin is issue #17 discovery. |
-| `mistral-review version --worker` | Local CLI plus locally recorded worker/pending target (issue #17 releases only); remote version remains unverified. |
+| `mistral-review update --ui web [--release-version X.Y.Z]` | Worker plan and confirmation in the loopback web assistant; omitting the pin is CLI v0.2.0+ discovery. |
+| `mistral-review version --worker` | Local CLI plus locally recorded worker/pending target (CLI v0.2.0+ only); remote version remains unverified. |
 
 **Release gate:** published v0.1.0 has no `self-update`, discovery,
 `--allow-downgrade` or `version --worker`; bootstrap or upgrade it with the
 official installer and keep passing `update --release-version X.Y.Z`. The
-issue #17 commands in this document apply only to a release that includes them
-(none published yet).
+CLI v0.2.0+ commands in this document apply only to a release that includes them
+(introduced in CLI v0.2.0).
 
 The embedded assistant always listens on `127.0.0.1` during setup, including
 in terminal mode, because the GitHub App manifest flow needs its callback.
@@ -49,7 +49,7 @@ It verifies the archive SHA256 before extraction, never replaces an existing
 installation on failure, and upgrades only the CLI — not the worker or remote
 resources.
 
-### CLI self-update (issue #17 releases only)
+### CLI self-update (CLI v0.2.0+)
 
 ```bash
 mistral-review self-update                  # latest stable CLI
@@ -62,7 +62,7 @@ verified before extraction and the staged binary's version before replacement.
 Latest resolution never downgrades; an explicit older pin warns and proceeds.
 Windows can leave a reported `.mistral-review.old.*` file after success —
 remove it manually, never elevate. Contract:
-[release-contract.md](release-contract.md#cli-self-update-issue-17).
+[release-contract.md](release-contract.md#cli-self-update-cli-v020).
 
 ### Worker update in terminal or web mode
 
@@ -77,7 +77,7 @@ mistral-review update --ui web
 mistral-review update --release-version 0.1.1
 mistral-review update --ui web --release-version 0.1.1
 
-# explicit older worker; issue #17 only, with a visible downgrade plan
+# explicit older worker; CLI v0.2.0+ only, with a visible downgrade plan
 mistral-review update --release-version 0.1.0 --allow-downgrade
 
 # local recorded versions and read-only diagnostics
@@ -176,7 +176,7 @@ Webhook, Trigger, Hook URL, Install, Verify
 ```
 
 Update uses the subset `Preflight`, `Release`, `Deployment`, `Secrets`,
-`Verify`. In issue #17 releases, discovery and the plan (installed version,
+`Verify`. In CLI v0.2.0+, discovery and the plan (installed version,
 resolved target, recorded deployment target and billing) happen before these
 stages; a non-deploy outcome never enters them. Terminal stage markers are
 `OK`, `ERROR` and `STOP` (interrupted),
@@ -362,5 +362,5 @@ real packaged TTY, SSH tunnel, Mistral permission set, deployment or review
 delivery. See [limits.md](limits.md) and [e2e.md](e2e.md) before relying on a
 live installation.
 
-The issue #17 update examples describe source behavior and fake-endpoint test
+The CLI v0.2.0+ update examples describe source behavior and fake-endpoint test
 contracts, not live validation; see [limits.md](limits.md).

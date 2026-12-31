@@ -474,7 +474,7 @@ func (d Discoverer) ResolveDiscovery(ctx context.Context, installedVersion, curr
 			// newer published release exists but requires a newer CLI,
 			// explain the upgrade path instead of silently reporting
 			// "up to date".
-			if cliUpgradeCandidate != nil && CompareVersions(cliUpgradeVersion, installedVersion) > 0 {
+			if cliUpgradeCandidate != nil && CompareVersions(cliUpgradeVersion, installedVersion) > 0 && CompareVersions(cliUpgradeVersion, bestVersion) > 0 {
 				result.Status = "cli-upgrade-required"
 				result.Candidate = cliUpgradeCandidate
 				result.CandidateVersion = cliUpgradeVersion
@@ -492,6 +492,14 @@ func (d Discoverer) ResolveDiscovery(ctx context.Context, installedVersion, curr
 		result.MinimumCLI = bestMinCLI
 		return result, nil
 	case cliUpgradeCandidate != nil:
+		if installedVersion != "" && CompareVersions(cliUpgradeVersion, installedVersion) <= 0 {
+			// An older/equal incompatible release is not an upgrade path.
+			// Keep the skipped reason visible, but do not tell the user to
+			// upgrade the CLI for a candidate that is not newer than the
+			// installed worker.
+			result.Status = "no-compatible"
+			return result, nil
+		}
 		result.Status = "cli-upgrade-required"
 		result.Candidate = cliUpgradeCandidate
 		result.CandidateVersion = cliUpgradeVersion

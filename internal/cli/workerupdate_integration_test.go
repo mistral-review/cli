@@ -21,7 +21,10 @@ type cliUpdateDeployCall struct {
 func newCLIUpdateFixture(t *testing.T) (string, *e2eServices, *[]cliUpdateDeployCall) {
 	t.Helper()
 	useReleasedCLIVersion(t)
-	_, _, code, home, services := runScriptedSetupFixture(t)
+	// --no-browser: the setup fixture must never invoke the real OS opener.
+	// The process-wide TestMain guard is fail-closed as a second layer, but
+	// the fixture itself must not ask for a browser at all.
+	_, _, code, home, services := runScriptedSetupFixture(t, "--no-browser")
 	if code != 0 {
 		t.Fatalf("setup exit code = %d", code)
 	}
@@ -71,49 +74,80 @@ func cliResourceCounts(services *e2eServices) map[string]int {
 	return counts
 }
 
-func TestCLIUpdateDeclineRetryAndUpToDate(t *testing.T) {
+func TestCLIUpdateDeclineAllowsRediscoveryAndPinSwitch(t *testing.T) {
 	home, services, calls := newCLIUpdateFixture(t)
 	beforeResources := cliResourceCounts(services)
+	store := state.NewStore(home)
+	beforeState, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeDeploy := *beforeState.Steps[provision.StepDeploy]
 
-	// Discovery selects v0.1.1. The first confirmation is the engine's
-	// billed-deploy prompt; refusing it must not call the deploy function.
+	// Discovery selects v0.1.1. Refusing the billed prompt is a clean
+	// pre-mutation cancellation: no deploy, no pending pin, and the prior
+	// completed setup records are restored.
 	code, stdout, stderr := runCLIUpdate(t, home, services, "n\n")
 	if code != 1 {
 		t.Fatalf("declined update exit = %d, want non-zero\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	combined := stdout + stderr
-	if !strings.Contains(combined, "Update declined") || strings.Contains(combined, "Update finished") {
+	if !strings.Contains(combined, "Update declined") || !strings.Contains(combined, "no update target remains pinned") || strings.Contains(combined, "Update finished") {
 		t.Fatalf("decline was reported as a misleading outcome:\n%s", combined)
 	}
 	if len(*calls) != 0 {
 		t.Fatalf("deploy calls after refusal = %v, want none", *calls)
 	}
-	st, err := state.NewStore(home).Load()
+	st, err := store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Resources.PendingReleaseVersion != "0.1.1" {
-		t.Fatalf("pending version = %q, want discovered 0.1.1", st.Resources.PendingReleaseVersion)
+	if st.Resources.PendingReleaseVersion != "" {
+		t.Fatalf("clean refusal left pending version %q", st.Resources.PendingReleaseVersion)
 	}
-	if rec := st.Steps[provision.StepDeploy]; rec == nil || rec.RemoteCalled {
-		t.Fatalf("declined deploy record = %+v, want no remote marker", rec)
+	for _, id := range provision.SetupSteps {
+		if beforeState.Steps[id] != nil && beforeState.Steps[id].Status == state.StatusDone && (st.Steps[id] == nil || st.Steps[id].Status != state.StatusDone) {
+			t.Errorf("clean refusal did not restore setup step %s", id)
+		}
+	}
+	if rec := st.Steps[provision.StepDeploy]; rec == nil || rec.Status != state.StatusDone || rec.Attempts != beforeDeploy.Attempts || rec.RemoteCalled != beforeDeploy.RemoteCalled {
+		t.Fatalf("declined deploy record = %+v, want prior record %+v", rec, beforeDeploy)
 	}
 	assertCLIResourcesUnchanged(t, services, beforeResources)
 
-	// Omitting the pin on retry must reuse the recorded discovery target,
-	// not discover a different version. The remaining answers accept the
-	// deploy and decline the optional first-review test.
-	code, stdout, stderr = runCLIUpdate(t, home, services, "y\nn\n")
+	// Publish a newer compatible release. Omitting the pin must discover it,
+	// not reuse the refused v0.1.1 target; declining again still writes nothing.
+	services.addWorkerRelease("0.1.2")
+	code, stdout, stderr = runCLIUpdate(t, home, services, "n\n")
+	combined = stdout + stderr
+	if code != 1 || !strings.Contains(combined, "v0.1.2") || !strings.Contains(combined, "Update declined") {
+		t.Fatalf("newer discovery did not follow clean refusal: exit=%d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("newer discovery deployed before consent: %v", *calls)
+	}
+	st, err = store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Resources.PendingReleaseVersion != "" {
+		t.Fatalf("second clean refusal left pending version %q", st.Resources.PendingReleaseVersion)
+	}
+	assertCLIResourcesUnchanged(t, services, beforeResources)
+
+	// An explicit different pin is also allowed. Accepting the billed prompt
+	// is the first point at which the deploy function may be called.
+	code, stdout, stderr = runCLIUpdate(t, home, services, "y\nn\n", "--release-version", "0.1.1")
 	if code != 0 {
-		t.Fatalf("retry exit = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		t.Fatalf("explicit pin switch exit = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
 	if len(*calls) != 1 {
-		t.Fatalf("deploy calls after retry = %v, want exactly one", *calls)
+		t.Fatalf("deploy calls after accepted pin switch = %v, want exactly one", *calls)
 	}
 	if (*calls)[0].org != "org-1" || (*calls)[0].workspace != "ws-1" {
-		t.Errorf("retry target = %+v, want stable org-1/ws-1", (*calls)[0])
+		t.Errorf("pin switch target = %+v, want stable org-1/ws-1", (*calls)[0])
 	}
-	st, err = state.NewStore(home).Load()
+	st, err = store.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +155,14 @@ func TestCLIUpdateDeclineRetryAndUpToDate(t *testing.T) {
 		t.Errorf("completed release/pending = %q/%q", st.Resources.ReleaseVersion, st.Resources.PendingReleaseVersion)
 	}
 	assertCLIResourcesUnchanged(t, services, beforeResources)
+}
+
+func TestCLIUpdateUpToDateTerminalAndWebOutcome(t *testing.T) {
+	home, services, calls := newCLIUpdateFixture(t)
+	code, stdout, stderr := runCLIUpdate(t, home, services, "y\nn\n")
+	if code != 0 {
+		t.Fatalf("initial update exit = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
 
 	// A subsequent discovery is a true no-op, not a generic successful
 	// redeployment, and it needs no prompt input.
@@ -128,7 +170,7 @@ func TestCLIUpdateDeclineRetryAndUpToDate(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("up-to-date exit = %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	combined = stdout + stderr
+	combined := stdout + stderr
 	if !strings.Contains(combined, "already the latest") || strings.Contains(combined, "Update finished") {
 		t.Errorf("up-to-date outcome is misleading:\n%s", combined)
 	}
