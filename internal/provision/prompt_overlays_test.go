@@ -196,7 +196,10 @@ func TestUpdateCarriesActiveOverlaysForwardNeverDrafts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := prompts.NewStore(h.store).Records(st)
+	records, err := prompts.NewStore(h.store).Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	active := records[prompts.ModeGeneral].Active
 	if active == nil {
 		t.Fatal("active record lost during update")
@@ -252,7 +255,10 @@ func TestUpdateFailsBeforeDeployWhenActiveOverlayInvalidAgainstNewRelease(t *tes
 	if st.Resources.ReleaseVersion != "0.1.0" || st.Resources.PendingReleaseVersion != "0.1.1" {
 		t.Errorf("active/pending = %q/%q, want 0.1.0/0.1.1", st.Resources.ReleaseVersion, st.Resources.PendingReleaseVersion)
 	}
-	records := prompts.NewStore(h.store).Records(st)
+	records, err := prompts.NewStore(h.store).Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	active := records[prompts.ModeGeneral].Active
 	if active == nil || active.BaseVersion != "0.1.0" || active.SHA256 != sha256Hex(activeContent) {
 		t.Errorf("active record changed after failed update: %+v", active)
@@ -296,7 +302,10 @@ func TestUpdateDeployFailurePreservesActiveSetAndBase(t *testing.T) {
 	if st.Resources.ReleaseVersion != "0.1.0" {
 		t.Errorf("active release changed after failed deploy: %q", st.Resources.ReleaseVersion)
 	}
-	records := prompts.NewStore(h.store).Records(st)
+	records, err := prompts.NewStore(h.store).Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	active := records[prompts.ModeGeneral].Active
 	if active == nil || active.BaseVersion != "0.1.0" || active.BaseDefaultSHA256 != defaultSHA010 {
 		t.Errorf("active base changed after failed deploy: %+v", active)

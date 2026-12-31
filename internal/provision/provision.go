@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -1194,15 +1195,21 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		// release is only replaced after a successful deploy, so a failed
 		// update leaves the previous active state untouched.
 		if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
-			e.pendingRelease = &release.Artifact{
-				Version:     e.st.Resources.ReleaseVersion,
-				Tag:         release.Tag(version),
-				AssetName:   release.AssetName(version),
-				ArchivePath: e.st.Resources.ArchivePath,
-				SHA256:      e.st.Resources.ReleaseSHA256,
-				WorkDir:     e.st.Resources.WorkDir,
+			// Review findings 2 and 6: never redeploy from a reused work
+			// directory — a failed prompts apply may have left unconfirmed
+			// overlay files there. Re-verify the recorded archive and
+			// extract fresh; re-fetch when it is missing or corrupt (which
+			// also heals the recorded paths after a state-directory move).
+			artifact, refetched, err := e.refreshSameVersionRelease(ctx, version)
+			if err != nil {
+				return err
 			}
-			e.deps.UI.Show(ctx, fmt.Sprintf("Release %s is already the recorded active release; redeploying it.", version))
+			e.pendingRelease = artifact
+			if refetched {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s: the recorded archive failed re-verification; fetched and verified a fresh copy (SHA256 %s...). Staged for deploy; the active release changes only after a successful deploy.", version, artifact.SHA256[:12]))
+			} else {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Release %s re-verified against its recorded SHA256 and extracted fresh; redeploying it.", version))
+			}
 			return nil
 		}
 		e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
@@ -1215,7 +1222,25 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		return nil
 	}
 	if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Release %s already downloaded and verified.", version))
+		// Same-version setup rerun: re-verify and extract fresh (review
+		// findings 2 and 6), healing the recorded paths when the archive
+		// had to be fetched again.
+		artifact, refetched, err := e.refreshSameVersionRelease(ctx, version)
+		if err != nil {
+			return err
+		}
+		e.st.Resources.ReleaseVersion = artifact.Version
+		e.st.Resources.ReleaseSHA256 = artifact.SHA256
+		e.st.Resources.ArchivePath = artifact.ArchivePath
+		e.st.Resources.WorkDir = artifact.WorkDir
+		if err := e.save(); err != nil {
+			return err
+		}
+		if refetched {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s: the recorded archive failed re-verification; fetched and verified a fresh copy (SHA256 %s...).", version, artifact.SHA256[:12]))
+		} else {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Release %s re-verified against its recorded SHA256 and extracted fresh.", version))
+		}
 		return nil
 	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
@@ -1233,6 +1258,39 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 	e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s verified (SHA256 %s...). Extracted to %s", artifact.Version, artifact.SHA256[:12], artifact.WorkDir))
 	e.deps.UI.Show(ctx, "The directory sent to Mistral is isolated: credentials live in "+e.deps.Store.Dir()+" and are never copied into the release directory.")
 	return nil
+}
+
+// refreshSameVersionRelease re-verifies the recorded release archive against
+// its recorded SHA256 and extracts it FRESH into the canonical work directory
+// of the current state directory (review findings 2 and 6). A same-version
+// update or setup rerun must never deploy from a reused work directory: a
+// failed prompts apply may have left unconfirmed overlay files there, and a
+// moved state directory leaves stale recorded paths behind. When the recorded
+// archive is missing or corrupt, the release is fetched again — Fetch
+// re-downloads, verifies against checksums.txt and extracts fresh, which
+// heals the recorded archive. It returns the artifact to deploy and whether a
+// re-fetch happened; no remote deploy call is made here.
+func (e *Engine) refreshSameVersionRelease(ctx context.Context, version string) (*release.Artifact, bool, error) {
+	workDir := filepath.Join(e.deps.Store.Dir(), "releases", "work", version)
+	archivePath := e.st.Resources.ArchivePath
+	sha := e.st.Resources.ReleaseSHA256
+	if archivePath != "" && sha != "" {
+		if err := release.ExtractVerified(archivePath, sha, workDir); err == nil {
+			return &release.Artifact{
+				Version:     version,
+				Tag:         release.Tag(version),
+				AssetName:   release.AssetName(version),
+				ArchivePath: archivePath,
+				SHA256:      sha,
+				WorkDir:     workDir,
+			}, false, nil
+		}
+	}
+	artifact, err := e.deps.Release.Fetch(ctx, version, e.deps.Store.Dir()+"/releases")
+	if err != nil {
+		return nil, false, fmt.Errorf("release: the recorded archive of v%s failed re-verification and the re-fetch failed: %w — no deploy will run; restore network access or repair the recorded archive, then rerun", version, err)
+	}
+	return artifact, true, nil
 }
 
 func (e *Engine) stepGitHubApp(ctx context.Context) error {

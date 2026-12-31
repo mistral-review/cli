@@ -130,8 +130,9 @@ real release environment, and remain explicit release checks:
     archives, fake credentials and fake deploy targets. No real billed
     redeploy with an overlay was performed; `prompts apply`/`reset` also use
     the recorded confirmed deployment block without the full engine's live
-    pre-deploy target revalidation and post-deploy identity reconciliation
-    (see [custom-prompts.md](custom-prompts.md#limitations)).
+    pre-deploy target revalidation (their post-deploy write-back IS verified
+    against the recorded target — see
+    [custom-prompts.md](custom-prompts.md#limitations)).
 
 ## Interfaces used defensively
 

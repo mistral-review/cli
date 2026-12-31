@@ -45,7 +45,7 @@ func ExtractRecordedRelease(st *state.State) (workDir string, cleanup func(), er
 	cleanup = func() { _ = os.RemoveAll(tmp) }
 	if err := release.ExtractVerified(st.Resources.ArchivePath, st.Resources.ReleaseSHA256, tmp); err != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("prompts: the recorded worker release archive failed re-verification: %w — run `mistral-review update --release-version %s` to fetch and verify it again", err, st.Resources.ReleaseVersion)
+		return "", nil, fmt.Errorf("prompts: the recorded worker release archive failed re-verification: %w — recovery: run `mistral-review update --release-version %s`, which re-verifies the recorded archive (re-fetching it when missing or corrupt) and then redeploys worker v%s after explicit billed-deploy consent", err, st.Resources.ReleaseVersion, st.Resources.ReleaseVersion)
 	}
 	return tmp, cleanup, nil
 }
@@ -61,7 +61,7 @@ func ExtractRecordedReleaseInto(st *state.State, stateDir string) (workDir strin
 	}
 	workDir = WorkDirForVersion(stateDir, st.Resources.ReleaseVersion)
 	if err := release.ExtractVerified(st.Resources.ArchivePath, st.Resources.ReleaseSHA256, workDir); err != nil {
-		return "", fmt.Errorf("prompts: the recorded worker release archive failed re-verification: %w — run `mistral-review update --release-version %s` to fetch and verify it again", err, st.Resources.ReleaseVersion)
+		return "", fmt.Errorf("prompts: the recorded worker release archive failed re-verification: %w — recovery: run `mistral-review update --release-version %s`, which re-verifies the recorded archive (re-fetching it when missing or corrupt) and then redeploys worker v%s after explicit billed-deploy consent", err, st.Resources.ReleaseVersion, st.Resources.ReleaseVersion)
 	}
 	return workDir, nil
 }
@@ -92,9 +92,19 @@ func StageOverlays(st *state.State, store *Store, workDir string, plan OverlayPl
 	if err != nil {
 		return nil, fmt.Errorf("prompts: cannot load the release manifest: %w", err)
 	}
-	records := store.Records(st)
+	records, err := store.Records(st)
+	if err != nil {
+		return nil, err
+	}
 	for _, mode := range Modes {
 		if plan.Suppress[mode] {
+			// The reset mode ships the built-in default: remove any stale
+			// overlay file so a reused extraction can never keep shipping
+			// it (review finding 2, defense in depth — apply/reset already
+			// extract fresh).
+			if err := removeOverlayFile(workDir, OverridePaths[mode]); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		var content string
@@ -110,9 +120,21 @@ func StageOverlays(st *state.State, store *Store, workDir string, plan OverlayPl
 			if err != nil {
 				return nil, fmt.Errorf("prompts: the recorded active %s overlay no longer satisfies the release contract: %w — the last confirmed active set is preserved; fix the draft and re-apply, or run `mistral-review prompts reset %s`", mode, err, mode)
 			}
+			// The stored copy must still match the SHA256 recorded at the
+			// last confirmed apply (review finding 4): altered content is
+			// refused, never deployed or reported.
+			if err := VerifyActiveHash(mode, rec, raw); err != nil {
+				return nil, fmt.Errorf("prompts: refusing to stage the %s overlay: %w", mode, err)
+			}
 			content = validated.Text
 			source = store.ActivePath(mode)
 		} else {
+			// No overlay for this mode: remove any stale file so a reused
+			// extraction can never ship an unconfirmed draft (review
+			// finding 2, defense in depth).
+			if err := removeOverlayFile(workDir, OverridePaths[mode]); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		// Defense in depth: re-validate whatever is about to be written,
@@ -177,6 +199,28 @@ func writeOverlayFile(workDir, relPath, content string) error {
 	return nil
 }
 
+// removeOverlayFile removes the overlay file at the exact contract path from
+// the extraction when present, so a reused work directory can never ship a
+// stale or unconfirmed overlay (review finding 2). A symlink at the path is
+// removed as a link (never its target); other non-regular files are refused.
+func removeOverlayFile(workDir, relPath string) error {
+	target := filepath.Join(workDir, relPath)
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("prompts: cannot inspect overlay path %q: %w", target, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || info.Mode().IsRegular() {
+		if err := os.Remove(target); err != nil {
+			return fmt.Errorf("prompts: cannot remove stale overlay %q: %w", target, err)
+		}
+		return nil
+	}
+	return fmt.Errorf("prompts: refusing overlay path %q: not a regular file", target)
+}
+
 // Carrier carries the recorded active prompt overlays across worker
 // updates and records the new upstream base after a successful deploy. It
 // implements the provision.OverlayCarrier interface; the provisioning engine
@@ -192,24 +236,31 @@ func NewCarrier(store *Store) *Carrier {
 }
 
 // hasActiveOverlays reports whether any mode records an active override.
-func (c *Carrier) hasActiveOverlays(st *state.State) bool {
-	records := c.Store.Records(st)
+func (c *Carrier) hasActiveOverlays(st *state.State) (bool, error) {
+	records, err := c.Store.Records(st)
+	if err != nil {
+		return false, err
+	}
 	for _, mode := range Modes {
 		if records[mode].Active != nil {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // Carry writes every recorded active overlay into the verified extraction at
 // workDir, revalidating each against that release's own manifest. It runs
 // after the deploy consent and immediately before the deploy operation. A
-// validation or read failure aborts the deploy BEFORE any remote call; the
-// last confirmed active set and all drafts are preserved. When no active
-// overlay is recorded it is a no-op.
+// validation, read, hash or metadata failure aborts the deploy BEFORE any
+// remote call; the last confirmed active set and all drafts are preserved.
+// When no active overlay is recorded it is a no-op.
 func (c *Carrier) Carry(st *state.State, workDir, version string) error {
-	if !c.hasActiveOverlays(st) {
+	active, err := c.hasActiveOverlays(st)
+	if err != nil {
+		return fmt.Errorf("active prompt overlay metadata cannot be read: %w — the deploy is refused before any remote call", err)
+	}
+	if !active {
 		return nil
 	}
 	if _, err := StageOverlays(st, c.Store, workDir, OverlayPlan{}); err != nil {
@@ -224,14 +275,21 @@ func (c *Carrier) Carry(st *state.State, workDir, version string) error {
 // It mutates st.Config in memory; the caller persists the state. The overlay
 // content itself is unchanged by an update.
 func (c *Carrier) Committed(st *state.State, workDir, version string) error {
-	if !c.hasActiveOverlays(st) {
+	active, err := c.hasActiveOverlays(st)
+	if err != nil {
+		return fmt.Errorf("prompts: active overlay metadata cannot be read after the deploy: %w", err)
+	}
+	if !active {
 		return nil
 	}
 	manifest, err := LoadManifest(workDir)
 	if err != nil {
 		return fmt.Errorf("prompts: cannot load the release manifest: %w", err)
 	}
-	records := c.Store.Records(st)
+	records, err := c.Store.Records(st)
+	if err != nil {
+		return err
+	}
 	for _, mode := range Modes {
 		rec := records[mode].Active
 		if rec == nil {

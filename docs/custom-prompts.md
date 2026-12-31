@@ -87,18 +87,39 @@ mistral-review prompts reset general
   forward into the new verified extraction, revalidating each against the
   new release's own manifest **before** the deploy consent. Drafts are never
   carried.
+- Every update — including a same-version redeploy — deploys from a **fresh
+  verified extraction**: the recorded archive is re-verified against its
+  recorded SHA256 and extracted again, so overlay files left behind by a
+  failed apply can never leak into an update. When the recorded archive is
+  missing or corrupt, the update re-fetches it (this also heals the recorded
+  paths after a state-directory move); the recovery advice printed by the
+  prompts commands names this update and discloses that it is a billed
+  redeploy with explicit consent.
+- Each stored active overlay copy is checked against the SHA256 recorded at
+  its last confirmed apply. An altered copy, or unreadable/malformed
+  `promptOverrides` metadata in `state.json`, is refused by `show`, `diff`,
+  `apply`, `reset` and update carry-forward — never silently deployed,
+  reported, or treated as empty.
 - If revalidation fails, the update stops **before any remote call**; the
   last confirmed active set and all drafts are preserved, and the update
   remains an interrupted target on the previous active release.
 - After a successful update deploy, the active overlays' recorded base
   version/default SHA256 are refreshed to the new release (a bookkeeping
   failure shows a warning; the overlays remain active).
+- `prompts apply`/`reset` refuse to run while a worker update is pending and
+  a previous attempt may already have reached the remote deploy: resume and
+  reconcile that update first (`mistral-review update --release-version
+  <pending>`), so a prompts redeploy can never silently downgrade the worker.
 - Declined, failed, or interrupted `apply`/`reset` operations preserve the
   last confirmed active set and every draft. An attempt that may have
   reached the remote deploy is marked ambiguous; the next `apply`/`reset` of
-  the same mode and operation requires an explicit **reconciliation**
+  the same mode — either operation — requires an explicit **reconciliation**
   confirmation (verify the outcome in Mistral Studio > Deployments first)
-  before any retry. Recovery never silently installs a different set.
+  before any retry. After a failed first apply, `prompts reset <mode>` is not
+  a no-op: after reconciliation and explicit billed-deploy consent it
+  redeploys the built-in default so a draft that reached the remote does not
+  stay live. A successful apply or reset resolves the sibling operation's
+  ambiguous record. Recovery never silently installs a different set.
 
 ## Limitations
 
@@ -108,10 +129,13 @@ mistral-review prompts reset general
   redeploys remain maintainer-instructed validation.
 - `prompts apply`/`reset` redeploy on the **recorded confirmed target**
   (the deployment block read back from the last successful deploy, reinjected
-  into the fresh extraction) and show it in the consent prompt. They do not
-  re-run the full engine's live pre-deploy target revalidation and
-  post-deploy identity reconciliation; verify the outcome in Mistral Studio
-  after applying or resetting.
+  into the fresh extraction) and show it in the consent prompt. After the
+  deploy they verify the block the deploy tool wrote back: a different
+  organization or workspace is refused (nothing is recorded, the attempt
+  stays ambiguous, and later commands keep using the recorded target), and a
+  differing deployment name only warns. They still do not re-run the full
+  engine's live pre-deploy target revalidation; verify the outcome in
+  Mistral Studio after applying or resetting.
 - `prompts diff --upstream` needs network access to discover and fetch the
   newest compatible release; other subcommands work offline from the
   recorded verified archive.

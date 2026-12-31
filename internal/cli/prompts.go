@@ -197,7 +197,10 @@ func runPromptsShow(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 
 	// --active: the recorded active override when present, else the default.
-	records := promptStore.Records(st)
+	records, err := promptStore.Records(st)
+	if err != nil {
+		return err
+	}
 	if rec := records[mode].Active; rec != nil {
 		if !promptStore.ActiveCopyExists(mode) {
 			return fmt.Errorf("prompts: the state records an active %s override but its prompt-store copy is missing — refusing to guess; restore the copy or run `mistral-review prompts reset %s`", mode, mode)
@@ -209,6 +212,12 @@ func runPromptsShow(ctx context.Context, args []string, stdout, stderr io.Writer
 		validated, err := prompts.ValidateTemplate(raw, promptStore.ActivePath(mode), mode, manifest)
 		if err != nil {
 			return fmt.Errorf("prompts: the recorded active %s overlay does not satisfy the recorded release contract: %w — inspect %s and re-apply or reset", mode, err, promptStore.ActivePath(mode))
+		}
+		// Review finding 4: the copy must still match the SHA256 recorded at
+		// the last confirmed apply; altered content is refused, never
+		// reported as the deployed template.
+		if err := prompts.VerifyActiveHash(mode, rec, raw); err != nil {
+			return err
 		}
 		if _, err := stdout.Write(raw); err != nil {
 			return fmt.Errorf("prompts: write output: %w", err)
@@ -360,7 +369,10 @@ func runPromptsDiff(ctx context.Context, args []string, stdout, stderr io.Writer
 	if err != nil {
 		return fmt.Errorf("prompts: cannot read the %s default: %w", mode, err)
 	}
-	records := promptStore.Records(st)
+	records, err := promptStore.Records(st)
+	if err != nil {
+		return err
+	}
 	draftRec := records[mode].Draft
 
 	fmt.Fprintf(stdout, "default (worker v%s, sha256 %s…) vs draft (%s, sha256 %s…):\n", st.Resources.ReleaseVersion, shortHash(defaultValidated.SHA256), promptStore.DraftPath(mode), shortHash(draftSHA))
@@ -374,6 +386,10 @@ func runPromptsDiff(ctx context.Context, args []string, stdout, stderr io.Writer
 		activeRaw, err := promptStore.ReadActive(mode)
 		if err != nil {
 			return fmt.Errorf("prompts: cannot read the active %s overlay: %w", mode, err)
+		}
+		// Review finding 4: refuse altered content instead of diffing it.
+		if err := prompts.VerifyActiveHash(mode, rec, activeRaw); err != nil {
+			return err
 		}
 		activeText := prompts.NormalizeTemplate(string(activeRaw))
 		activeSHA := prompts.TemplateSHA256(activeText)

@@ -183,7 +183,10 @@ func TestPromptsInitValidateDiffLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := prompts.NewStore(store).Records(st)
+	records, err := prompts.NewStore(store).Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	draftRec := records[prompts.ModeGeneral].Draft
 	if draftRec == nil || draftRec.BaseVersion != "0.1.0" || draftRec.BaseDefaultSHA256 == "" {
 		t.Errorf("draft metadata not recorded: %+v", draftRec)
@@ -247,7 +250,7 @@ func TestPromptsShowActive(t *testing.T) {
 		OverridePath:      prompts.OverridePaths[prompts.ModeGeneral],
 		BaseVersion:       "0.1.0",
 		BaseDefaultSHA256: strings.Repeat("a", 64),
-		SHA256:            strings.Repeat("b", 64),
+		SHA256:            prompts.TemplateSHA256(prompts.NormalizeTemplate(active)),
 		AppliedAt:         time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
 		t.Fatal(err)

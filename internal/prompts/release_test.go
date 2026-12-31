@@ -248,7 +248,10 @@ func TestCarrierCarryAndCommitted(t *testing.T) {
 	if err := carrier.Committed(st, workDir, "0.1.1"); err != nil {
 		t.Fatalf("committed: %v", err)
 	}
-	records := ps.Records(st)
+	records, err := ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	active := records[ModeGeneral].Active
 	if active == nil || active.BaseVersion != "0.1.1" || active.BaseDefaultSHA256 != TemplateSHA256(newDefault) {
 		t.Errorf("active base not refreshed: %+v", active)
@@ -298,7 +301,10 @@ func TestCarrierCarryFailsBeforeDeployOnInvalidOverlay(t *testing.T) {
 		t.Errorf("overlay written despite failed revalidation: %v", err)
 	}
 	// The recorded active set is untouched.
-	records := ps.Records(st)
+	records, err := ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeGeneral].Active == nil || records[ModeGeneral].Active.BaseVersion != "0.1.0" {
 		t.Errorf("active record modified by failed carry: %+v", records[ModeGeneral].Active)
 	}

@@ -83,28 +83,85 @@ func (s *Store) ActivePath(mode string) string {
 }
 
 // Records reads the Config["promptOverrides"] metadata from st. It is
-// defensive: malformed entries are dropped rather than guessed.
-func (s *Store) Records(st *state.State) map[string]ModeRecords {
+// strict (review finding 4): unreadable or malformed metadata is an error,
+// never silently treated as empty — a dropped record would make an update
+// deploy without a confirmed override or a read command report altered
+// content. Unknown mode keys and record fields that contradict the contract
+// are refused with an actionable repair message.
+func (s *Store) Records(st *state.State) (map[string]ModeRecords, error) {
 	out := map[string]ModeRecords{}
 	raw, ok := st.Config[ConfigKeyPromptOverrides]
 	if !ok || raw == nil {
-		return out
+		return out, nil
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {
-		return out
+		return nil, fmt.Errorf("prompts: cannot read the prompt override metadata in state.json Config[%q]: %w — repair the metadata before running prompts commands or an update", ConfigKeyPromptOverrides, err)
 	}
 	var decoded map[string]ModeRecords
 	if err := json.Unmarshal(data, &decoded); err != nil {
-		return out
+		return nil, fmt.Errorf("prompts: the prompt override metadata in state.json Config[%q] is malformed: %w — repair it before running prompts commands or an update; nothing was deployed or dropped silently", ConfigKeyPromptOverrides, err)
 	}
 	for mode, rec := range decoded {
 		if !ValidMode(mode) {
-			continue
+			return nil, fmt.Errorf("prompts: the prompt override metadata records an unknown mode %q — repair state.json Config[%q] before running prompts commands or an update", mode, ConfigKeyPromptOverrides)
+		}
+		if err := validateModeRecords(mode, rec); err != nil {
+			return nil, err
 		}
 		out[mode] = rec
 	}
-	return out
+	return out, nil
+}
+
+// validateModeRecords refuses record fields that contradict the contract.
+func validateModeRecords(mode string, rec ModeRecords) error {
+	if rec.Active != nil {
+		a := rec.Active
+		if a.OverridePath != OverridePaths[mode] {
+			return fmt.Errorf("prompts: the active %s override metadata records the path %q instead of the contract path %q — repair state.json before running prompts commands or an update", mode, a.OverridePath, OverridePaths[mode])
+		}
+		if a.BaseVersion == "" || !isSHA256Hex(a.BaseDefaultSHA256) || !isSHA256Hex(a.SHA256) {
+			return fmt.Errorf("prompts: the active %s override metadata is incomplete (baseVersion, baseDefaultSha256 and sha256 are required) — repair state.json before running prompts commands or an update", mode)
+		}
+	}
+	if rec.Draft != nil {
+		d := rec.Draft
+		if d.Path == "" || d.BaseVersion == "" || !isSHA256Hex(d.BaseDefaultSHA256) || !isSHA256Hex(d.SHA256) {
+			return fmt.Errorf("prompts: the %s draft metadata is incomplete (path, baseVersion, baseDefaultSha256 and sha256 are required) — repair state.json before running prompts commands or an update", mode)
+		}
+	}
+	return nil
+}
+
+// isSHA256Hex reports whether s is a 64-character hexadecimal SHA256.
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case '0' <= c && c <= '9':
+		case 'a' <= c && c <= 'f':
+		case 'A' <= c && c <= 'F':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// VerifyActiveHash checks that the stored active overlay copy of mode still
+// matches the SHA256 recorded in its metadata (review finding 4). The hash is
+// computed over the normalized content exactly like the hash recorded at
+// apply time. A mismatch means the copy was altered after the last confirmed
+// apply: every consumer must refuse instead of deploying or reporting it.
+func VerifyActiveHash(mode string, rec *ActiveRecord, raw []byte) error {
+	got := TemplateSHA256(NormalizeTemplate(string(raw)))
+	if got != rec.SHA256 {
+		return fmt.Errorf("prompts: the stored active %s overlay no longer matches its recorded sha256 %s… (content hash %s…) — the copy was altered after the last confirmed apply; restore it from the draft and re-apply, or repair state.json, before running prompts commands or an update", mode, shortHash(rec.SHA256), shortHash(got))
+	}
+	return nil
 }
 
 // writeRecords persists the records map into st.Config (in memory; the
@@ -131,7 +188,10 @@ func (s *Store) writeRecords(st *state.State, records map[string]ModeRecords) er
 
 // SetDraftRecord records the draft metadata of mode in st.Config.
 func (s *Store) SetDraftRecord(st *state.State, mode string, rec *DraftRecord) error {
-	records := s.Records(st)
+	records, err := s.Records(st)
+	if err != nil {
+		return err
+	}
 	entry := records[mode]
 	entry.Draft = rec
 	records[mode] = entry
@@ -140,7 +200,10 @@ func (s *Store) SetDraftRecord(st *state.State, mode string, rec *DraftRecord) e
 
 // SetActiveRecord records the active override metadata of mode in st.Config.
 func (s *Store) SetActiveRecord(st *state.State, mode string, rec *ActiveRecord) error {
-	records := s.Records(st)
+	records, err := s.Records(st)
+	if err != nil {
+		return err
+	}
 	entry := records[mode]
 	entry.Active = rec
 	records[mode] = entry
@@ -150,7 +213,10 @@ func (s *Store) SetActiveRecord(st *state.State, mode string, rec *ActiveRecord)
 // ClearActiveRecord removes the active override metadata of mode from
 // st.Config, preserving the draft record and the other mode.
 func (s *Store) ClearActiveRecord(st *state.State, mode string) error {
-	records := s.Records(st)
+	records, err := s.Records(st)
+	if err != nil {
+		return err
+	}
 	entry := records[mode]
 	entry.Active = nil
 	if entry.Draft == nil {

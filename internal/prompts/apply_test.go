@@ -166,7 +166,10 @@ func TestApplyHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	active := records[ModeGeneral].Active
 	if active == nil {
 		t.Fatal("no active record after apply")
@@ -219,7 +222,10 @@ func TestApplyDeclinedPreservesEverything(t *testing.T) {
 	if loadErr != nil {
 		t.Fatal(loadErr)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeGeneral].Active == nil || records[ModeGeneral].Active.SHA256 != TemplateSHA256(priorActive) {
 		t.Errorf("active set changed after declined apply: %+v", records[ModeGeneral].Active)
 	}
@@ -274,7 +280,10 @@ func TestApplyDeployFailurePreservesLastConfirmedSet(t *testing.T) {
 	if loadErr != nil {
 		t.Fatal(loadErr)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// The last confirmed active set is preserved...
 	if records[ModeGeneral].Active == nil || records[ModeGeneral].Active.SHA256 != TemplateSHA256(priorActive) {
 		t.Errorf("active record changed after failed deploy: %+v", records[ModeGeneral].Active)
@@ -333,7 +342,10 @@ func TestApplyModeIndependence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeGeneral].Active == nil {
 		t.Error("general active missing")
 	}
@@ -357,7 +369,10 @@ func TestApplyModeIndependence(t *testing.T) {
 		t.Fatalf("apply security: %v", err)
 	}
 	st, _ = f.store.Load()
-	records = f.ps.Records(st)
+	records, err = f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeSecurity].Active == nil || records[ModeGeneral].Active == nil {
 		t.Errorf("modes not independent after both applies: %+v", records)
 	}
@@ -406,7 +421,10 @@ func TestResetHappyPathPreservesDraftAndOtherMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeGeneral].Active != nil {
 		t.Errorf("general active record not cleared: %+v", records[ModeGeneral].Active)
 	}
@@ -468,7 +486,10 @@ func assertActiveIntact(t *testing.T, f *applierFixture, mode, wantContent strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[mode].Active == nil || records[mode].Active.SHA256 != TemplateSHA256(wantContent) {
 		t.Errorf("active record changed: %+v", records[mode].Active)
 	}
@@ -506,7 +527,10 @@ func TestResetSecurityIsIndependent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := f.ps.Records(st)
+	records, err := f.ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeSecurity].Active != nil || f.ps.ActiveCopyExists(ModeSecurity) {
 		t.Error("security active state not removed")
 	}

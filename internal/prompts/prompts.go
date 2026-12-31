@@ -420,6 +420,21 @@ func isPythonSpace(r rune) bool {
 	return unicode.IsSpace(r)
 }
 
+// skipPythonSpace advances past the Python-whitespace characters starting at
+// byte offset j and returns the new offset. It decodes full UTF-8 runes so
+// multi-byte spaces are recognized exactly like the worker's Python re \s on
+// str patterns; the input is already validated UTF-8 by ValidateTemplate.
+func skipPythonSpace(text string, j int) int {
+	for j < len(text) {
+		r, size := utf8.DecodeRuneInString(text[j:])
+		if !isPythonSpace(r) {
+			break
+		}
+		j += size
+	}
+	return j
+}
+
 // isIdentStart / isIdentChar mirror the placeholder identifier class
 // [A-Za-z_][A-Za-z0-9_]*.
 func isIdentStart(b byte) bool {
@@ -494,16 +509,16 @@ func ValidateTemplate(data []byte, path, mode string, manifest *Manifest) (*Vali
 	// \{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\} with Python's \s class. A match
 	// whose token is not exactly {{NAME}} (spaced forms) or whose NAME is not
 	// allowed is an error at the line of the match start. Non-identifier uses
-	// such as {{ .Values.image }} never match and remain literal.
+	// such as {{ .Values.image }} never match and remain literal. Whitespace
+	// is skipped by decoding full UTF-8 characters: Python's \s matches
+	// multi-byte Unicode spaces (e.g. U+00A0) on str patterns, so skipping
+	// byte-wise would accept templates the worker rejects.
 	for i := 0; i+1 < len(text); {
 		if text[i] != '{' || text[i+1] != '{' {
 			i++
 			continue
 		}
-		j := i + 2
-		for j < len(text) && isPythonSpace(rune(text[j])) {
-			j++
-		}
+		j := skipPythonSpace(text, i+2)
 		if j >= len(text) || !isIdentStart(text[j]) {
 			i++
 			continue
@@ -513,9 +528,7 @@ func ValidateTemplate(data []byte, path, mode string, manifest *Manifest) (*Vali
 			j++
 		}
 		name := text[nameStart:j]
-		for j < len(text) && isPythonSpace(rune(text[j])) {
-			j++
-		}
+		j = skipPythonSpace(text, j)
 		if j+1 >= len(text) || text[j] != '}' || text[j+1] != '}' {
 			i++
 			continue

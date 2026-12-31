@@ -66,7 +66,10 @@ func TestStoreDraftLifecycleAndModeIndependence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := ps.Records(loaded)
+	records, err := ps.Records(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
 	got := records[ModeGeneral].Draft
 	if got == nil || got.BaseVersion != "0.1.0" || got.BaseDefaultSHA256 != strings.Repeat("a", 64) || got.SHA256 != strings.Repeat("b", 64) {
 		t.Errorf("draft record round-trip mismatch: %+v", got)
@@ -109,7 +112,10 @@ func TestStoreDraftLifecycleAndModeIndependence(t *testing.T) {
 	if err := ps.ClearActiveRecord(st, ModeGeneral); err != nil {
 		t.Fatal(err)
 	}
-	records = ps.Records(st)
+	records, err = ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if records[ModeGeneral].Active != nil {
 		t.Error("general active record not cleared")
 	}
@@ -177,7 +183,10 @@ func TestStoreIgnoresOrphanFilesWithoutMetadata(t *testing.T) {
 	if err := ps.WriteActive(ModeGeneral, []byte("# Orphan active\n")); err != nil {
 		t.Fatal(err)
 	}
-	records := ps.Records(st)
+	records, err := ps.Records(st)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(records) != 0 {
 		t.Errorf("orphan files produced metadata records: %+v", records)
 	}
