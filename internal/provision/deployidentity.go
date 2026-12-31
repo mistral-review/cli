@@ -229,6 +229,7 @@ func expectedDeployNames(a *config.Answers, recordedName, workDir string) []stri
 		add(a.DeploymentName)
 	}
 	if workDir != "" {
+		//nolint:gosec // G304: path is the deployment work directory joined with the constant manifest file name
 		if data, err := os.ReadFile(filepath.Join(workDir, release.ManifestFile)); err == nil {
 			var m struct {
 				Name string `json:"name"`

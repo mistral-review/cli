@@ -112,6 +112,7 @@ func (c *Client) ConvertManifestCode(ctx context.Context, code string) (*AppCred
 	if err != nil {
 		return nil, fmt.Errorf("github: manifest conversion: %w", safeManifestConversionError(err))
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
@@ -153,6 +154,7 @@ func (c *Client) UpdateHookConfig(ctx context.Context, jwt string, cfg HookConfi
 	if cfg.InsecureSSL == "" {
 		cfg.InsecureSSL = "0"
 	}
+	//nolint:gosec // G117: the Secret field is the webhook secret intentionally sent to the GitHub App hook-config API over HTTPS
 	body, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -173,6 +175,7 @@ func (c *Client) UpdateHookConfig(ctx context.Context, jwt string, cfg HookConfi
 	if err != nil {
 		return fmt.Errorf("github: update hook config: %w", err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("github: update hook config failed: status %d (response body withheld: it may contain secrets)", resp.StatusCode)
@@ -198,6 +201,7 @@ func (c *Client) GetHookConfig(ctx context.Context, jwt string) (*HookConfig, er
 	if err != nil {
 		return nil, fmt.Errorf("github: get hook config: %w", err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
@@ -238,6 +242,7 @@ func (c *Client) ListInstallations(ctx context.Context, jwt string) ([]Installat
 	if err != nil {
 		return nil, fmt.Errorf("github: list installations: %w", err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {

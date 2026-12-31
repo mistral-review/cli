@@ -220,24 +220,26 @@ func New() (*Server, error) {
 	}
 	tokenBuf := make([]byte, 32)
 	if _, err := rand.Read(tokenBuf); err != nil {
+		//nolint:errcheck,gosec // error path: the listener is closed best-effort before returning the real error
 		ln.Close()
 		return nil, fmt.Errorf("webui: generate session token: %w", err)
 	}
 	tmpl, err := template.ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
+		//nolint:errcheck,gosec // error path: the listener is closed best-effort before returning the real error
 		ln.Close()
 		return nil, fmt.Errorf("webui: parse templates: %w", err)
 	}
 	s := &Server{
-		ln:           ln,
-		baseURL:      "http://" + ln.Addr().String(),
-		token:        hex.EncodeToString(tokenBuf),
-		startedAt:    time.Now(),
-		states:       map[string]*manifestEntry{},
-		regs:         map[string]*registration{},
-		now:          time.Now,
-		closed:       make(chan struct{}),
-		templates:    tmpl,
+		ln:            ln,
+		baseURL:       "http://" + ln.Addr().String(),
+		token:         hex.EncodeToString(tokenBuf),
+		startedAt:     time.Now(),
+		states:        map[string]*manifestEntry{},
+		regs:          map[string]*registration{},
+		now:           time.Now,
+		closed:        make(chan struct{}),
+		templates:     tmpl,
 		finalServed:   make(chan struct{}),
 		userClosed:    make(chan struct{}),
 		finalGrace:    finalGraceAfterServe,
@@ -426,6 +428,7 @@ func (s *Server) Start() {
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closed)
+		//nolint:errcheck,gosec // shutdown path; Close reports nothing and the assistant is going away
 		s.ln.Close()
 		s.mu.Lock()
 		if s.pending != nil {

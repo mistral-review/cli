@@ -119,7 +119,6 @@ type fakeBrowser struct {
 	block  bool // block until ctx done (simulates a user who never finishes)
 	opened []string
 	states map[string]time.Time
-	regURL string
 }
 
 func (b *fakeBrowser) Open(url string) error {

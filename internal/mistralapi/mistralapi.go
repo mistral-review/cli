@@ -395,6 +395,7 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 	if err != nil {
 		return fmt.Errorf("mistral: %s %s: %w", method, path, err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {

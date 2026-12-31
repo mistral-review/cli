@@ -88,7 +88,7 @@ func decodeSecretConfig(values map[string]any, key string, out any) error {
 		return fmt.Errorf("secrets: cannot read %s metadata: %w", key, err)
 	}
 	if err := json.Unmarshal(data, out); err != nil {
-		return fmt.Errorf("secrets: the %s metadata is corrupted (%v); refusing to provision or claim ownership — reconcile the state file explicitly", key, err)
+		return fmt.Errorf("secrets: the %s metadata is corrupted (%w); refusing to provision or claim ownership — reconcile the state file explicitly", key, err)
 	}
 	return nil
 }
@@ -115,10 +115,6 @@ func decodeSecretBindingIntent(values map[string]any) (*WorkspaceSecretBindingIn
 
 func (e *Engine) loadSecretWriteIntents() (map[string]WorkspaceSecretWriteIntent, error) {
 	return decodeSecretWriteIntents(e.st.Config)
-}
-
-func (e *Engine) loadSecretBindingIntent() (*WorkspaceSecretBindingIntent, error) {
-	return decodeSecretBindingIntent(e.st.Config)
 }
 
 // saveSecretWriteIntent persists intent before its request. The in-memory

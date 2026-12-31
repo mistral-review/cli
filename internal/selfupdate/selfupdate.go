@@ -224,6 +224,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("self-update: create temporary directory: %w", err)
 	}
+	//nolint:errcheck // best-effort cleanup of the temporary work directory
 	defer os.RemoveAll(workDir)
 
 	asset := assetName(target, goos, goarch)

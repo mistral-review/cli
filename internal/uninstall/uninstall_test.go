@@ -26,9 +26,11 @@ type fakeUI struct {
 func (f *fakeUI) Confirm(ctx context.Context, message string) (bool, error) {
 	return f.confirmAnswer, nil
 }
+
 func (f *fakeUI) Ask(ctx context.Context, prompt, defaultValue string) (string, error) {
 	return f.askAnswer, nil
 }
+
 func (f *fakeUI) Show(ctx context.Context, message string) {
 	f.shown = append(f.shown, message)
 }

@@ -234,7 +234,7 @@ func installerWrittenOrigin(origin string) bool {
 func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 	st, err := deps.Store.Load()
 	if err != nil {
-		return fmt.Errorf("uninstall: no local installation found (%v)", err)
+		return fmt.Errorf("uninstall: no local installation found (%w)", err)
 	}
 	inventory := Inventory(st, deps.GitHub)
 

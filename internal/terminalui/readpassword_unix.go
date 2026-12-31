@@ -42,6 +42,7 @@ func readPasswordTTY(ctx context.Context, f *os.File) (string, error) {
 	if err := unix.IoctlSetTermios(fd, ioctlWriteTermios, &noEcho); err != nil {
 		return "", err
 	}
+	//nolint:errcheck // best-effort restore of the saved termios on return; a deferred call cannot report a failure usefully
 	defer unix.IoctlSetTermios(fd, ioctlWriteTermios, oldState)
 
 	var line []byte
@@ -85,6 +86,7 @@ func readPasswordTTY(ctx context.Context, f *os.File) (string, error) {
 
 // pollReadable reports whether fd has input available within timeout.
 func pollReadable(fd int, timeout time.Duration) (bool, error) {
+	//nolint:gosec // G115: fd is a valid open file descriptor (small positive int); the int->int32 conversion cannot overflow
 	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	n, err := unix.Poll(fds, int(timeout/time.Millisecond))
 	if err != nil {

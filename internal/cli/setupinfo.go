@@ -66,6 +66,7 @@ func ensureProvisioningKey(ctx context.Context, ui *terminalui.UI, stdout, stder
 	if err := os.Setenv("MISTRAL_API_KEY", key); err != nil {
 		return nil, fmt.Errorf("could not hold the key in memory: %w", err)
 	}
+	//nolint:errcheck // constant valid key name; a failure would only leave the key in this process env until it exits right after
 	return func() { os.Unsetenv("MISTRAL_API_KEY") }, nil
 }
 

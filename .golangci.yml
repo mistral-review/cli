@@ -1,0 +1,57 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec
+    - misspell
+    - nakedret
+    - errorlint
+    - bodyclose
+    - nolintlint
+  settings:
+    errcheck:
+      # Production code only uses these for terminal, log and HTTP response
+      # output, where a failed write has no other channel to be reported on.
+      # File writes go through os and io calls, which stay checked.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+  exclusions:
+    rules:
+      # Test files use in-memory fakes (httptest servers, fake transports,
+      # fake credentials): unchecked write/close errors there are noise, not
+      # signal. The exclusion is narrow — path (_test.go) and rule — and
+      # production code keeps every check.
+      - path: _test\.go
+        linters:
+          - errcheck
+          - bodyclose
+      # gosec pattern rules (hardcoded-credential and path-taint heuristics)
+      # fire on the simulated scopes and fake credentials of the test
+      # harnesses under tests/ (e2e stub commands, legacy-state tool, webui
+      # harness). Production code keeps every gosec rule.
+      - path: _test\.go
+        linters:
+          - gosec
+      - path: ^tests/
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofumpt
+    - goimports

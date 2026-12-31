@@ -240,7 +240,7 @@ func (e *Engine) targetChangedError(stage, reason string) error {
 		rec.Status = state.StatusPending
 		rec.Detail = "target changed: explicit re-confirmation required"
 		if err := e.deps.Store.Save(e.st); err != nil {
-			return fmt.Errorf("%s: %s; and the preflight reset could not be persisted: %v", stage, reason, err)
+			return fmt.Errorf("%s: %s; and the preflight reset could not be persisted: %w", stage, reason, err)
 		}
 	}
 	return fmt.Errorf("%s: deployment target changed — %s. Refusing to continue on an unconfirmed billed target: rerun `mistral-review setup`; the preflight step was reset and will ask you to confirm the current target explicitly (completed steps are preserved)", stage, reason)

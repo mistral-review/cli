@@ -66,12 +66,6 @@ func (f *fakeWorkerUpdateUI) allShows() string {
 	return strings.Join(f.shows, "\n")
 }
 
-func (f *fakeWorkerUpdateUI) allConfirms() string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return strings.Join(f.confirms, "\n")
-}
-
 // fakeReleaseListServer serves a GitHub releases list payload.
 func fakeReleaseListServer(t *testing.T, body string) *httptest.Server {
 	t.Helper()

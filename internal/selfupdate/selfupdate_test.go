@@ -474,17 +474,24 @@ func TestAssetName(t *testing.T) {
 
 func TestCheckPlatform(t *testing.T) {
 	for _, p := range [][2]string{
-		{"darwin", "amd64"}, {"darwin", "arm64"},
-		{"linux", "amd64"}, {"linux", "arm64"},
-		{"windows", "amd64"}, {"windows", "arm64"},
+		{"darwin", "amd64"},
+		{"darwin", "arm64"},
+		{"linux", "amd64"},
+		{"linux", "arm64"},
+		{"windows", "amd64"},
+		{"windows", "arm64"},
 	} {
 		if err := checkPlatform(p[0], p[1]); err != nil {
 			t.Errorf("checkPlatform(%q, %q): %v", p[0], p[1], err)
 		}
 	}
 	for _, p := range [][2]string{
-		{"plan9", "amd64"}, {"linux", "386"}, {"darwin", "386"},
-		{"windows", "386"}, {"freebsd", "arm64"}, {"linux", "arm"},
+		{"plan9", "amd64"},
+		{"linux", "386"},
+		{"darwin", "386"},
+		{"windows", "386"},
+		{"freebsd", "arm64"},
+		{"linux", "arm"},
 	} {
 		if err := checkPlatform(p[0], p[1]); err == nil {
 			t.Errorf("checkPlatform(%q, %q) succeeded, want error", p[0], p[1])

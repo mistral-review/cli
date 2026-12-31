@@ -144,8 +144,8 @@ func Run(ctx context.Context, deps Deps) *Report {
 	// verified from the available read-only APIs. This check never claims
 	// otherwise: it reports the recorded version and states explicitly that
 	// the remote version is unverified.
-	switch {
-	case st.Resources.ReleaseVersion == "":
+	switch st.Resources.ReleaseVersion {
+	case "":
 		add("worker version", StatusWarn, "no worker version recorded in local state", "run `mistral-review setup` first")
 	default:
 		detail := "recorded worker version v" + st.Resources.ReleaseVersion + " (from local state; the actual remote deployment version is NOT verifiable from the available Mistral API — verify in Studio > Deployments)"

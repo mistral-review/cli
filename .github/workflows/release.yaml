@@ -101,6 +101,9 @@ jobs:
           # All branches and tags are needed to resolve the tag and to prove
           # containment in origin/main.
           fetch-depth: 0
+          # Only local git reads (rev-parse, merge-base) happen afterwards;
+          # no stored credential is needed.
+          persist-credentials: false
       - id: check
         env:
           INPUT_VERSION: ${{ inputs.version }}
@@ -164,9 +167,15 @@ jobs:
           ref: ${{ needs.validate.outputs.sha }}
           # Tags must be present locally so GoReleaser detects vX.Y.Z.
           fetch-depth: 0
+          # GoReleaser runs with --skip=publish; no git credential is needed.
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No shared cache in the release path: a poisoned build cache could
+          # otherwise taint the artifacts this job produces (zizmor
+          # cache-poisoning).
+          cache: false
       - name: Verify before packaging (build, vet, race tests)
         run: |
           go build ./...
@@ -296,6 +305,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.validate.outputs.sha }}
+          # Read-only leg: the harness scripts run, nothing is pushed.
+          persist-credentials: false
       - name: Download the exact assets built by the build job
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -304,6 +315,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No shared cache in the release path (zizmor cache-poisoning).
+          cache: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: tests/e2e/package.json
@@ -353,9 +366,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.validate.outputs.sha }}
+          # Read-only leg: browser checks only, nothing is pushed.
+          persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
+          # No shared cache in the release path (zizmor cache-poisoning).
+          cache: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: tests/webui/package.json

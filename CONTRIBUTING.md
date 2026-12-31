@@ -25,6 +25,13 @@ go build -o mistral-review ./cmd/mistral-review   # build the binary
 ```bash
 go test -race ./...   # full test suite — the same command the release workflow runs
 go vet ./...          # static checks
+
+# Lint with the same golangci-lint configuration CI enforces (v2, pinned in
+# .github/workflows/ci.yaml). The repository has build-tagged files, so lint
+# once per target OS:
+for goos in linux darwin windows; do
+  GOOS=$goos CGO_ENABLED=0 golangci-lint run ./...
+done
 ```
 
 Tests live next to the code as `*_test.go` files and use simulated scopes:

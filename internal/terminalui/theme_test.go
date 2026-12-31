@@ -49,11 +49,11 @@ func TestColorFGBGDark(t *testing.T) {
 		dark bool
 		ok   bool
 	}{
-		{"15;0", true, true},   // light text on dark background
-		{"0;15", false, true},  // dark text on light background
-		{"7;0", true, true},    // white on black
-		{"0;7", false, true},   // black on white
-		{"15;8", true, true},   // dark gray background counts as dark
+		{"15;0", true, true},     // light text on dark background
+		{"0;15", false, true},    // dark text on light background
+		{"7;0", true, true},      // white on black
+		{"0;7", false, true},     // black on white
+		{"15;8", true, true},     // dark gray background counts as dark
 		{"10;15;1", false, true}, // three-field form: last field wins
 		{"", false, false},
 		{"15", false, false},

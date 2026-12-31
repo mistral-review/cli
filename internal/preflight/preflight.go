@@ -26,6 +26,7 @@ func (ExecRunner) LookPath(file string) (string, error) { return exec.LookPath(f
 // Output implements Runner. It returns stdout; on failure the error carries
 // stderr, truncated.
 func (ExecRunner) Output(name string, args ...string) (string, error) {
+	//nolint:gosec // G204: Runner abstracts exec.Command so tests can substitute fakes; production callers pass fixed binary names as separate argv entries (no shell)
 	cmd := exec.Command(name, args...)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout

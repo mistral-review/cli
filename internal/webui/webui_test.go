@@ -267,7 +267,7 @@ func TestWaitForManifestCodeExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := s.WaitForManifestCode(context.Background(), state)
-	if err != ErrStateExpired {
+	if !errors.Is(err, ErrStateExpired) {
 		t.Errorf("err = %v, want ErrStateExpired", err)
 	}
 }
@@ -306,7 +306,7 @@ func TestManifestCallbackDeliveredBeforeWait(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("replayed callback status = %d, want 400", resp.StatusCode)
 	}
-	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+	if _, err := s.WaitForManifestCode(context.Background(), state); !errors.Is(err, ErrStateInvalid) {
 		t.Errorf("second wait err = %v, want ErrStateInvalid", err)
 	}
 }
@@ -435,7 +435,7 @@ func TestManifestCallbackConcurrentDuplicates(t *testing.T) {
 		t.Errorf("delivered code = %q, want one of code-0..code-%d", code, n-1)
 	}
 	// The single consumption is over: any further wait or callback is refused.
-	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+	if _, err := s.WaitForManifestCode(context.Background(), state); !errors.Is(err, ErrStateInvalid) {
 		t.Errorf("second wait err = %v, want ErrStateInvalid", err)
 	}
 	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=late&state=" + state)
@@ -464,7 +464,7 @@ func TestWaitForManifestCodeAbandonCleansUp(t *testing.T) {
 		waitErr <- err
 	}()
 	cancel()
-	if err := <-waitErr; err != context.Canceled {
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
 		t.Errorf("wait err = %v, want context.Canceled", err)
 	}
 	// Cleanup after abandon: the state is gone.
@@ -476,7 +476,7 @@ func TestWaitForManifestCodeAbandonCleansUp(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("callback after abandon status = %d, want 400", resp.StatusCode)
 	}
-	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateInvalid {
+	if _, err := s.WaitForManifestCode(context.Background(), state); !errors.Is(err, ErrStateInvalid) {
 		t.Errorf("wait on abandoned state err = %v, want ErrStateInvalid", err)
 	}
 }
@@ -491,7 +491,7 @@ func TestWaitForManifestCodeExpiredAtStartCleansUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.SetNow(func() time.Time { return time.Now().Add(2 * time.Hour) })
-	if _, err := s.WaitForManifestCode(context.Background(), state); err != ErrStateExpired {
+	if _, err := s.WaitForManifestCode(context.Background(), state); !errors.Is(err, ErrStateExpired) {
 		t.Errorf("wait err = %v, want ErrStateExpired", err)
 	}
 	resp, err := http.Get(s.URL() + "/github/manifest/callback?code=late&state=" + state)

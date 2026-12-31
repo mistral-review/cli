@@ -47,6 +47,7 @@ func get(ctx context.Context, client *http.Client, url string, maxBytes int64) (
 	if err != nil {
 		return nil, err
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, &httpStatusError{Status: resp.Status, Code: resp.StatusCode}
@@ -226,12 +227,13 @@ func extractTarGz(data []byte, dest string) error {
 	if err != nil {
 		return fmt.Errorf("gzip: %w", err)
 	}
+	//nolint:errcheck // gzip reader close releases no external resource and reports nothing after a full read
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	var total int64
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
@@ -260,10 +262,12 @@ func extractTarGz(data []byte, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}
+			//nolint:gosec // G115: a tar header mode fits in 24 bits and is masked to 0o777 here; the int64->uint32 conversion cannot overflow
 			mode := os.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o600
 			}
+			//nolint:gosec // G304: target comes from archiveTarget, which refuses absolute paths, .. escapes and Windows volume names
 			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 			if err != nil {
 				return err
@@ -332,13 +336,16 @@ func extractZip(data []byte, dest string) error {
 		if perm == 0 {
 			perm = 0o600
 		}
+		//nolint:gosec // G304: target comes from archiveTarget, which refuses absolute paths, .. escapes and Windows volume names
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 		if err != nil {
+			//nolint:errcheck,gosec // error path: the open error is the one reported; this close is best-effort
 			rc.Close()
 			return err
 		}
 		n, copyErr := io.Copy(out, io.LimitReader(rc, maxFileBytes+1))
 		closeErr := out.Close()
+		//nolint:errcheck,gosec // zip entry reader: the checksum is verified when the copy reads EOF; close only releases the reader
 		rc.Close()
 		if copyErr != nil {
 			return copyErr
