@@ -109,7 +109,8 @@ export function deriveExpectedSecrets(stack, home) {
   add('GITHUB_APP_BOT_LOGIN', botLogin, WORKER_DEFAULTS.botLogin);
   const envVars = ['GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY', ...[...env.keys()].sort()];
   const nameFor = (envVar) => `mistral-review-${namespace}-${envVar.toLowerCase().replaceAll('_', '-')}`;
-  const appId = credentials.githubAppId || resources.githubAppId;
+  // GitHub App ID is non-secret metadata in state.json resources.
+  const appId = resources.githubAppId;
   const valueFor = (envVar) => {
     if (envVar === 'GITHUB_APP_ID') return String(appId);
     if (envVar === 'GITHUB_APP_PRIVATE_KEY') return stack.pem;
