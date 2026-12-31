@@ -68,7 +68,7 @@ create resources to work around a refusal.
    and upgrade path for published v0.1.0/older CLIs and the fallback when
    CLI v0.2.0+ self-update is unavailable or fails. `curl`/`irm` only bootstrap
    the installer. If no usable CLI release exists, build from source in a clone
-   with Go 1.25+: `go build -o mistral-review ./cmd/mistral-review`. A local
+   with Go 1.27.5+: `go build -o mistral-review ./cmd/mistral-review`. A local
    build still needs a published worker release for setup.
 6. **Verify the installation.** Open a fresh terminal (the Windows installer
    updates the user `PATH`) and confirm `mistral-review version` runs from

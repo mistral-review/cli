@@ -1,6 +1,6 @@
 module github.com/mistral-review/cli
 
-go 1.25.0
+go 1.27.5
 
 require (
 	github.com/charmbracelet/huh v1.0.1
@@ -8,7 +8,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.9.3
 	github.com/charmbracelet/x/term v0.2.1
 	github.com/muesli/termenv v0.16.0
-	golang.org/x/sys v0.35.0
+	golang.org/x/sys v0.44.0
 )
 
 require (

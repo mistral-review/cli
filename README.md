@@ -74,7 +74,7 @@ CLI release you intend to use and the requested worker release (setup still
 defaults to worker `0.1.0`). See [docs/distribution.md](docs/distribution.md),
 [docs/release-contract.md](docs/release-contract.md), and
 [docs/provisioning.md](docs/provisioning.md#checking-release-availability-cli-and-worker-independently).
-To build the CLI from source instead, use Go 1.25 or newer:
+To build the CLI from source instead, use Go 1.27.5 or newer:
 
 ```bash
 go build -o mistral-review ./cmd/mistral-review

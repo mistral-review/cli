@@ -72,7 +72,7 @@ func suBuildHelperBinary() ([]byte, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module selfupdatehelper\n\ngo 1.24\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module selfupdatehelper\n\ngo 1.27.5\n"), 0o600); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(suHelperSource), 0o600); err != nil {

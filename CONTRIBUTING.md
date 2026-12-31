@@ -14,7 +14,7 @@ the project's [Apache-2.0 license](LICENSE).
 
 ## Development setup
 
-Prerequisites: Go 1.25 or newer (see [go.mod](go.mod)).
+Prerequisites: Go 1.27.5 or newer (see [go.mod](go.mod)).
 
 ```bash
 go build -o mistral-review ./cmd/mistral-review   # build the binary
