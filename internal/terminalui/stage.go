@@ -151,16 +151,13 @@ func (t *stageTracker) report(id, status, detail string) {
 		t.seenActive = true
 		t.activeID = id
 		t.startedAt[id] = t.u.now()
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(t.u.out, "\n%s\n", t.renderHeader(header))
 	case StageDone:
 		t.activeID = ""
 		if t.u.decorative() {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderOK("  ✓"), name, elapsed())
 		} else {
 			// Keep the historic plain marker for scripted transcripts.
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderOK("  OK  "), name, elapsed())
 		}
 	case StageFailed:
@@ -168,10 +165,8 @@ func (t *stageTracker) report(id, status, detail string) {
 		// UI.Fail has already printed the complete error. Only add detail
 		// here for direct ReportStage users in verbose mode.
 		if t.u.decorative() {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ✗"), name, elapsed())
 		} else {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ERROR"), name, elapsed())
 		}
 		if t.u.verbose && detail != "" {
@@ -181,10 +176,8 @@ func (t *stageTracker) report(id, status, detail string) {
 		t.activeID = ""
 		separator := t.u.symbol("—", "-")
 		if t.u.decorative() {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s %s interrupted; rerun the command to resume\n", t.renderWarn("  STOP"), name, elapsed(), separator)
 		} else {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(t.u.out, "%s %s%s %s interrupted; rerun the command to resume\n", t.renderWarn("  STOP "), name, elapsed(), separator)
 		}
 	}
@@ -230,7 +223,6 @@ func (t *stageTracker) flushSkippedLocked(upcoming string) {
 		line += " (" + strings.Join(names, ", ") + ")"
 		t.u.writeText(line, "", t.u.pal.muted, false)
 	} else {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(t.u.out, t.u.paint(t.u.fitLine(line), t.u.pal.muted, false))
 	}
 	t.skipped = nil
@@ -302,13 +294,11 @@ func (w *stageLogWriter) handleLine(line string) {
 			w.t.report(id, status, detail)
 		}
 		if w.t.u.verbose && w.next != nil {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(w.next, line)
 		}
 		return
 	}
 	if w.t.u.verbose && w.next != nil {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w.next, line)
 	}
 }

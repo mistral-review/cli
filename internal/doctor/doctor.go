@@ -382,24 +382,18 @@ func answerString(st *state.State, key string) string {
 // construction: checks only ever include identifiers, URLs and statuses.
 func (r *Report) Write(w io.Writer) {
 	for _, c := range r.Checks {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(w, "[%-4s] %s", c.Status, c.Name)
 		if c.Detail != "" {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(w, ": %s", c.Detail)
 		}
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w)
 		if c.Hint != "" {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(w, "       hint: %s\n", c.Hint)
 		}
 	}
 	if r.OK() {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w, "\nNo failing check. WARN lines deserve a manual look.")
 	} else {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w, "\nSome checks FAILED; read the hints above. Doctor modified nothing.")
 	}
 }

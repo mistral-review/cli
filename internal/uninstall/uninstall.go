@@ -238,25 +238,18 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 	}
 	inventory := Inventory(st, deps.GitHub)
 
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "Uninstall inventory")
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "===================")
 	for _, r := range inventory {
 		id := r.Identifier
 		if id == "" {
 			id = deps.Store.Dir()
 		}
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(out, "- %s: %s [%s]\n    %s\n", r.Name, id, r.Origin, r.Action)
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out)
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "Pre-existing and shared resources are PRESERVED. Remote resources are NOT deleted")
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "automatically: no delete API endpoint is part of the verified contract, so the")
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "manual actions above are the supported path.")
 
 	if !opts.Yes {
@@ -267,7 +260,6 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 			return err
 		}
 		if strings.TrimSpace(answer) != slug {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(out, "Confirmation mismatch. Nothing was changed.")
 			return fmt.Errorf("uninstall aborted: confirmation mismatch")
 		}
@@ -276,7 +268,6 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 			return err
 		}
 		if !ok {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(out, "Local cleanup refused. Nothing was changed.")
 			return fmt.Errorf("uninstall aborted: local cleanup refused")
 		}
@@ -287,25 +278,18 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 			return err
 		}
 		if _, err := os.Stat(deps.Store.Dir()); err == nil {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(out, "Installation files removed (state, credentials, downloaded releases).")
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(out, "The directory "+deps.Store.Dir()+" was KEPT because it contains files that do not belong to this installation — they were preserved.")
 		} else {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(out, "Local state directory removed (state, credentials, downloaded releases).")
 		}
 	} else {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(out, "Local state directory kept (--keep-local).")
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out)
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(out, "Remaining manual steps (remote resources are still present):")
 	for _, r := range inventory {
 		if installerWrittenOrigin(r.Origin) {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(out, "- %s: %s\n", r.Name, r.Action)
 		}
 	}

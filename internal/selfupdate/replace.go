@@ -147,7 +147,6 @@ func replaceLockedWindows(target, staged, backup string, stderr io.Writer) error
 	// Success. Removing the previous binary is best-effort: on Windows the
 	// updater's own running image cannot be deleted until the process exits.
 	if err := os.Remove(backup); err != nil {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "self-update: note: the previous binary is kept at %s (it could not be removed yet: %v); delete it manually once this process has exited.\n", backup, err)
 	}
 	return nil

@@ -19,6 +19,14 @@ linters:
     - bodyclose
     - nolintlint
   settings:
+    errcheck:
+      # Production code only uses these for terminal, log and HTTP response
+      # output, where a failed write has no other channel to be reported on.
+      # File writes go through os and io calls, which stay checked.
+      exclude-functions:
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
     nolintlint:
       require-specific: true
       require-explanation: true

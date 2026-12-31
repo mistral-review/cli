@@ -377,7 +377,6 @@ func (u *UI) confirmLine(ctx context.Context, message string, defaultYes bool) (
 		case "":
 			return defaultYes, nil
 		default:
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(u.out, "Please answer y or n.")
 		}
 	}
@@ -473,7 +472,6 @@ func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 			return provision.ErrManualReopen
 		default:
 			// Unrelated text is never a confirmation: reject and ask again.
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(u.out, reject)
 		}
 	}
@@ -521,7 +519,6 @@ func (u *UI) Select(ctx context.Context, title string, options []string, default
 		if idx := indexOf(options, line); idx >= 0 {
 			return options[idx], nil
 		}
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(u.out, "Please enter a listed number (or the exact value).")
 	}
 }
@@ -565,7 +562,6 @@ func (u *UI) MultiSelect(ctx context.Context, title string, options []string, de
 		for _, part := range strings.Split(line, ",") {
 			n, err := strconv.Atoi(strings.TrimSpace(part))
 			if err != nil || n < 1 || n > len(options) {
-				//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 				fmt.Fprintf(u.out, "Invalid selection %q (numbers 1-%d).\n", strings.TrimSpace(part), len(options))
 				valid = false
 				break
@@ -607,16 +603,13 @@ func (u *UI) Hidden(ctx context.Context, prompt string) (string, error) {
 	w := io.Writer(u.out)
 	if !term.IsTerminal(u.out.Fd()) {
 		w = u.errOut
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w, "note: stdout is not a terminal; the hidden prompt is shown here on stderr (input is never echoed).")
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(w, "%s ", prompt)
 	line, err := u.readPasswordCtx(ctx, f)
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		// End the prompt line once the read completed (success or error),
 		// but not on cancellation, matching the historic behavior.
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w)
 	}
 	return line, err
@@ -646,7 +639,6 @@ func (u *UI) Note(ctx context.Context, kind, message string) {
 	// Preserve the historic short plain form for scripts, but use the same
 	// wrapping path for color output and long messages.
 	if !u.color && !messageTooLong(message, u.width) {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(u.out, "%s %s\n", prefix, message)
 		return
 	}
@@ -705,7 +697,6 @@ func (u *UI) readLine(ctx context.Context) (string, error) {
 			// No terminal echo reaches the output in plain mode (pipes,
 			// files, CI): end the prompt line ourselves so captures stay
 			// readable. TTY modes rely on the terminal echo instead.
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(u.out)
 		}
 		return strings.TrimRight(r.line, "\r\n"), nil

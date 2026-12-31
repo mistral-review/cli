@@ -123,7 +123,6 @@ type alreadyReported interface{ AlreadyReported() bool }
 // Run executes the CLI and returns the process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -145,13 +144,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "version", "--version", "-v":
 		err = runVersion(args[1:], stdout, stderr)
 	case "help", "--help", "-h":
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprint(stdout, usage)
 		return 0
 	default:
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "unknown command %q\n\n", args[0])
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -163,7 +159,6 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if errors.As(err, &reported) && reported.AlreadyReported() {
 			return 1
 		}
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
@@ -185,7 +180,6 @@ func runVersion(args []string, stdout, stderr io.Writer) error {
 	if fs.NArg() > 0 {
 		return fmt.Errorf("version: unexpected argument %q", fs.Arg(0))
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "mistral-review %s\n", Version)
 	if !*worker {
 		return nil
@@ -201,21 +195,17 @@ func runVersion(args []string, stdout, stderr io.Writer) error {
 	st, err := state.NewStore(dir).Load()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(stdout, "worker: no recorded version (local state only; remote version unverified)")
 			return nil
 		}
 		return fmt.Errorf("version: cannot load worker state: %w", err)
 	}
 	if st.Resources.ReleaseVersion == "" {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stdout, "worker: no recorded version (local state only; remote version unverified)")
 	} else {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "worker: %s (recorded locally; actual remote deployment version unverified)\n", displayVersion(st.Resources.ReleaseVersion))
 	}
 	if st.Resources.PendingReleaseVersion != "" {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "worker update: interrupted target %s; resume with `%s`\n", displayVersion(st.Resources.PendingReleaseVersion), workerUpdateResumeCommand(st.Resources.PendingReleaseVersion))
 	}
 	return nil
@@ -279,18 +269,13 @@ func (c *commonFlags) releaseFetcher() release.Fetcher {
 // include their error text here. The complete key reminder is verbose-only.
 func printCommandOutcome(stdout, stderr io.Writer, ui *terminalui.UI, command, resume string, err error, verbose bool) {
 	if err != nil {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "\n%s stopped", command)
 		if !ui.ErrorShown(err) {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stderr, ": %v", err)
 		}
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr)
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "Rerun `%s` to resume; completed stages skip, ambiguous steps ask first.\n", resume)
 	} else {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "\n%s finished. Diagnostics: `mistral-review doctor`.\n", command)
 	}
 	printKeyFootnotesWithUI(ui, verbose)
@@ -389,12 +374,9 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	assistant.SetAbortFunc(cancelSetup)
 	assistant.Start()
 	if *uiMode == "web" {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Open %s in your browser to follow the setup.\n", assistant.URL())
 		if err := assistant.Open(assistant.URL()); err != nil {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stderr, "could not open the browser automatically: %v\n", err)
 		}
 	} else if *verbose {
@@ -419,7 +401,6 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	// so they never wait — even on a terminal stdin with no browser, and
 	// even when stdin is piped while a browser is actively connected.
 	if keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
 		assistant.Finish(err)
 		assistant.WaitClosed(ctx)
@@ -485,9 +466,7 @@ func printWorkerUpdateOutcome(stdout io.Writer, outcome *WorkerUpdateOutcome) {
 	if outcome == nil {
 		return
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "\n%s\n", outcome.Message)
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintln(stdout, "Diagnostics: `mistral-review doctor`.")
 }
 
@@ -566,12 +545,9 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 			assistant.SetOpenFunc(openBrowserFunc())
 		}
 		assistant.Start()
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Open %s in your browser to follow the update.\n", assistant.URL())
 		if err := assistant.Open(assistant.URL()); err != nil {
-			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stderr, "could not open the browser automatically: %v\n", err)
 		}
 		ui = assistant
@@ -675,7 +651,6 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	// loaded the assistant does the run keep it alive in a bounded way for
 	// the final page; automation without a browser exits immediately.
 	if assistant != nil && keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
 		if isInformationalWorkerUpdateOutcome(outcome) {
 			assistant.FinishInformational(outcome.Message)
@@ -707,7 +682,6 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		GitHub:  common.githubClient(),
 		Mistral: common.mistralClient(),
 	})
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "CLI version: %s (local binary; independent from the worker release)\n", Version)
 	report.Write(stdout)
 	if !report.OK() {

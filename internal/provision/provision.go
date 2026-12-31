@@ -263,7 +263,6 @@ func (e *Engine) log(format string, args ...any) {
 	if e.deps.Log == nil {
 		return
 	}
-	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(e.deps.Log, format+"\n", args...)
 }
 

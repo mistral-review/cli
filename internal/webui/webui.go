@@ -1106,7 +1106,6 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if f == nil {
-		//nolint:errcheck // HTTP response write; a failed write means the loopback client disconnected, leaving no channel to report on
 		fmt.Fprintln(w, "no abort handler installed")
 		return
 	}
@@ -1119,7 +1118,6 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	// the engine unwinds in its own goroutine — so this cannot deadlock the
 	// response; the confirmation is still written and flushed right after.
 	f()
-	//nolint:errcheck // HTTP response write; a failed write means the loopback client disconnected, leaving no channel to report on
 	fmt.Fprintln(w, "abort requested; the current step will stop and stay resumable. You can close this page.")
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()

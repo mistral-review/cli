@@ -105,7 +105,6 @@ func ExecDeploy(ctx context.Context, workDir, organization, workspace string, fr
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if log != nil {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(log, "$ mistral %s\n", strings.Join(args, " "))
 	}
 	name, err := parseDeployResult([]byte(stdout.String()), []byte(stderr.String()), runErr)
@@ -113,7 +112,6 @@ func ExecDeploy(ctx context.Context, workDir, organization, workspace string, fr
 		return "", err
 	}
 	if log != nil && name != "" {
-		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(log, "deploy output reports deployment name %q\n", name)
 	}
 	return name, nil
