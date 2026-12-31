@@ -50,6 +50,9 @@ Common flags:
   --release-base-url URL     worker release download base (default github.com/mistral-review/workflow)
   --github-api-url URL       GitHub API base (default https://api.github.com)
   --mistral-api-url URL      Mistral API base (default https://api.mistral.ai)
+  --theme auto|light|dark   terminal color theme (default auto: detect the terminal
+                             background; primary text always uses the native terminal
+                             foreground, accents stay readable on light and dark)
 
 Environment:
   MISTRAL_API_KEY            temporary provisioning key for the Mistral management API calls
@@ -163,6 +166,12 @@ func addCommonFlags(fs *flag.FlagSet) *commonFlags {
 	return c
 }
 
+// addThemeFlag registers the --theme flag on commands that render a terminal
+// UI.
+func addThemeFlag(fs *flag.FlagSet) *string {
+	return fs.String("theme", "auto", "terminal color theme: auto, light or dark")
+}
+
 func (c *commonFlags) store() (*state.Store, error) {
 	dir := c.home
 	if dir == "" {
@@ -219,11 +228,16 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	uiMode := fs.String("ui", "web", "interaction surface: web or terminal")
 	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
 	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
+	themeFlag := addThemeFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *uiMode != "web" && *uiMode != "terminal" {
 		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
+	}
+	theme, err := terminalui.ParseTheme(*themeFlag)
+	if err != nil {
+		return err
 	}
 	store, err := common.store()
 	if err != nil {
@@ -232,7 +246,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 
 	// One terminal UI up front: it asks for the provisioning key (hidden)
 	// before either interaction mode starts, and drives the terminal mode.
-	termUI := terminalui.New(stdin, stdout)
+	termUI := terminalui.NewWithTheme(stdin, stdout, theme)
 	termUI.SetVerbose(*verbose)
 	defer termUI.Flush()
 
@@ -387,6 +401,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	uiMode := fs.String("ui", "terminal", "interaction surface: web or terminal")
 	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
 	verbose := fs.Bool("verbose", false, "show raw engine diagnostics on stderr")
+	themeFlag := addThemeFlag(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -396,11 +411,15 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if *uiMode != "web" && *uiMode != "terminal" {
 		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
 	}
+	theme, err := terminalui.ParseTheme(*themeFlag)
+	if err != nil {
+		return err
+	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
-	termUI := terminalui.New(stdin, stdout)
+	termUI := terminalui.NewWithTheme(stdin, stdout, theme)
 	termUI.SetVerbose(*verbose)
 	defer termUI.Flush()
 	termUI.UpdateBriefing(*uiMode, keyCreationURL)
@@ -506,14 +525,19 @@ func runUninstall(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	common := addCommonFlags(fs)
 	yes := fs.Bool("yes", false, "skip the typed confirmation")
 	keepLocal := fs.Bool("keep-local", false, "keep the local state directory")
+	themeFlag := addThemeFlag(fs)
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	theme, err := terminalui.ParseTheme(*themeFlag)
+	if err != nil {
 		return err
 	}
 	store, err := common.store()
 	if err != nil {
 		return err
 	}
-	ui := terminalui.New(stdin, stdout)
+	ui := terminalui.NewWithTheme(stdin, stdout, theme)
 	return uninstall.Run(ctx, uninstall.Deps{
 		Store:  store,
 		GitHub: common.githubClient(),

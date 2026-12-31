@@ -167,13 +167,16 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out
 	if len(query) > 0 {
 		u += "?" + query.Encode()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		req.Header.Set("Accept", "application/json")
+		return req, nil
 	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
+	resp, err := c.DNSRetry.Do(ctx, client, newRequest)
 	if err != nil {
 		return fmt.Errorf("mistral: GET %s: %w", path, err)
 	}

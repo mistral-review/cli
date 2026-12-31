@@ -98,6 +98,16 @@ create resources to work around a refusal.
    instead of retrying a billable or destructive action automatically, and
    never delete the state directory or recreate the GitHub App/deployment to
    work around a refusal.
+
+   **Transient DNS glitches** (`lookup api.mistral.ai: no such host`,
+   `lookup api.github.com: no such host`) are retried automatically: a DNS
+   failure happens before any byte is sent, so the installer retries it up to
+   3 times with a short cancellable backoff — safe even for writes. Any
+   other transport error (timeout, connection reset) is ambiguous and is
+   NEVER replayed. If DNS keeps failing, the run stops with a concise
+   network-specific error (never a credential blame or a manual-URL
+   detour); fix the connection and rerun the same command — completed steps
+   are skipped and the failed step retries safely.
 10. **Verify and report.** Run `mistral-review doctor` for read-only
     diagnostics. The end-to-end chain is proven only by checking that a real
     `@<bot> review` or `@<bot> security` mention produced a review comment on

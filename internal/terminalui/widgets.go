@@ -36,9 +36,11 @@ func (u *UI) runForm(ctx context.Context, fields ...huh.Field) error {
 }
 
 // formTheme keeps Huh's interaction model but replaces the default Charm
-// indigo/fuchsia palette and thick field frames with the Mistral Review warm
-// palette and a single quiet indent. No color is needed for the form to be
-// usable; New selects the ASCII Lip Gloss profile for NO_COLOR/CLICOLOR=0.
+// indigo/fuchsia palette and thick field frames with the Mistral Review
+// palette resolved for the detected background and a single quiet indent.
+// Primary text keeps the native terminal foreground; only accents are
+// painted. No color is needed for the form to be usable; New selects the
+// ASCII Lip Gloss profile for NO_COLOR/CLICOLOR=0.
 func (u *UI) formTheme() *huh.Theme {
 	t := huh.ThemeBase()
 	t.Form.Base = lipgloss.NewStyle()
@@ -68,24 +70,24 @@ func (u *UI) formTheme() *huh.Theme {
 	t.Focused.UnselectedOption = lipgloss.NewStyle()
 
 	if u.color {
-		t.Focused.Title = t.Focused.Title.Foreground(lipgloss.Color(colorAmber))
-		t.Focused.Description = t.Focused.Description.Foreground(lipgloss.Color(colorMuted))
-		t.Focused.ErrorIndicator = t.Focused.ErrorIndicator.Foreground(lipgloss.Color(colorError))
-		t.Focused.ErrorMessage = t.Focused.ErrorMessage.Foreground(lipgloss.Color(colorError))
-		t.Focused.SelectSelector = t.Focused.SelectSelector.Foreground(lipgloss.Color(colorOrange))
-		t.Focused.NextIndicator = t.Focused.NextIndicator.Foreground(lipgloss.Color(colorOrange))
-		t.Focused.PrevIndicator = t.Focused.PrevIndicator.Foreground(lipgloss.Color(colorOrange))
-		t.Focused.MultiSelectSelector = t.Focused.MultiSelectSelector.Foreground(lipgloss.Color(colorOrange))
-		t.Focused.SelectedPrefix = t.Focused.SelectedPrefix.Foreground(lipgloss.Color(colorOK))
-		t.Focused.UnselectedPrefix = t.Focused.UnselectedPrefix.Foreground(lipgloss.Color(colorMuted))
-		t.Focused.FocusedButton = t.Focused.FocusedButton.Foreground(lipgloss.Color(colorInk)).Background(lipgloss.Color(colorAmber))
-		t.Focused.BlurredButton = t.Focused.BlurredButton.Foreground(lipgloss.Color(colorMuted))
-		t.Focused.TextInput.Cursor = t.Focused.TextInput.Cursor.Foreground(lipgloss.Color(colorAmber))
-		t.Focused.TextInput.Prompt = t.Focused.TextInput.Prompt.Foreground(lipgloss.Color(colorOrange))
-		t.Focused.TextInput.Text = t.Focused.TextInput.Text.Foreground(lipgloss.Color(colorText))
-		t.Focused.Option = t.Focused.Option.Foreground(lipgloss.Color(colorText))
-		t.Focused.SelectedOption = t.Focused.SelectedOption.Foreground(lipgloss.Color(colorOK))
-		t.Focused.UnselectedOption = t.Focused.UnselectedOption.Foreground(lipgloss.Color(colorMuted))
+		t.Focused.Title = t.Focused.Title.Foreground(lipgloss.Color(u.pal.amber))
+		t.Focused.Description = t.Focused.Description.Foreground(lipgloss.Color(u.pal.muted))
+		t.Focused.ErrorIndicator = t.Focused.ErrorIndicator.Foreground(lipgloss.Color(u.pal.err))
+		t.Focused.ErrorMessage = t.Focused.ErrorMessage.Foreground(lipgloss.Color(u.pal.err))
+		t.Focused.SelectSelector = t.Focused.SelectSelector.Foreground(lipgloss.Color(u.pal.orange))
+		t.Focused.NextIndicator = t.Focused.NextIndicator.Foreground(lipgloss.Color(u.pal.orange))
+		t.Focused.PrevIndicator = t.Focused.PrevIndicator.Foreground(lipgloss.Color(u.pal.orange))
+		t.Focused.MultiSelectSelector = t.Focused.MultiSelectSelector.Foreground(lipgloss.Color(u.pal.orange))
+		t.Focused.SelectedPrefix = t.Focused.SelectedPrefix.Foreground(lipgloss.Color(u.pal.ok))
+		t.Focused.UnselectedPrefix = t.Focused.UnselectedPrefix.Foreground(lipgloss.Color(u.pal.muted))
+		t.Focused.FocusedButton = t.Focused.FocusedButton.Foreground(lipgloss.Color(u.pal.buttonText)).Background(lipgloss.Color(u.pal.amber))
+		t.Focused.BlurredButton = t.Focused.BlurredButton.Foreground(lipgloss.Color(u.pal.muted))
+		t.Focused.TextInput.Cursor = t.Focused.TextInput.Cursor.Foreground(lipgloss.Color(u.pal.amber))
+		t.Focused.TextInput.Prompt = t.Focused.TextInput.Prompt.Foreground(lipgloss.Color(u.pal.orange))
+		// TextInput.Text, Option and SelectedOption keep the native
+		// terminal foreground: primary text is never painted.
+		t.Focused.SelectedOption = t.Focused.SelectedOption.Foreground(lipgloss.Color(u.pal.ok))
+		t.Focused.UnselectedOption = t.Focused.UnselectedOption.Foreground(lipgloss.Color(u.pal.muted))
 	}
 
 	// There is one field per form in this UI, but keep blurred styles quiet
@@ -102,11 +104,12 @@ func (u *UI) formTheme() *huh.Theme {
 	return t
 }
 
-// confirmInteractive runs a Huh confirm. The zero value (No) is the
-// displayed default, so Enter never accepts a permissive or cost-incurring
-// choice implicitly.
-func (u *UI) confirmInteractive(ctx context.Context, message string) (bool, error) {
-	var value bool
+// confirmInteractive runs a Huh confirm. defaultYes preselects the
+// affirmative button so Enter confirms it; the safety gates call it with
+// defaultYes=false, keeping the zero value (No) as the displayed default so
+// Enter never accepts a permissive or cost-incurring choice implicitly.
+func (u *UI) confirmInteractive(ctx context.Context, message string, defaultYes bool) (bool, error) {
+	value := defaultYes
 	c := huh.NewConfirm().
 		Title(message).
 		Affirmative("Yes").
@@ -190,7 +193,7 @@ func (u *UI) renderManualBlock(step provision.ManualStep) {
 	if u.decorative() {
 		title = "Manual · " + step.Title
 	}
-	u.writeText(title, indent, colorAmber, true)
+	u.writeText(title, indent, u.pal.amber, true)
 
 	seenInstructions := map[string]bool{}
 	number := 1
@@ -224,6 +227,6 @@ func (u *UI) renderManualBlock(step provision.ManualStep) {
 			continue
 		}
 		seenLinks[key] = true
-		u.writeText(link.Label+": "+link.URL, indent+"  ", colorMuted, false)
+		u.writeText(link.Label+": "+link.URL, indent+"  ", u.pal.muted, false)
 	}
 }

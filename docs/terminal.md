@@ -30,11 +30,27 @@ The terminal UI selects its display mode automatically:
 | `accessible` | TTY and `MISTRAL_REVIEW_ACCESSIBLE` is set | Line-based, screen-reader-friendly prompts on the TTY. |
 | `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and warm Lip Gloss styling; width is clamped to 20-120 columns. |
 
-`NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default;
-confirmation defaults to **No**, and permissive or cost-incurring choices are
-never implicit. Finite choices use selectors where the active UI supports
-them, with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
+`NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default.
+Routine happy-path confirmations (keep previous answers, confirm derived
+values, create the webhook/trigger, point the hook URL) display **Yes** as
+the default so Enter confirms them; safety gates — destructive, billable,
+scope-expansion, ownership or reconciliation decisions — keep **No** as the
+displayed default, and permissive or cost-incurring choices are never
+implicit. Finite choices use selectors where the active UI supports them,
+with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
 current prompt through the setup context; rerun the same command to resume.
+
+### Color theme
+
+`--theme auto|light|dark` (default `auto`) selects the accent palette.
+Primary text is never painted: it always renders in the terminal's native
+foreground, so it stays readable on any background. Only accents carry
+color, with a darkened variant ramp for light terminals. `auto` probes the
+terminal background once with a bounded query (at most ~400 ms, skipped for
+screen/tmux/dumb terminals and background process groups), then falls back
+to the `COLORFGBG` convention and finally to a dark default — an
+unsupported terminal can never hang the CLI. `NO_COLOR`/`CLICOLOR=0` win
+over `--theme`.
 
 The default transcript is intentionally compact. It shows the original pixel
 Mistral Review mark (warm amber/orange in interactive color mode, ASCII in

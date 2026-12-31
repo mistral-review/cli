@@ -9,21 +9,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-// The terminal palette follows the original Mistral Review pixel mark. The
-// mark's source artwork uses these same warm colors; the muted ink is adapted
-// for dark terminals so the pole remains visible.
-const (
-	colorAmber  = "#FFAF01"
-	colorOrange = "#FF8204"
-	colorEmber  = "#FA500F"
-	colorRed    = "#E51300"
-	colorDeep   = "#C4001D"
-	colorInk    = "#151524"
-	colorMuted  = "#8E8798"
-	colorText   = "#F5F1E8"
-	colorOK     = "#9BD8A5"
-	colorError  = "#FF7A72"
-)
+// The terminal palettes follow the original Mistral Review pixel mark and
+// live in theme.go (darkPalette/lightPalette): primary text is never painted
+// (native terminal foreground) and the accents carry per-background variants
+// so they stay readable on both light and dark terminals.
 
 // pixelMarkRows is an 8x8 downsampling of the original 16x16 windsock SVG.
 // Two rows are combined into one terminal row with half blocks, keeping the
@@ -55,26 +44,34 @@ func (u *UI) symbol(interactive, plain string) string {
 }
 
 func (u *UI) paint(s, color string, bold bool) string {
-	if !u.color || s == "" {
+	if !u.color || s == "" || (color == "" && !bold) {
 		return s
 	}
-	return lipgloss.NewStyle().Foreground(lipgloss.Color(color)).Bold(bold).Render(s)
+	style := lipgloss.NewStyle().Bold(bold)
+	if color != "" {
+		// An empty color is the native terminal foreground: primary text is
+		// deliberately never painted so it stays readable on any background.
+		style = style.Foreground(lipgloss.Color(color))
+	}
+	return style.Render(s)
 }
 
-func markColor(code byte) lipgloss.TerminalColor {
+// markColor maps one pixel-mark code to its palette color for the resolved
+// background.
+func (u *UI) markColor(code byte) lipgloss.TerminalColor {
 	switch code {
 	case 'i':
-		return lipgloss.AdaptiveColor{Light: colorInk, Dark: "#B7AEC4"}
+		return lipgloss.Color(u.pal.markInk)
 	case 'a':
-		return lipgloss.Color(colorAmber)
+		return lipgloss.Color(u.pal.amber)
 	case 'o':
-		return lipgloss.Color(colorOrange)
+		return lipgloss.Color(u.pal.orange)
 	case 'e':
-		return lipgloss.Color(colorEmber)
+		return lipgloss.Color(u.pal.ember)
 	case 'r':
-		return lipgloss.Color(colorRed)
+		return lipgloss.Color(u.pal.red)
 	case 'd':
-		return lipgloss.Color(colorDeep)
+		return lipgloss.Color(u.pal.deep)
 	default:
 		return nil
 	}
@@ -101,7 +98,7 @@ func (u *UI) pixelMark() []string {
 				continue
 			}
 
-			topColor, bottomColor := markColor(top), markColor(bottom)
+			topColor, bottomColor := u.markColor(top), u.markColor(bottom)
 			switch {
 			case topColor == nil && bottomColor == nil:
 				b.WriteByte(' ')
@@ -143,8 +140,8 @@ func (u *UI) printBrand(command, uiMode string) {
 	}
 	subtitle := command + " " + u.symbol("·", "-") + " " + modeSubtitle(uiMode)
 	titles := []string{
-		u.paint("Mistral Review", colorAmber, true),
-		u.paint(subtitle, colorText, false),
+		u.paint("Mistral Review", u.pal.amber, true),
+		u.paint(subtitle, u.pal.text, false),
 		"",
 		"",
 	}
@@ -186,12 +183,12 @@ func (u *UI) commandBriefing(command, uiMode, keyURL string) {
 // PrintField writes one aligned, width-aware label/value line. It is exported
 // for the cli package's short key and loopback status messages.
 func (u *UI) PrintField(label, value string) {
-	u.writeLabel(label, value, colorMuted, true)
+	u.writeLabel(label, value, u.pal.muted, true)
 }
 
 // PrintMuted writes secondary information without a frame or a large block.
 func (u *UI) PrintMuted(message string) {
-	u.writeText(message, u.stageIndent(), colorMuted, false)
+	u.writeText(message, u.stageIndent(), u.pal.muted, false)
 }
 
 // PrintError writes one concise, width-aware error label while retaining the
@@ -205,7 +202,7 @@ func (u *UI) PrintError(err error) {
 	u.failureMu.Lock()
 	u.lastFailure = normalized
 	u.failureMu.Unlock()
-	u.writeLabel(u.symbol("Error", "ERROR"), message, colorError, false)
+	u.writeLabel(u.symbol("Error", "ERROR"), message, u.pal.err, false)
 }
 
 // ErrorShown reports whether Fail/PrintError already displayed this error or
@@ -251,10 +248,10 @@ func (u *UI) writeLabel(label, value, color string, align bool) {
 	}
 	for i, line := range lines {
 		if i == 0 {
-			fmt.Fprintf(u.out, "%s%s%s\n", indent, u.paint(prefix, color, true), u.paint(line, colorText, false))
+			fmt.Fprintf(u.out, "%s%s%s\n", indent, u.paint(prefix, color, true), u.paint(line, u.pal.text, false))
 			continue
 		}
-		fmt.Fprintf(u.out, "%s%s%s\n", indent, strings.Repeat(" ", ansi.StringWidth(prefix)), u.paint(line, colorText, false))
+		fmt.Fprintf(u.out, "%s%s%s\n", indent, strings.Repeat(" ", ansi.StringWidth(prefix)), u.paint(line, u.pal.text, false))
 	}
 }
 
@@ -482,7 +479,7 @@ func (u *UI) showCompactDuplicate(message string) bool {
 	}
 	u.compactShown[key] = true
 	u.compactMu.Unlock()
-	u.writeText(summary, u.stageIndent(), colorAmber, false)
+	u.writeText(summary, u.stageIndent(), u.pal.amber, false)
 	return true
 }
 
@@ -501,13 +498,13 @@ func (u *UI) messageColor(message string) string {
 	lower := strings.ToLower(message)
 	switch {
 	case strings.Contains(lower, "error"), strings.Contains(lower, "failed"), strings.Contains(lower, "not proven"):
-		return colorError
+		return u.pal.err
 	case strings.Contains(lower, "warning"), strings.Contains(lower, "ambiguous"), strings.Contains(lower, "billed"), strings.Contains(lower, "cost"):
-		return colorAmber
+		return u.pal.amber
 	case u.verbose && hasRoutineShowPrefix(lower):
-		return colorMuted
+		return u.pal.muted
 	default:
-		return colorText
+		return u.pal.text
 	}
 }
 
@@ -516,7 +513,7 @@ func (u *UI) messageColor(message string) string {
 // verbose mode.
 func (u *UI) showSetupSummary(message string) {
 	if u.verbose {
-		u.writeText(message, u.stageIndent(), colorText, false)
+		u.writeText(message, u.stageIndent(), u.pal.text, false)
 		return
 	}
 	indent := u.stageIndent()
@@ -526,9 +523,9 @@ func (u *UI) showSetupSummary(message string) {
 		switch {
 		case line == "Mentions":
 			inMentions = true
-			u.writeText(line, indent, colorAmber, true)
+			u.writeText(line, indent, u.pal.amber, true)
 		case inMentions && line != "":
-			u.writeText(line, indent+"  ", colorText, false)
+			u.writeText(line, indent+"  ", u.pal.text, false)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/netutil"
 	"github.com/mistral-review/cli/internal/preflight"
 	"github.com/mistral-review/cli/internal/release"
 )
@@ -98,6 +99,11 @@ func (e *Engine) recoverAutomaticSecretTarget(ctx context.Context) (*recoveredSe
 
 	list, err := e.deps.Mistral.ListAllDeployments(ctx, 10)
 	if err != nil {
+		if netutil.IsDNSError(err) {
+			// A resolver failure is a network problem, not a key problem:
+			// give the concise network error and stay resumable.
+			return nil, fmt.Errorf("secrets: cannot reach the Mistral API to resolve the worker: %s; check the network connection and rerun `mistral-review setup` to resume", firstLineErr(err))
+		}
 		return nil, fmt.Errorf("secrets: could not resolve the worker through the key-scoped deployments API (%s); check MISTRAL_API_KEY and API access, then rerun `mistral-review setup`", firstLineErr(err))
 	}
 	workspaceID := strings.TrimSpace(list.WorkspaceID)

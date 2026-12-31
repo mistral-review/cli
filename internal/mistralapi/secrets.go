@@ -170,14 +170,18 @@ func (c *Client) PutWorkspaceSecret(ctx context.Context, workspaceID, name, valu
 	if client == nil {
 		client = http.DefaultClient
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(base, "/")+path, bytes.NewReader(payload))
-	if err != nil {
-		return &WorkspaceSecretWriteError{Err: fmt.Errorf("mistral: PUT %s: %w", path, err)}
+	endpoint := strings.TrimRight(base, "/") + path
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
 	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
+	resp, err := c.DNSRetry.Do(ctx, client, newRequest)
 	if err != nil {
 		return &WorkspaceSecretWriteError{Err: fmt.Errorf("mistral: PUT %s: %w", path, err)}
 	}

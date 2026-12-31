@@ -616,6 +616,38 @@ func TestUpdateRequiresVersion(t *testing.T) {
 	}
 }
 
+func TestSetupRejectsUnknownTheme(t *testing.T) {
+	t.Setenv("MISTRAL_API_KEY", "")
+	var errOut bytes.Buffer
+	code := Run([]string{"setup", "--home", t.TempDir(), "--theme", "sepia"}, strings.NewReader(""), &bytes.Buffer{}, &errOut)
+	if code != 1 {
+		t.Errorf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(errOut.String(), "unknown theme") {
+		t.Errorf("stderr = %q, want the unknown-theme error", errOut.String())
+	}
+}
+
+// TestSetupAcceptsThemeValues proves --theme auto|light|dark passes flag
+// validation and the run reaches the provisioning-key prompt — before any
+// network call, browser or real user state (stdin is a pipe here, so the
+// hidden key prompt refuses and the run stops).
+func TestSetupAcceptsThemeValues(t *testing.T) {
+	for _, theme := range []string{"auto", "light", "dark"} {
+		t.Run(theme, func(t *testing.T) {
+			t.Setenv("MISTRAL_API_KEY", "")
+			var errOut bytes.Buffer
+			code := Run([]string{"setup", "--home", t.TempDir(), "--theme", theme}, strings.NewReader(""), &bytes.Buffer{}, &errOut)
+			if strings.Contains(errOut.String(), "unknown theme") {
+				t.Fatalf("--theme %s rejected: %s", theme, errOut.String())
+			}
+			if code != 1 || !strings.Contains(errOut.String(), "MISTRAL_API_KEY") {
+				t.Errorf("--theme %s: exit=%d stderr=%q, want the key-prompt refusal", theme, code, errOut.String())
+			}
+		})
+	}
+}
+
 // TestStatusPageConcurrentWithEngine drives a real setup while hammering the
 // assistant status page from other goroutines. Run with -race: this proves
 // the web status and the engine share no unsynchronized memory — the status

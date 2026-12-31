@@ -25,6 +25,7 @@ import (
 	"github.com/mistral-review/cli/internal/config"
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/netutil"
 	"github.com/mistral-review/cli/internal/preflight"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
@@ -103,6 +104,22 @@ type selector interface {
 
 type multiSelector interface {
 	MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error)
+}
+
+// routineConfirmer is an optional typed widget (not part of provision.UI):
+// ConfirmRoutine asks a ROUTINE yes/no question whose displayed default is
+// Yes, so Enter confirms it. It exists for the happy-path setup
+// confirmations (keep previous answers, confirm derived values, create the
+// webhook/trigger, point the hook URL) that otherwise force typing "y" at
+// every step.
+//
+// Safety gates must NEVER use it: destructive, billable, scope-expansion,
+// ownership and reconciliation decisions keep Confirm, whose default is No,
+// so Enter never accepts a permissive or cost-incurring choice implicitly.
+// When the active UI does not implement the widget, confirmRoutine falls
+// back to Confirm — the safe direction.
+type routineConfirmer interface {
+	ConfirmRoutine(ctx context.Context, message string) (bool, error)
 }
 
 // Browser abstracts the loopback web assistant features the GitHub manifest
@@ -319,12 +336,31 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 	return fmt.Errorf("step %s: %s", id, e.redact(err.Error()))
 }
 
+// narrateDNSRetries installs a one-line narration on the API clients' DNS
+// retry policies, so a transient resolver glitch is visible while it is
+// retried instead of looking like a hang. Persistent failures still surface
+// as the concise network error after the bounded budget is exhausted.
+func (e *Engine) narrateDNSRetries(ctx context.Context) {
+	note := func(policyMax int) func(int, error) {
+		return func(attempt int, err error) {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Network: %s — retrying (attempt %d/%d)...", firstLineErr(err), attempt+1, policyMax))
+		}
+	}
+	if e.deps.Mistral != nil && e.deps.Mistral.DNSRetry.MaxAttempts > 1 {
+		e.deps.Mistral.DNSRetry.OnRetry = note(e.deps.Mistral.DNSRetry.MaxAttempts)
+	}
+	if e.deps.GitHub != nil && e.deps.GitHub.DNSRetry.MaxAttempts > 1 {
+		e.deps.GitHub.DNSRetry.OnRetry = note(e.deps.GitHub.DNSRetry.MaxAttempts)
+	}
+}
+
 // Setup runs the full provisioning sequence, resuming from persisted state.
 func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 	if opts.ReleaseVersion == "" {
 		opts.ReleaseVersion = DefaultReleaseVersion
 	}
 	e.fromDisk = opts.FromDisk
+	e.narrateDNSRetries(ctx)
 	steps := map[string]func(ctx context.Context) error{
 		StepPreflight: e.stepPreflight,
 		StepConfig:    e.stepConfig,
@@ -389,6 +425,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
 	}
 	e.updateRun = true
 	e.fromDisk = opts.FromDisk
+	e.narrateDNSRetries(ctx)
 	e.deps.UI.Show(ctx, "Update preserves the GitHub App, configuration, secrets, webhook and trigger. Only the worker release is replaced.")
 	steps := []struct {
 		id    string
@@ -526,6 +563,18 @@ func (e *Engine) stepPreflightLight(ctx context.Context) error {
 	return nil
 }
 
+// confirmRoutine asks a routine yes/no question through the optional
+// routineConfirmer widget when the active UI implements it (Enter confirms
+// the displayed Yes default), falling back to the base Confirm — whose
+// default is No — otherwise. Only happy-path confirmations may use it; see
+// routineConfirmer for the safety gates that must keep Confirm.
+func (e *Engine) confirmRoutine(ctx context.Context, message string) (bool, error) {
+	if rc, ok := e.deps.UI.(routineConfirmer); ok {
+		return rc.ConfirmRoutine(ctx, message)
+	}
+	return e.deps.UI.Confirm(ctx, message)
+}
+
 // askSelect asks one finite choice through the optional selector widget when
 // the active UI implements it, falling back to a free-text Ask with the same
 // safe default otherwise. The result is always validated against options:
@@ -593,7 +642,7 @@ func (e *Engine) askMultiSelect(ctx context.Context, title string, options []str
 func (e *Engine) stepConfig(ctx context.Context) error {
 	a := e.answers()
 	if a.OwnerLogin != "" && a.Organization != "" {
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Previous answers found (owner %s, app %s, model %s). Keep them?", a.OwnerLogin, a.AppName, a.Model))
+		ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Previous answers found (owner %s, app %s, model %s). Keep them?", a.OwnerLogin, a.AppName, a.Model))
 		if err != nil {
 			return err
 		}
@@ -888,7 +937,7 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	}
 	botLogin := config.BotLogin(creds.Slug)
 	keyword := config.TriggerKeyword(creds.Slug)
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
 	if err != nil {
 		return err
 	}
@@ -1349,7 +1398,7 @@ func (e *Engine) stepWebhook(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName))
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName))
 	if err != nil {
 		return err
 	}
@@ -1407,7 +1456,7 @@ func (e *Engine) stepTrigger(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID))
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID))
 	if err != nil {
 		return err
 	}
@@ -1441,7 +1490,7 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
 	if err != nil {
 		return err
 	}
@@ -1458,6 +1507,14 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 		InsecureSSL: "0",
 	})
 	if err != nil {
+		if netutil.IsDNSError(err) {
+			// Pre-send DNS failure: the PATCH provably never reached
+			// GitHub, so the step is safely resumable. Stop with the
+			// concise network error instead of blaming the API key or
+			// demanding a manual URL confirmation; rerunning the command
+			// retries this step (completed steps are skipped).
+			return err
+		}
 		e.deps.UI.Show(ctx, "API update failed: "+e.redact(err.Error()))
 		return e.manualHookURL(ctx, "Falling back to the manual path.")
 	}

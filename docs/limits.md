@@ -119,6 +119,18 @@ real release environment, and remain explicit release checks:
 
 ## Known limits and compatibility notes
 
+- **Pre-existing startup probe on silent terminals (third-party).** Importing
+  the Huh forms pulls in bubbletea v1.3.6, whose package `init()` calls
+  `lipgloss.HasDarkBackground()`; on a terminal that answers neither the OSC 11
+  background query nor the cursor-position probe (bare PTYs such as
+  `script(1)`, dead serial lines — not real emulators, which answer the
+  cursor probe instantly), termenv's built-in 5s timeout elapses once at
+  startup before `main` runs. Measured: ~5.1s on a silent PTY. This predates
+  the `--theme` flag; the theme's own auto-detection probe is separately
+  bounded (~400ms, skipped for screen/tmux/dumb/background process groups).
+  Removing the init stall requires pinning Lip Gloss's background before
+  bubbletea's init — only possible by vendoring/patching a third-party module
+  (e.g. a `replace` shim), a supply-chain decision left to maintainers.
 - **External CLI required for deploy.** The direct REST path is not a drop-in
   replacement yet. The external `--from-disk` flag is experimental; the
   pushed-commit alternative is documented but not automated.

@@ -26,6 +26,7 @@ import (
 
 	"github.com/mistral-review/cli/internal/config"
 	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/netutil"
 	"github.com/mistral-review/cli/internal/release"
 )
 
@@ -50,6 +51,11 @@ func (e *Engine) snapshotDeployments(ctx context.Context) deploymentSnapshot {
 	}
 	list, err := e.deps.Mistral.ListAllDeployments(ctx, 10)
 	if err != nil {
+		if netutil.IsDNSError(err) {
+			// A resolver glitch is a network problem, not a key problem:
+			// say so once, in network terms, and keep the degraded path.
+			e.deps.UI.Show(ctx, "Network note: "+firstLineErr(err)+" — continuing without the deployment snapshot; identity checks will ask explicitly where needed.")
+		}
 		return snap
 	}
 	snap.ok = true
