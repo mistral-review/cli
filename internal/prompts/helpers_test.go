@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mistral-review/cli/internal/release"
+	"github.com/mistral-review/cli/internal/securefs"
 	"github.com/mistral-review/cli/internal/state"
 )
 
@@ -106,16 +107,16 @@ func writeRecordedRelease(t *testing.T, stateDir, version string, files map[stri
 	return archivePath, sha
 }
 
-// newStateDir returns a fresh user-only (0700) state directory, matching
-// what the state store requires and creates in production.
+// newStateDir returns a fresh user-only state directory created through the
+// repository's securefs helper: on Unix it is 0700, on Windows it carries a
+// protected user-only DACL. Pre-creating the directory with plain
+// os.MkdirAll/os.Chmod leaves an inherited DACL on Windows, which the state
+// store and prompt store correctly refuse.
 func newStateDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "home")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
+	if err := securefs.PrepareDir(dir); err != nil {
+		t.Fatalf("prepare state dir: %v", err)
 	}
 	return dir
 }

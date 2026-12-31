@@ -460,3 +460,103 @@ func TestExtractVerified(t *testing.T) {
 		t.Errorf("prompts/custom archive not refused by ExtractVerified: %v", err)
 	}
 }
+
+// TestExtractEntryNamesRefusedInEverySeparatorForm is the host-independent
+// regression coverage for the entry-name normalization in extractTarGz: tar
+// names are validated in slash form on EVERY host, so backslash and
+// mixed-separator variants cannot bypass the prompts/custom, absolute-path
+// or traversal refusals. (On Windows, filepath.Clean previously rewrote
+// forward slashes to backslashes and bypassed the slash-form prompts/custom
+// comparison; these cases fail on any host where the normalization regresses.)
+func TestExtractEntryNamesRefusedInEverySeparatorForm(t *testing.T) {
+	promptsCustom := []string{
+		"prompts/custom/review.md",   // forward slashes (canonical tar form)
+		"prompts\\custom\\review.md", // backslashes
+		"prompts/custom\\review.md",  // mixed
+		"prompts\\custom/review.md",  // mixed
+		"prompts/custom/",            // directory entry, forward slashes
+		"prompts\\custom\\",          // directory entry, backslashes
+		"./prompts/custom/review.md", // leading ./ collapses
+		"prompts//custom/review.md",  // double slash collapses
+	}
+	for _, name := range promptsCustom {
+		archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest, name: "pwned"})
+		srv := fakeReleaseServer(t, archive, "")
+		f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+		_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+			t.Errorf("prompts/custom entry %q: want prompts/custom refusal, got %v", name, err)
+		}
+	}
+
+	unsafe := []string{
+		"../evil.txt",          // traversal, forward slashes
+		"..\\evil.txt",         // traversal, backslashes
+		"a/../../evil.txt",     // nested traversal, forward slashes
+		"a\\..\\..\\evil.txt",  // nested traversal, backslashes
+		"/etc/passwd",          // absolute, POSIX root
+		"\\etc\\passwd",        // absolute, backslash root
+		"C:/evil.txt",          // absolute, Windows drive
+		"C:\\evil.txt",         // absolute, Windows drive backslashes
+		"//server/share/x.txt", // UNC form (collapses to an absolute path)
+	}
+	for _, name := range unsafe {
+		archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest, name: "pwned"})
+		srv := fakeReleaseServer(t, archive, "")
+		f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+		dest := t.TempDir()
+		_, err := f.Fetch(context.Background(), "0.1.0", dest)
+		if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+			t.Errorf("unsafe entry %q: want unsafe path refusal, got %v", name, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dest, "evil.txt")); statErr == nil {
+			t.Errorf("unsafe entry %q: file was written outside the refusal", name)
+		}
+	}
+}
+
+// TestExtractEntryNamesAllowedInEverySeparatorForm pins the positive side of
+// the normalization: valid entries remain allowed in forward-slash,
+// backslash and mixed form, and land at the same slash-form path on every
+// host (a backslash in an entry name is a separator, never a literal
+// filename character).
+func TestExtractEntryNamesAllowedInEverySeparatorForm(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+		"prompts\\security.md":  "# Security\n",
+		"apps/worker/main.py":   "print('worker')",
+		"apps\\worker\\util.py": "print('util')",
+	})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	art, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err != nil {
+		t.Fatalf("valid entries refused: %v", err)
+	}
+	for rel, want := range map[string]string{
+		"prompts/review.md":   "# Default\n",
+		"prompts/security.md": "# Security\n",
+		"apps/worker/main.py": "print('worker')",
+		"apps/worker/util.py": "print('util')",
+	} {
+		data, err := os.ReadFile(filepath.Join(art.WorkDir, filepath.FromSlash(rel)))
+		if err != nil || string(data) != want {
+			t.Errorf("entry %q: got %q, %v; want %q at its slash-form path", rel, data, err, want)
+		}
+	}
+	// No literal-backslash filename may appear anywhere in the extraction.
+	err = filepath.Walk(art.WorkDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(info.Name(), "\\") {
+			t.Errorf("literal backslash filename extracted: %q", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+}

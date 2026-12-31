@@ -20,6 +20,7 @@ import (
 
 	"github.com/mistral-review/cli/internal/prompts"
 	"github.com/mistral-review/cli/internal/release"
+	"github.com/mistral-review/cli/internal/securefs"
 	"github.com/mistral-review/cli/internal/state"
 )
 
@@ -70,15 +71,15 @@ func cliBuildArchive(t *testing.T, files map[string]string) []byte {
 }
 
 // cliPromptHome builds a fake installation home: recorded verified release
-// archive + state, and returns the home dir.
+// archive + state, and returns the home dir. The home is created through
+// securefs.PrepareDir so it carries a protected user-only DACL on Windows
+// (plain os.MkdirAll/os.Chmod leaves an inherited DACL that the state store
+// correctly refuses).
 func cliPromptHome(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "home")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
+	if err := securefs.PrepareDir(dir); err != nil {
+		t.Fatalf("prepare home: %v", err)
 	}
 	archive := cliBuildArchive(t, map[string]string{
 		"mistral.json":          `{"schemaVersion":4,"kind":"app","name":"mistral-review","modules":[{"type":"app","name":"worker","path":"apps/worker"}]}`,
@@ -419,7 +420,7 @@ func (f *fakeUpstreamResolver) ResolveLatestCompatible(ctx context.Context, inst
 
 func TestPromptsRequiresState(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "home")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := securefs.PrepareDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{

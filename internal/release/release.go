@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -408,11 +409,22 @@ func extractTarGz(data []byte, dest string) error {
 		if err != nil {
 			return fmt.Errorf("tar: %w", err)
 		}
-		clean := filepath.Clean(hdr.Name)
+		// Normalize the entry name to slash form BEFORE any validation.
+		// Tar entry names use forward slashes, and a backslash inside an
+		// entry name must not smuggle a platform separator past the checks
+		// below: filepath.Clean rewrites forward slashes to backslashes on
+		// Windows, which previously bypassed the slash-form prompts/custom
+		// comparison there. path.Clean is host-independent, so the refusal
+		// set below is identical on every host.
+		slashName := strings.ReplaceAll(hdr.Name, "\\", "/")
+		clean := path.Clean(slashName)
 		if clean == "." {
 			continue
 		}
-		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		// Refuse absolute paths in every host form (POSIX root, Windows
+		// drive letter or drive-relative) and any traversal, all computed on
+		// the slash form.
+		if path.IsAbs(clean) || strings.HasPrefix(clean, "..") || (len(clean) >= 2 && clean[1] == ':') {
 			return fmt.Errorf("tar: unsafe path %q", hdr.Name)
 		}
 		// The worker release contract refuses prompts/custom/ content in
@@ -422,10 +434,11 @@ func extractTarGz(data []byte, dest string) error {
 		if clean == "prompts/custom" || strings.HasPrefix(clean, "prompts/custom/") {
 			return fmt.Errorf("tar: archive contains %q; prompts/custom/ overlays are deployment-local and must never ship inside a release archive", hdr.Name)
 		}
-		target := filepath.Join(dest, clean)
+		// Convert to the host separator only now, after validation.
+		target := filepath.Join(dest, filepath.FromSlash(clean))
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			//nolint:gosec // G703: clean was validated against path traversal above (absolute, ..-escaping and prompts/custom entry names are refused before the join)
+			//nolint:gosec // G703: clean was validated on its slash-normalized form above (absolute, drive-letter, ..-escaping and prompts/custom entry names are refused before the join)
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return err
 			}
@@ -437,7 +450,7 @@ func extractTarGz(data []byte, dest string) error {
 			if total > maxArchiveBytes {
 				return fmt.Errorf("tar: archive expands beyond %d bytes", maxArchiveBytes)
 			}
-			//nolint:gosec // G703: clean was validated against path traversal above (absolute, ..-escaping and prompts/custom entry names are refused before the join)
+			//nolint:gosec // G703: clean was validated on its slash-normalized form above (absolute, drive-letter, ..-escaping and prompts/custom entry names are refused before the join)
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}

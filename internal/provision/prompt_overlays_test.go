@@ -16,6 +16,7 @@ import (
 
 	"github.com/mistral-review/cli/internal/prompts"
 	"github.com/mistral-review/cli/internal/release"
+	"github.com/mistral-review/cli/internal/securefs"
 )
 
 // promptTestManifest is the strict version-1 prompt manifest used by the
@@ -92,11 +93,13 @@ func newPromptUpdateHarness(t *testing.T, manifestV011 string) *harness {
 }
 
 // recordActiveOverlay simulates a previously confirmed active override in
-// the prompt store (as `prompts apply` would have recorded it).
+// the prompt store (as `prompts apply` would have recorded it). The store
+// directory is created through securefs.PrepareDir when absent so it carries
+// a protected user-only DACL on Windows.
 func recordActiveOverlay(t *testing.T, h *harness, mode, content, baseVersion, baseDefault string) {
 	t.Helper()
-	if err := os.MkdirAll(h.store.Dir(), 0o700); err != nil {
-		t.Fatal(err)
+	if err := securefs.PrepareDir(h.store.Dir()); err != nil {
+		t.Fatalf("prepare store dir: %v", err)
 	}
 	ps := prompts.NewStore(h.store)
 	if err := ps.WriteActive(mode, []byte(content)); err != nil {
@@ -124,8 +127,8 @@ func recordActiveOverlay(t *testing.T, h *harness, mode, content, baseVersion, b
 // recordDraft simulates an existing user draft with its metadata.
 func recordDraft(t *testing.T, h *harness, mode, content, baseVersion, baseDefault string) {
 	t.Helper()
-	if err := os.MkdirAll(h.store.Dir(), 0o700); err != nil {
-		t.Fatal(err)
+	if err := securefs.PrepareDir(h.store.Dir()); err != nil {
+		t.Fatalf("prepare store dir: %v", err)
 	}
 	ps := prompts.NewStore(h.store)
 	if err := ps.WriteNewDraft(mode, []byte(content)); err != nil {
