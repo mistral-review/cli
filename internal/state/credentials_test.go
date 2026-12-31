@@ -296,16 +296,6 @@ func TestMigrationRefusesOverwrite(t *testing.T) {
 	}
 }
 
-// TestMigrationRoundTripVerification is superseded by
-// TestMigrationReadBackCorruptionDetected, which genuinely exercises the
-// write phase (nonzero Set calls) and corrupts data on read-back AFTER
-// writing. The old version set GetHook before migration, which fired on the
-// pre-check Get and never reached the write/read-back phase (0 Set calls).
-// Kept as a compile-time reference; the real test is below.
-func TestMigrationRoundTripVerification(t *testing.T) {
-	t.Skip("superseded by TestMigrationReadBackCorruptionDetected which performs nonzero Set calls and corrupts on read-back after writing")
-}
-
 func TestDeleteCredentialsRecoveryCorruptedFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "home")
 	store := NewStore(dir)

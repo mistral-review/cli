@@ -10,7 +10,8 @@ import (
 
 // KeyringStore is the native OS credential vault backend, implemented over
 // zalando/go-keyring. It uses:
-//   - macOS Keychain (via the system Security framework)
+//   - macOS Keychain (go-keyring invokes /usr/bin/security as a subprocess,
+//     passing the secret via stdin — never as a command-line argument)
 //   - Windows Credential Manager (via WinCred / DPAPI)
 //   - Linux Secret Service (via D-Bus; GNOME Keyring, KWallet compatible)
 //

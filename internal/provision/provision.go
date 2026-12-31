@@ -1290,6 +1290,15 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	}
 	if e.deps.Credentials != nil {
 		if err := e.deps.Credentials.SaveCredentials(newCreds); err != nil {
+			// SaveCredentials persizes the installation ID, intended backend,
+			// and state directory in state.json BEFORE the first vault write.
+			// Reload the engine state so a later e.save() (on resume or error
+			// handling) does not overwrite that durable metadata with the
+			// stale in-memory copy — otherwise orphaned vault entries would
+			// lose their only record.
+			if fresh, loadErr := e.deps.Store.Load(); loadErr == nil {
+				e.st = fresh
+			}
 			return fmt.Errorf("github_app: persist credentials to vault backend %q: %w", e.deps.Credentials.BackendName(), err)
 		}
 		// SaveCredentials persisted credential metadata (backend name,

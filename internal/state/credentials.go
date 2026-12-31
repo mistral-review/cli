@@ -82,9 +82,13 @@ func (c *CredentialStore) BackendName() string { return c.vault.BackendName() }
 // VaultAvailable reports whether the configured backend is usable right now.
 func (c *CredentialStore) VaultAvailable() error { return c.vault.Available() }
 
-// EnsureInstallationIDPersisted persists the installation ID and canonical
-// state directory in state.json if not already recorded. Called before any
-// credential write so the identity is durable.
+// EnsureInstallationIDPersisted persists the installation ID, intended
+// backend name, and canonical state directory in state.json if not already
+// recorded. Called before any credential write so the identity AND the
+// intended backend are durable even if every subsequent vault operation
+// fails. Without the backend recorded up front, a failed setup leaves
+// secrets in the vault with no record of where they live, and uninstall
+// would skip the vault entirely.
 func (c *CredentialStore) EnsureInstallationIDPersisted() error {
 	st, err := c.stateStore.LoadOrNew()
 	if err != nil {
@@ -98,16 +102,127 @@ func (c *CredentialStore) EnsureInstallationIDPersisted() error {
 		st.Config[ConfigKeyCredentialsInstallationID] = c.installationID
 		changed = true
 	}
-	abs, err := filepath.Abs(c.stateStore.Dir())
-	if err == nil {
-		abs = filepath.Clean(abs)
-		if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != abs {
-			st.Config[ConfigKeyCredentialsStateDir] = abs
+	// Record the intended backend BEFORE any secret write. On failure the
+	// backend name stays recorded so uninstall knows where to look for
+	// orphaned entries.
+	if backend := c.vault.BackendName(); backend != "" {
+		if existing, _ := st.Config[ConfigKeyCredentialsBackend].(string); existing != backend {
+			st.Config[ConfigKeyCredentialsBackend] = backend
 			changed = true
 		}
 	}
+	// Record the canonical (symlink-resolved) state directory so aliases
+	// of the same physical directory compare equal on future checks.
+	abs := resolvedDir(c.stateStore.Dir())
+	if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != abs {
+		st.Config[ConfigKeyCredentialsStateDir] = abs
+		changed = true
+	}
 	if changed {
 		return c.stateStore.Save(st)
+	}
+	return nil
+}
+
+// resolvedDir returns the canonical form of a directory path, resolving
+// symlinks so that aliases of the same physical directory compare equal.
+// Falls back to Abs+Clean when EvalSymlinks fails (e.g. the path does not
+// exist yet).
+func resolvedDir(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
+			return filepath.Clean(abs)
+		}
+		return filepath.Clean(resolved)
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(path)
+}
+
+// pathsReferToSameDir reports whether two directory paths refer to the same
+// physical directory. It first compares resolved (symlink-evaluated) paths,
+// then falls back to os.SameFile on the directory file handles for cases
+// where symlink resolution is inconclusive (e.g. bind mounts).
+func pathsReferToSameDir(a, b string) bool {
+	ra, rb := resolvedDir(a), resolvedDir(b)
+	if ra == rb {
+		return true
+	}
+	// Fallback: compare file identity. This catches bind mounts and other
+	// cases where EvalSymlinks produces different paths for the same inode.
+	fa, errA := os.Stat(a)
+	fb, errB := os.Stat(b)
+	if errA == nil && errB == nil {
+		return os.SameFile(fa, fb)
+	}
+	return false
+}
+
+// StateDirectoryMismatchError is returned when the recorded canonical state
+// directory does not match the current one. It carries enough information
+// for the caller to offer an explicit adoption path.
+type StateDirectoryMismatchError struct {
+	RecordedDir string
+	CurrentDir  string
+}
+
+func (e *StateDirectoryMismatchError) Error() string {
+	return fmt.Sprintf("state directory mismatch: recorded %q, current %q", e.RecordedDir, e.CurrentDir)
+}
+
+// CheckStateDirectoryMismatch compares the recorded canonical state
+// directory against the current one using resolved paths. Returns nil when
+// they refer to the same physical directory (including symlinked aliases),
+// a *StateDirectoryMismatchError on a real mismatch, or nil when no
+// directory was recorded (fresh installation).
+func (c *CredentialStore) CheckStateDirectoryMismatch() error {
+	st, err := c.stateStore.Load()
+	if err != nil {
+		return nil // no state yet — nothing to compare
+	}
+	recordedDir, ok := st.Config[ConfigKeyCredentialsStateDir].(string)
+	if !ok || recordedDir == "" {
+		return nil
+	}
+	currentDir := c.stateStore.Dir()
+	if pathsReferToSameDir(recordedDir, currentDir) {
+		return nil
+	}
+	return &StateDirectoryMismatchError{
+		RecordedDir: recordedDir,
+		CurrentDir:  resolvedDir(currentDir),
+	}
+}
+
+// AdoptStateDirectory updates the recorded canonical state directory to the
+// current one after explicit user confirmation. This is the recovery path
+// for a legitimately moved state directory: the user confirms the move, and
+// the recorded metadata is atomically updated. The installation ID is
+// preserved — only the directory path changes. Original vault entries are
+// NOT touched; they remain scoped to the same installation ID.
+//
+// The caller MUST have verified that the current directory is the
+// legitimate new location (e.g. via explicit user confirmation) before
+// calling this. Without confirmation, a copied state directory could be
+// used to hijack the original installation's identity.
+func (c *CredentialStore) AdoptStateDirectory() error {
+	st, err := c.stateStore.LoadOrNew()
+	if err != nil {
+		return fmt.Errorf("state: adopt: cannot load state: %w", err)
+	}
+	if st.Config == nil {
+		st.Config = map[string]any{}
+	}
+	// Verify the installation ID matches — adoption must not change
+	// identity, only location.
+	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
+		return fmt.Errorf("state: adopt: refuse to adopt state directory: installation ID mismatch (%q vs %q); the state directory may have been copied from a different installation", recordedID, c.installationID)
+	}
+	st.Config[ConfigKeyCredentialsStateDir] = resolvedDir(c.stateStore.Dir())
+	if err := c.stateStore.Save(st); err != nil {
+		return fmt.Errorf("state: adopt: cannot persist updated state directory: %w", err)
 	}
 	return nil
 }
@@ -132,17 +247,15 @@ func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 		return nil, fmt.Errorf("state: installation ID mismatch: state.json records %q but the active installation ID is %q; the state directory may have been copied or moved — restore the original state or re-run setup", recordedID, c.installationID)
 	}
 	// Verify the recorded canonical state directory matches the current one.
-	// This catches copied state directories: copying state.json to another
-	// directory copies the installation ID too, but the recorded state dir
-	// won't match the current path.
-	if recordedDir, ok := st.Config[ConfigKeyCredentialsStateDir].(string); ok && recordedDir != "" {
-		currentDir, err := filepath.Abs(c.stateStore.Dir())
-		if err == nil {
-			currentDir = filepath.Clean(currentDir)
-			if recordedDir != currentDir {
-				return nil, fmt.Errorf("state: state directory mismatch: state.json was recorded for %q but the current directory is %q; the state directory may have been copied or moved — restore the original --home path or re-run setup", recordedDir, currentDir)
-			}
+	// Uses resolved paths (EvalSymlinks + os.SameFile) so symlinked aliases
+	// of the same physical directory are accepted, while genuinely copied
+	// or moved directories are refused.
+	if mismatchErr := c.CheckStateDirectoryMismatch(); mismatchErr != nil {
+		var mismatch *StateDirectoryMismatchError
+		if errors.As(mismatchErr, &mismatch) {
+			return nil, fmt.Errorf("state: state directory mismatch: state.json was recorded for %q but the current directory resolves to %q; the state directory may have been copied or moved — restore the original --home path, or explicitly confirm the move to adopt the new location", mismatch.RecordedDir, mismatch.CurrentDir)
 		}
+		return nil, mismatchErr
 	}
 	creds := &Credentials{
 		GitHubAppID:   st.Resources.GitHubAppID,
@@ -264,7 +377,9 @@ func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverw
 		}
 	}
 
-	// Persist the installation ID before writing secrets.
+	// Persist the installation ID, intended backend, and canonical state
+	// directory BEFORE writing any secret. This metadata must survive every
+	// failure path so uninstall can always locate orphaned entries.
 	if err := c.EnsureInstallationIDPersisted(); err != nil {
 		return fmt.Errorf("state: persist installation ID before credential write: %w", err)
 	}
@@ -274,40 +389,78 @@ func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverw
 		vault.FieldClientSecret:  creds.ClientSecret,
 		vault.FieldWebhookSecret: creds.WebhookSecret,
 	}
-	// Track which fields were successfully written so we can roll back on
-	// partial failure. Without rollback, a failure on the second Set would
-	// orphan the first field's secret in the vault.
-	var written []string
-	for _, field := range vault.Fields {
-		if err := c.vault.Set(field, values[field]); err != nil {
-			// Roll back already-written fields on a best-effort basis.
-			var rollErrs []string
-			for _, wf := range written {
-				if rbErr := c.vault.Delete(wf); rbErr != nil {
-					rollErrs = append(rollErrs, fmt.Sprintf("%s: %v", wf, rbErr))
-				}
+
+	// rollbackAttempts deletes every field that was ATTEMPTED (not just
+	// successfully written). A Set that stored the value but returned an
+	// error still leaves the entry in the vault, so the failing field must
+	// be rolled back too. Returns the list of fields that could NOT be
+	// rolled back.
+	rollbackAttempts := func(attempted []string) []string {
+		var failed []string
+		for _, field := range attempted {
+			if err := c.vault.Delete(field); err != nil && !errors.Is(err, vault.ErrNotFound) {
+				failed = append(failed, fmt.Sprintf("%s: %v", field, err))
 			}
-			if len(rollErrs) > 0 {
-				return fmt.Errorf("state: save credential %s to vault backend %q: %w — ROLLBACK ALSO FAILED for %v; vault may contain orphaned entries for installation %s; run `mistral-review uninstall` to clean up or delete entries manually", field, c.vault.BackendName(), err, rollErrs, c.installationID)
-			}
-			return fmt.Errorf("state: save credential %s to vault backend %q: %w (rolled back %d already-written field(s))", field, c.vault.BackendName(), err, len(written))
 		}
-		written = append(written, field)
+		return failed
+	}
+
+	// incompleteError builds the explicit incomplete-recovery error used
+	// when rollback itself fails. The durable metadata (installation ID,
+	// backend, state dir) was already persisted before the first write, so
+	// the user can always locate and clean up orphaned entries manually.
+	incompleteError := func(cause error, attempted []string, rollFailed []string) error {
+		return fmt.Errorf("state: save credentials to vault backend %q: %w — INCOMPLETE RECOVERY: rollback failed for %v. "+
+			"Orphaned entries may remain under installation %s in backend %q. "+
+			"The installation ID and backend are recorded in state.json. "+
+			"To clean up: run `mistral-review uninstall` (it will attempt scoped deletion), or manually delete the entries "+
+			"for installation %s from the %s backend before retrying setup",
+			c.vault.BackendName(), cause, rollFailed, c.installationID, c.vault.BackendName(), c.installationID, c.vault.BackendName())
+	}
+
+	// Track every field we attempt to write, in order.
+	var attempted []string
+	for _, field := range vault.Fields {
+		attempted = append(attempted, field)
+		if err := c.vault.Set(field, values[field]); err != nil {
+			// Roll back EVERY attempted field, including the one whose Set
+			// just failed — it may have stored the value before returning
+			// the error.
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return incompleteError(err, attempted, rollFailed)
+			}
+			return fmt.Errorf("state: save credential %s to vault backend %q: %w (rolled back %d attempted field(s); no entries remain)", field, c.vault.BackendName(), err, len(attempted))
+		}
 	}
 	// Read back and verify the round trip before persisting metadata.
+	// On ANY read-back failure, roll back ALL fields — a partial write is
+	// worse than no write because it leaves orphaned secrets.
 	for _, field := range vault.Fields {
 		got, err := c.vault.Get(field)
 		if err != nil {
-			return fmt.Errorf("state: verify credential %s round trip on backend %q: %w", field, c.vault.BackendName(), err)
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return incompleteError(fmt.Errorf("verify credential %s round trip: %w", field, err), attempted, rollFailed)
+			}
+			return fmt.Errorf("state: verify credential %s round trip on backend %q: %w (rolled back all %d field(s); no entries remain)", field, c.vault.BackendName(), err, len(attempted))
 		}
 		if got != values[field] {
-			return fmt.Errorf("%w: credential %s round trip mismatch on backend %q: written %d bytes, read back %d bytes", vault.ErrCorrupted, field, c.vault.BackendName(), len(values[field]), len(got))
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return incompleteError(fmt.Errorf("%w: credential %s round trip mismatch", vault.ErrCorrupted, field), attempted, rollFailed)
+			}
+			return fmt.Errorf("%w: credential %s round trip mismatch on backend %q: written %d bytes, read back %d bytes (rolled back all %d field(s); no entries remain)", vault.ErrCorrupted, field, c.vault.BackendName(), len(values[field]), len(got), len(attempted))
 		}
 	}
 	// Persist non-secret metadata.
 	st, err := c.stateStore.LoadOrNew()
 	if err != nil {
-		return fmt.Errorf("state: load state for credential metadata: %w", err)
+		rollFailed := rollbackAttempts(attempted)
+		if len(rollFailed) > 0 {
+			return incompleteError(fmt.Errorf("load state for credential metadata: %w", err), attempted, rollFailed)
+		}
+		return fmt.Errorf("state: load state for credential metadata: %w (rolled back all %d field(s); no entries remain)", err, len(attempted))
 	}
 	if st.Config == nil {
 		st.Config = map[string]any{}
@@ -319,7 +472,14 @@ func (c *CredentialStore) saveCredentialsInternal(creds *Credentials, allowOverw
 	st.Resources.GitHubAppID = creds.GitHubAppID
 	st.Resources.GitHubAppSlug = creds.GitHubAppSlug
 	if err := c.stateStore.Save(st); err != nil {
-		return fmt.Errorf("state: persist credential metadata (secrets are already in the vault): %w", err)
+		// Secrets are verified in the vault but metadata could not be
+		// persisted. Roll back the secrets to avoid orphaning them without
+		// metadata.
+		rollFailed := rollbackAttempts(attempted)
+		if len(rollFailed) > 0 {
+			return incompleteError(fmt.Errorf("persist credential metadata: %w", err), attempted, rollFailed)
+		}
+		return fmt.Errorf("state: persist credential metadata: %w (rolled back all %d vault field(s); no entries remain)", err, len(attempted))
 	}
 	return nil
 }
@@ -408,17 +568,15 @@ func (c *CredentialStore) DeleteCredentials() error {
 	if recordedID, ok := st.Config[ConfigKeyCredentialsInstallationID].(string); ok && recordedID != "" && recordedID != c.installationID {
 		return fmt.Errorf("state: refuse to delete credentials: state.json records installation ID %q but the active ID is %q; the state directory may have been copied or moved — refusing to delete entries that may be orphaned", recordedID, c.installationID)
 	}
-	// Also verify the recorded canonical state directory matches. This
-	// catches copied state directories where the installation ID was copied
-	// along with state.json but the directory path differs.
-	if recordedDir, ok := st.Config[ConfigKeyCredentialsStateDir].(string); ok && recordedDir != "" {
-		currentDir, err := filepath.Abs(c.stateStore.Dir())
-		if err == nil {
-			currentDir = filepath.Clean(currentDir)
-			if recordedDir != currentDir {
-				return fmt.Errorf("state: refuse to delete credentials: state.json was recorded for directory %q but the current directory is %q; the state directory may have been copied — refusing to delete entries that belong to the original installation", recordedDir, currentDir)
-			}
+	// Also verify the recorded canonical state directory matches. Uses
+	// resolved paths so symlinked aliases of the same physical directory
+	// are accepted, while genuinely copied directories are refused.
+	if mismatchErr := c.CheckStateDirectoryMismatch(); mismatchErr != nil {
+		var mismatch *StateDirectoryMismatchError
+		if errors.As(mismatchErr, &mismatch) {
+			return fmt.Errorf("state: refuse to delete credentials: state.json was recorded for directory %q but the current directory resolves to %q; the state directory may have been copied — refusing to delete entries that belong to the original installation. If this is a legitimate move, confirm it explicitly before uninstalling", mismatch.RecordedDir, mismatch.CurrentDir)
 		}
+		return mismatchErr
 	}
 
 	var errs []string
@@ -547,33 +705,67 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 		}
 	}
 
-	// Persist installation ID before writing secrets.
+	// Persist installation ID, intended backend, and state directory before
+	// writing secrets. This metadata survives every failure path.
 	if err := c.EnsureInstallationIDPersisted(); err != nil {
 		return false, fmt.Errorf("state: migrate: cannot persist installation ID (legacy file preserved): %w", err)
 	}
 
-	// Step 2: write every secret to the vault.
+	// rollbackAttempts deletes every attempted field. Shared logic with
+	// saveCredentialsInternal: a Set that stored then returned an error
+	// still leaves the entry, so the failing field is rolled back too.
+	rollbackAttempts := func(attempted []string) []string {
+		var failed []string
+		for _, field := range attempted {
+			if err := c.vault.Delete(field); err != nil && !errors.Is(err, vault.ErrNotFound) {
+				failed = append(failed, fmt.Sprintf("%s: %v", field, err))
+			}
+		}
+		return failed
+	}
+
+	// Step 2: write every secret to the vault. On ANY failure, roll back
+	// every attempted field so no orphaned entries remain.
+	var attempted []string
 	for _, field := range vault.Fields {
+		attempted = append(attempted, field)
 		if err := c.vault.Set(field, values[field]); err != nil {
-			return false, fmt.Errorf("state: migrate: vault write of %s failed on backend %q (legacy file preserved, migration resumable): %w", field, c.vault.BackendName(), err)
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return false, fmt.Errorf("state: migrate: vault write of %s failed on backend %q: %w — INCOMPLETE RECOVERY: rollback failed for %v; orphaned entries may remain under installation %s (recorded in state.json); legacy file preserved", field, c.vault.BackendName(), err, rollFailed, c.installationID)
+			}
+			return false, fmt.Errorf("state: migrate: vault write of %s failed on backend %q: %w (rolled back %d attempted field(s); legacy file preserved, migration resumable)", field, c.vault.BackendName(), err, len(attempted))
 		}
 	}
 
-	// Step 3: read back and verify the round trip.
+	// Step 3: read back and verify the round trip. On failure, roll back
+	// ALL fields.
 	for _, field := range vault.Fields {
 		got, err := c.vault.Get(field)
 		if err != nil {
-			return false, fmt.Errorf("state: migrate: vault read-back of %s failed on backend %q (legacy file preserved, migration resumable): %w", field, c.vault.BackendName(), err)
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return false, fmt.Errorf("state: migrate: vault read-back of %s failed on backend %q: %w — INCOMPLETE RECOVERY: rollback failed for %v; legacy file preserved", field, c.vault.BackendName(), err, rollFailed)
+			}
+			return false, fmt.Errorf("state: migrate: vault read-back of %s failed on backend %q: %w (rolled back all %d field(s); legacy file preserved, migration resumable)", field, c.vault.BackendName(), err, len(attempted))
 		}
 		if got != values[field] {
-			return false, fmt.Errorf("%w: state: migrate: vault round trip mismatch for %s on backend %q (legacy file preserved)", vault.ErrCorrupted, field, c.vault.BackendName())
+			rollFailed := rollbackAttempts(attempted)
+			if len(rollFailed) > 0 {
+				return false, fmt.Errorf("%w: state: migrate: vault round trip mismatch for %s on backend %q — INCOMPLETE RECOVERY: rollback failed for %v; legacy file preserved", vault.ErrCorrupted, field, c.vault.BackendName(), rollFailed)
+			}
+			return false, fmt.Errorf("%w: state: migrate: vault round trip mismatch for %s on backend %q (rolled back all %d field(s); legacy file preserved)", vault.ErrCorrupted, field, c.vault.BackendName(), len(attempted))
 		}
 	}
 
 	// Step 4: persist the non-secret metadata.
 	st, err = c.stateStore.LoadOrNew()
 	if err != nil {
-		return false, fmt.Errorf("state: migrate: cannot load state for metadata (legacy file preserved, secrets already in vault): %w", err)
+		rollFailed := rollbackAttempts(attempted)
+		if len(rollFailed) > 0 {
+			return false, fmt.Errorf("state: migrate: cannot load state for metadata: %w — INCOMPLETE RECOVERY: rollback failed for %v; legacy file preserved", err, rollFailed)
+		}
+		return false, fmt.Errorf("state: migrate: cannot load state for metadata: %w (rolled back all %d vault field(s); legacy file preserved)", err, len(attempted))
 	}
 	if st.Config == nil {
 		st.Config = map[string]any{}
@@ -586,7 +778,11 @@ func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
 	st.Resources.GitHubAppID = legacy.GitHubAppID
 	st.Resources.GitHubAppSlug = legacy.GitHubAppSlug
 	if err := c.stateStore.Save(st); err != nil {
-		return false, fmt.Errorf("state: migrate: cannot persist metadata (legacy file preserved, secrets already verified in vault): %w", err)
+		rollFailed := rollbackAttempts(attempted)
+		if len(rollFailed) > 0 {
+			return false, fmt.Errorf("state: migrate: cannot persist metadata: %w — INCOMPLETE RECOVERY: rollback failed for %v; legacy file preserved", err, rollFailed)
+		}
+		return false, fmt.Errorf("state: migrate: cannot persist metadata: %w (rolled back all %d vault field(s); legacy file preserved)", err, len(attempted))
 	}
 
 	// Step 5: only now remove the legacy file.

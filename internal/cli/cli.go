@@ -348,15 +348,38 @@ func (c *commonFlags) credentialStoreReadOnly() (*state.CredentialStore, error) 
 		name = r
 		recorded = true
 	}
-	// Headless legacy recovery: when no backend was ever recorded and no
-	// vault file exists, there are no vault entries to read or delete.
-	// Return nil so uninstall can proceed with local-state wipe (which
-	// removes any legacy credentials.json) without requiring a native
-	// vault probe that would fail on a headless machine.
+	// Headless legacy recovery: when no backend was ever recorded, no
+	// installation ID exists, and no vault file exists, there are no vault
+	// entries to read or delete. Return nil so uninstall can proceed with
+	// local-state wipe (which removes any legacy credentials.json) without
+	// requiring a native vault probe that would fail on a headless machine.
+	//
+	// IMPORTANT: if an installation ID IS recorded (even without a backend
+	// name), we must NOT return nil — a failed setup may have left orphaned
+	// vault entries under that installation ID, and uninstall must attempt
+	// to clean them up rather than silently wiping state.
 	if !recorded && (name == "auto" || name == "") {
+		hasInstallationID := false
+		if id, ok := st.Config[state.ConfigKeyCredentialsInstallationID].(string); ok && id != "" {
+			hasInstallationID = true
+		}
 		vaultPath := filepath.Join(store.Dir(), state.VaultFile)
-		if _, statErr := os.Stat(vaultPath); os.IsNotExist(statErr) {
+		_, statErr := os.Stat(vaultPath)
+		vaultFileExists := statErr == nil
+		if !hasInstallationID && !vaultFileExists {
 			return nil, nil
+		}
+		// Installation ID or vault file exists but no backend recorded.
+		// Default to the file backend for cleanup: the vault file lives in
+		// the state directory, so a file backend can always reach it. For
+		// native backends the entries would have been written under the
+		// recorded installation ID; the file backend is the safe default
+		// because it can at least remove the local vault file.
+		if !vaultFileExists && hasInstallationID {
+			// No local vault file but an installation ID is recorded —
+			// entries may exist in a native backend. Create a keyring store
+			// so uninstall attempts scoped deletion there.
+			name = "auto"
 		}
 	}
 	backend := newVaultBackendReadOnly(name, store.Dir())

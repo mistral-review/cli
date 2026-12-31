@@ -2,6 +2,7 @@ package vault
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	keyring "github.com/zalando/go-keyring"
@@ -106,4 +107,95 @@ func TestKeyringStoreAvailableWithMockError(t *testing.T) {
 		t.Errorf("Available should wrap ErrLocked for exit status 36, got %v", err)
 	}
 	keyring.MockInit() // reset
+}
+
+func TestKeyringStoreSetOversizeReturnsTooLarge(t *testing.T) {
+	// MockInitWithError with ErrSetDataTooBig simulates the native vault
+	// rejecting an oversized value.
+	keyring.MockInitWithError(keyring.ErrSetDataTooBig)
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	err := ks.Set("test-key", "oversized-value")
+	if err == nil {
+		t.Fatal("expected Set to fail with oversized value")
+	}
+	if !errors.Is(err, ErrTooLarge) {
+		t.Errorf("expected ErrTooLarge, got: %v", err)
+	}
+	if errors.Is(err, ErrPermissionDenied) {
+		t.Error("oversize must NOT be classified as permission denied")
+	}
+	// The error must mention the size limit and the file alternative.
+	errMsg := err.Error()
+	if !strings.Contains(errMsg, "2560") && !strings.Contains(errMsg, "size limit") {
+		t.Errorf("error should mention size limit, got: %s", errMsg)
+	}
+}
+
+func TestKeyringStoreSetLockedError(t *testing.T) {
+	keyring.MockInitWithError(errors.New("exit status 36"))
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	err := ks.Set("test-key", "test-value")
+	if err == nil {
+		t.Fatal("expected Set to fail when keychain is locked")
+	}
+	if !errors.Is(err, ErrLocked) {
+		t.Errorf("expected ErrLocked for exit status 36, got: %v", err)
+	}
+}
+
+func TestKeyringStoreSetPermissionDenied(t *testing.T) {
+	keyring.MockInitWithError(errors.New("Access is denied."))
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	err := ks.Set("test-key", "test-value")
+	if err == nil {
+		t.Fatal("expected Set to fail with access denied")
+	}
+	if !errors.Is(err, ErrPermissionDenied) {
+		t.Errorf("expected ErrPermissionDenied for 'Access is denied.', got: %v", err)
+	}
+}
+
+func TestKeyringStoreSetUnavailable(t *testing.T) {
+	keyring.MockInitWithError(errors.New("org.freedesktop.DBus.Error.ServiceUnknown: no session bus"))
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	err := ks.Set("test-key", "test-value")
+	if err == nil {
+		t.Fatal("expected Set to fail when D-Bus is unavailable")
+	}
+	if !errors.Is(err, ErrUnavailable) {
+		t.Errorf("expected ErrUnavailable for D-Bus error, got: %v", err)
+	}
+}
+
+func TestKeyringStoreDeleteNotFoundIsNil(t *testing.T) {
+	keyring.MockInit()
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	// Deleting a non-existent key must not be an error.
+	if err := ks.Delete("nonexistent-key"); err != nil {
+		t.Errorf("Delete of absent key should return nil, got: %v", err)
+	}
+}
+
+func TestKeyringStoreDeleteLockedError(t *testing.T) {
+	keyring.MockInitWithError(errors.New("exit status 36"))
+	defer keyring.MockInit()
+
+	ks := NewKeyringStore()
+	err := ks.Delete("test-key")
+	if err == nil {
+		t.Fatal("expected Delete to fail when keychain is locked")
+	}
+	if !errors.Is(err, ErrLocked) {
+		t.Errorf("expected ErrLocked, got: %v", err)
+	}
 }
