@@ -223,6 +223,53 @@ func TestSyncWriterSerializesConcurrentWrites(t *testing.T) {
 	}
 }
 
+// TestSyncWriterFdConcurrentWithFileClose is the regression test for the
+// CI data race: bubbletea's checkResize goroutines can call Fd after a form
+// returns, concurrently with the caller closing the underlying *os.File.
+// os.File.Close writes the internal descriptor field and os.File.Fd reads it
+// without synchronization, so Fd must return the constructor snapshot and
+// never dereference the file. Running under -race, any regression that
+// reintroduces a post-construction f.Fd() call fails here.
+func TestSyncWriterFdConcurrentWithFileClose(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := newSyncWriter(f)
+	want := f.Fd()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if got := sw.Fd(); got != want {
+						t.Errorf("Fd = %d, want snapshot %d", got, want)
+						return
+					}
+				}
+			}
+		}()
+	}
+	// Close the underlying file while the Fd goroutines are running: this
+	// is the exact interleaving that raced before the snapshot fix.
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+	// The snapshot remains stable even after the file is closed.
+	if got := sw.Fd(); got != want {
+		t.Errorf("Fd after Close = %d, want snapshot %d", got, want)
+	}
+}
+
 func TestSelectPlain(t *testing.T) {
 	var out bytes.Buffer
 	// "2" picks the second option; then empty line keeps the default;
