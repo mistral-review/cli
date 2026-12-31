@@ -30,7 +30,7 @@ func AtomicRename(source, target string) error {
 		// Fall back to os.Rename for error consistency; it may succeed if
 		// the file was closed between the MoveFileEx attempt and now.
 		if renameErr := os.Rename(source, target); renameErr != nil {
-			return fmt.Errorf("securefs: rename: MoveFileEx: %v; os.Rename: %w", err, renameErr)
+			return fmt.Errorf("securefs: rename: MoveFileEx: %w; os.Rename: %w", err, renameErr)
 		}
 	}
 	return nil
