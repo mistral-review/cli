@@ -113,13 +113,22 @@ func (c *CredentialStore) EnsureInstallationIDPersisted() error {
 	}
 	// Record the canonical (symlink-resolved) state directory so aliases
 	// of the same physical directory compare equal on future checks.
-	// NOTE: This function does NOT refuse on mismatch — the P0 protection
-	// against copied-directory takeover is in MigrateLegacyCredentials
-	// (which checks CheckStateDirectoryMismatch BEFORE calling this function)
-	// and in LoadCredentials/DeleteCredentials (which check before access).
-	// Refusing here would break legitimate path canonicalization (e.g.
-	// Windows 8.3 short names resolved by EvalSymlinks).
+	// P0: NEVER silently overwrite a DIFFERENT recorded directory — that
+	// would let a copied state directory rebind to the copy and orphan the
+	// original's vault entries. Legitimate aliases (symlinks, Windows 8.3
+	// short names) are canonicalized via pathsReferToSameDir which uses
+	// resolved paths and os.SameFile (file identity, not path strings).
+	// Legitimate moves go only through the explicit --adopt-state-dir path.
 	abs := resolvedDir(c.stateStore.Dir())
+	if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != "" && existing != abs {
+		// A different directory string is recorded. Check if it refers to
+		// the same physical directory (handles symlinks, 8.3 short names,
+		// bind mounts via os.SameFile file identity comparison).
+		if !pathsReferToSameDir(existing, abs) {
+			return fmt.Errorf("state: refuse to persist installation ID: state.json records state directory %q but the current directory resolves to %q — these are different physical directories; refusing to rebind a copied or moved state directory. If this is a legitimate move, rerun with --adopt-state-dir", existing, abs)
+		}
+		// Same physical directory — canonicalize to the resolved form.
+	}
 	if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != abs {
 		st.Config[ConfigKeyCredentialsStateDir] = abs
 		changed = true

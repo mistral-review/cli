@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mistral-review/cli/internal/securefs"
 )
 
 const (
@@ -454,7 +456,7 @@ func (s *Store) writeJSON(name string, v any) error {
 	if err := secureFile(tmpName); err != nil {
 		return fmt.Errorf("state: secure temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, filepath.Join(s.dir, name)); err != nil {
+	if err := securefs.AtomicRename(tmpName, filepath.Join(s.dir, name)); err != nil {
 		return fmt.Errorf("state: rename into %s: %w", name, err)
 	}
 	return nil

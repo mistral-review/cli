@@ -180,7 +180,7 @@ func (f *FileStore) saveUnlocked(entries map[string]string) error {
 	if err := securefs.SecureFile(tmpName); err != nil {
 		return fmt.Errorf("vault: file backend: secure temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, f.path); err != nil {
+	if err := securefs.AtomicRename(tmpName, f.path); err != nil {
 		return fmt.Errorf("vault: file backend: rename into %s: %w", f.path, err)
 	}
 	return nil
