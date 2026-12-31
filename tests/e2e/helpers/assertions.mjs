@@ -363,23 +363,43 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
     throw new Error('legacy credentials.json must not exist after vault-backed setup');
   }
   const vaultPath = path.join(home, 'vault-credentials.json');
-  const vault = JSON.parse(fs.readFileSync(vaultPath, 'utf8'));
-  // Find values by key suffix (the installation ID is a random hex string).
-  const findBySuffix = (suffix) => {
-    const entry = Object.entries(vault).find(([k]) => k.endsWith(suffix));
-    if (!entry) throw new Error(`vault missing entry ending with ${suffix}; keys: ${Object.keys(vault).join(', ')}`);
-    return entry[1];
-  };
-  if (findBySuffix('/github-app-client-secret') !== FAKE.clientSecret ||
-      findBySuffix('/github-app-webhook-secret') !== FAKE.webhookSecret ||
-      findBySuffix('/github-app-pem') !== stack.pem) {
-    throw new Error('vault does not contain exactly the generated fake GitHub credentials');
+  const vaultRaw = fs.readFileSync(vaultPath, 'utf8');
+  const vault = JSON.parse(vaultRaw);
+  // Assert the EXACT expected key set: exactly 3 entries, all sharing one
+  // installation scope prefix, with the expected field suffixes. An extra
+  // copy of a secret under another key must not be hideable.
+  const vaultKeys = Object.keys(vault);
+  if (vaultKeys.length !== 3) {
+    throw new Error(`vault must have exactly 3 entries, got ${vaultKeys.length}: ${vaultKeys.join(', ')}`);
   }
-  // All keys must share the same installation scope prefix.
-  const prefixes = new Set(Object.keys(vault).map((k) => k.split('/').slice(0, 2).join('/')));
+  const prefixes = new Set(vaultKeys.map((k) => k.split('/').slice(0, 2).join('/')));
   if (prefixes.size !== 1) {
     throw new Error(`vault entries must share one installation scope, got: ${[...prefixes].join(', ')}`);
   }
+  const prefix = [...prefixes][0];
+  const expectedKeys = new Set([
+    `${prefix}/github-app-pem`,
+    `${prefix}/github-app-client-secret`,
+    `${prefix}/github-app-webhook-secret`,
+  ]);
+  for (const k of vaultKeys) {
+    if (!expectedKeys.has(k)) throw new Error(`unexpected vault key: ${k}`);
+  }
+  // Assert exact fake values for each expected key.
+  if (vault[`${prefix}/github-app-client-secret`] !== FAKE.clientSecret ||
+      vault[`${prefix}/github-app-webhook-secret`] !== FAKE.webhookSecret ||
+      vault[`${prefix}/github-app-pem`] !== stack.pem) {
+    throw new Error('vault does not contain exactly the generated fake GitHub credentials');
+  }
+  // Scan a SANITIZED representation of the vault for every OTHER sensitive
+  // value (especially FAKE.mistralKey, which must never be persisted). The
+  // three expected GitHub App secret values are replaced with a placeholder
+  // before scanning; any other sensitive value leaks are caught here.
+  const sanitizedVault = vaultRaw
+    .split(FAKE.clientSecret).join('[REDACTED-CLIENT-SECRET]')
+    .split(FAKE.webhookSecret).join('[REDACTED-WEBHOOK-SECRET]')
+    .split(stack.pem).join('[REDACTED-PEM]');
+  assertNoSensitiveText(sanitizedVault, stack, 'vault-credentials.json (sanitized)');
   if (stack.runtime.goos !== 'windows') {
     for (const [filename, mode] of [[vaultPath, 0o600], [statePath, 0o600], [home, 0o700]]) {
       const actual = fs.statSync(filename).mode & 0o777;
@@ -395,10 +415,11 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
     }
   }
   for (const filename of filesBelow(home)) {
-    // Skip the vault file — it must contain the fake secret values and is
-    // verified separately above. The legacy credentials.json path is NOT
-    // skipped: it must not exist (checked above), and if it somehow does,
-    // its contents must be scanned for sensitive text like every other file.
+    // The vault file is scanned above in sanitized form (expected secret
+    // values replaced, everything else checked). Skip the raw file here to
+    // avoid double-scanning; the sanitized scan is strictly stronger.
+    // The legacy credentials.json is NOT skipped: it must not exist (checked
+    // above), and if it somehow does, its contents are scanned raw.
     if (filename === vaultPath) continue;
     // The state file was checked above; this also covers downloaded and
     // extracted worker archives and any accidental additional persistence.
