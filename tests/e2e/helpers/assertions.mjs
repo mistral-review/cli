@@ -7,13 +7,6 @@ export function readState(home) {
   return JSON.parse(fs.readFileSync(path.join(home, 'state.json'), 'utf8'));
 }
 
-export function readCredentials(home) {
-  // Credentials live in vault-credentials.json (file backend), not the
-  // legacy credentials.json. The file backend stores installation-scoped
-  // keys mapping to secret values.
-  return JSON.parse(fs.readFileSync(path.join(home, 'vault-credentials.json'), 'utf8'));
-}
-
 export function assertFinalReport(output, finalText = '', stack) {
   const combined = `${output}\n${finalText}`;
   assertNoSensitiveText(combined, stack, 'final report');
@@ -78,8 +71,9 @@ export function deriveExpectedSecrets(stack, home) {
   if (typeof namespace !== 'string' || !/^[0-9a-f]{32}$/.test(namespace)) {
     throw new Error(`state.json config.workspaceSecretNamespace is missing or malformed (expected 32 lowercase hex): ${JSON.stringify(namespace)}`);
   }
-  const credentials = readCredentials(home);
-  const slug = credentials.githubAppSlug || resources.githubAppSlug;
+  // GitHub App slug is non-secret metadata in state.json resources, not in
+  // the vault file (which only stores secret values).
+  const slug = resources.githubAppSlug;
   // Exact mirror of desiredWorkspaceSecretsInNamespace: when no bot login is
   // recorded, BOTH bot login and keyword are derived from the app slug.
   let botLogin = resources.botLogin || '';
@@ -391,8 +385,20 @@ export function assertLocalSecurity(stack, home, output, browserHTML = []) {
       if (actual !== mode) throw new Error(`unexpected permissions on ${path.basename(filename)}: ${actual.toString(8)}`);
     }
   }
+  // Guard: ensure all path variables used in the scan are defined strings.
+  // An undefined path would cause a ReferenceError deep in the suite; fail
+  // fast here with a clear message instead.
+  for (const [name, value] of [['vaultPath', vaultPath], ['statePath', statePath], ['legacyPath', legacyPath], ['home', home]]) {
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new Error(`assertLocalSecurity: ${name} is undefined or empty — fix the helper before running the full suite`);
+    }
+  }
   for (const filename of filesBelow(home)) {
-    if (filename === credentialsPath) continue;
+    // Skip the vault file — it must contain the fake secret values and is
+    // verified separately above. The legacy credentials.json path is NOT
+    // skipped: it must not exist (checked above), and if it somehow does,
+    // its contents must be scanned for sensitive text like every other file.
+    if (filename === vaultPath) continue;
     // The state file was checked above; this also covers downloaded and
     // extracted worker archives and any accidental additional persistence.
     assertNoSensitiveText(fs.readFileSync(filename), stack, `persisted file ${path.relative(home, filename)}`);

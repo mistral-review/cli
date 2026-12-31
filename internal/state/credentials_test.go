@@ -318,16 +318,17 @@ func TestMigrationRoundTripVerification(t *testing.T) {
 func TestDeleteCredentialsRecoveryCorruptedFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "home")
 	store := NewStore(dir)
-	// Create the directory with proper permissions.
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// Do NOT pre-create the directory: the state package creates it with
+	// proper user-only permissions (0700 Unix, protected DACL Windows) on
+	// first Save. Pre-creating with os.MkdirAll would create inherited DACL
+	// on Windows, which securefs correctly refuses.
 	fs := vault.NewFileStore(filepath.Join(dir, VaultFile))
 	cs, err := NewCredentialStore(store, fs, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Save credentials first.
+	// Save credentials first — this creates the directory through the
+	// state package's prepareDir with proper platform-specific protection.
 	if err := cs.SaveCredentials(testCreds()); err != nil {
 		t.Fatal(err)
 	}
@@ -374,9 +375,8 @@ func TestDeleteCredentialsRecoveryNativeBackendRefused(t *testing.T) {
 func TestDeleteCredentialsRecoveryIdentityMismatch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "home")
 	store := NewStore(dir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// Do NOT pre-create: state package creates the directory with proper
+	// platform-specific protection on first Save.
 	fs := vault.NewFileStore(filepath.Join(dir, VaultFile))
 	cs, err := NewCredentialStore(store, fs, "")
 	if err != nil {
