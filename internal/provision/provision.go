@@ -77,6 +77,13 @@ type ManualStep struct {
 	ConfirmLabel string
 }
 
+// ErrManualReopen is returned by a UI's Manual implementation when the user
+// explicitly asks to re-open the step's link instead of confirming (terminal:
+// typing "o" + Enter). The engine re-opens the link and presents the step
+// again; the step is NOT marked done. UIs without a reopen gesture (the web
+// assistant) never return it.
+var ErrManualReopen = errors.New("manual step: user asked to reopen the link")
+
 // UI is the interaction surface of the engine. The embedded loopback web
 // assistant and the terminal fallback both implement it.
 type UI interface {
@@ -573,6 +580,35 @@ func (e *Engine) confirmRoutine(ctx context.Context, message string) (bool, erro
 		return rc.ConfirmRoutine(ctx, message)
 	}
 	return e.deps.UI.Confirm(ctx, message)
+}
+
+// openBrowser asks the assistant to open url in the user's browser. The
+// failure is logged, never fatal: with --no-browser no opener is registered
+// and Open is a no-op, so the copyable links in the manual step remain the
+// way in either way.
+func (e *Engine) openBrowser(url string) {
+	if err := e.deps.Browser.Open(url); err != nil {
+		e.log("could not open browser automatically: %v", err)
+	}
+}
+
+// manualWithReopen presents a manual step and re-opens its first link when
+// the UI reports an explicit reopen request (ErrManualReopen — terminal:
+// "o" + Enter), without marking the step done. Enter still confirms and
+// abort still stops; unrelated text is rejected by the UI, never silently
+// confirmed.
+func (e *Engine) manualWithReopen(ctx context.Context, step ManualStep) error {
+	for {
+		err := e.deps.UI.Manual(ctx, step)
+		if !errors.Is(err, ErrManualReopen) {
+			return err
+		}
+		if len(step.Links) == 0 {
+			// No link to reopen: the UI should never have offered it.
+			return err
+		}
+		e.openBrowser(step.Links[0].URL)
+	}
 }
 
 // askSelect asks one finite choice through the optional selector widget when
@@ -1296,7 +1332,7 @@ func (e *Engine) manualSecretsInWorkspace(ctx context.Context, workspaceID, depN
 		lines = append(lines, fmt.Sprintf("- %s = %s", b.EnvVar, b.Reference()))
 	}
 	lines = append(lines, "", "Confirm only after verifying the target deployment name in Studio. The CLI will then re-read the target, required references and worker registration; Enter alone is not verification.")
-	if err := e.deps.UI.Manual(ctx, ManualStep{
+	if err := e.manualWithReopen(ctx, ManualStep{
 		Title:        "Bind the workspace secrets manually in Mistral Studio",
 		Instructions: lines,
 		ConfirmLabel: "I verified the deployment target and bound the missing secrets manually in Studio",
@@ -1524,7 +1560,7 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 
 func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
 	e.deps.UI.Show(ctx, reason)
-	return e.deps.UI.Manual(ctx, ManualStep{
+	return e.manualWithReopen(ctx, ManualStep{
 		Title: "Update the GitHub App webhook URL manually",
 		Instructions: []string{
 			"Open the GitHub App settings page linked below.",
@@ -1544,10 +1580,16 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	}
 	slug := e.st.Resources.GitHubAppSlug
 	installURL := e.deps.GitHub.InstallURL(slug)
-	err := e.deps.UI.Manual(ctx, ManualStep{
+	// Open the installation page BEFORE waiting for the user, exactly once:
+	// the historic order opened it only after the confirmation, when the
+	// user had already finished installing. --no-browser registers no
+	// opener, so Open is a no-op and the copyable link below remains the
+	// way in; the terminal prompt also offers "o" + Enter to reopen.
+	e.openBrowser(installURL)
+	err := e.manualWithReopen(ctx, ManualStep{
 		Title: "Install the GitHub App on your repositories",
 		Instructions: []string{
-			"Open the installation page linked below (the installer also tried to open it).",
+			"Open the installation page with the link below — the installer also tried to open it in your browser.",
 			"Choose the account and select ONLY the repositories you want to review.",
 			"Confirm the installation in the browser — this cannot be automated.",
 			"The installer then verifies the installation via GET /app/installations with the App JWT; a query-string installation_id is never trusted as proof.",
@@ -1558,9 +1600,6 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := e.deps.Browser.Open(installURL); err != nil {
-		e.log("could not open browser automatically: %v", err)
-	}
 	jwt, err := github.SignAppJWT([]byte(e.creds.PEM), e.creds.GitHubAppID, e.deps.Now())
 	if err != nil {
 		return err
@@ -1568,7 +1607,7 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	installations, err := e.deps.GitHub.ListInstallations(ctx, jwt)
 	if err != nil {
 		e.deps.UI.Show(ctx, "Could not list installations automatically: "+e.redact(err.Error()))
-		return e.deps.UI.Manual(ctx, ManualStep{
+		return e.manualWithReopen(ctx, ManualStep{
 			Title:        "Verify the installation manually",
 			Instructions: []string{"Open GitHub > Settings > Applications > GitHub Apps and confirm the App is installed on the selected repositories."},
 			Links:        []Link{{Label: "Open GitHub installations", URL: e.deps.GitHub.InstallationsURL()}},

@@ -79,7 +79,11 @@ when an unusually narrow terminal cannot fit the whole token on one line.
 Manual steps use a small `Manual` heading and compact lists, not a large framed
 wall. Blank separator instructions and duplicate lines/links are removed;
 every non-empty instruction, including PEM and safety notes, remains available.
-The confirmation label and abort path are always shown. Terminal mode does not
+The confirmation label and abort path are always shown. The line-based
+confirmation contract in every mode: **Enter** confirms done, **abort** stops,
+**o** + Enter re-opens the step's link (when it carries one) without marking
+the step done, and any other text is rejected with a hint and re-prompted —
+never silently treated as a confirmation. Terminal mode does not
 print the internal loopback listener unless `--verbose` is requested; browser
 mode still prints its loopback URL.
 

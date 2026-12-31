@@ -418,8 +418,12 @@ ownership model, legacy migration and validation limits.
 
 ### 10. `install` - install the App **[manual]**
 
-- Opens `https://github.com/apps/<slug>/installations/new`; the user chooses
-  the account and only the selected repositories.
+- Opens `https://github.com/apps/<slug>/installations/new` in the browser
+  BEFORE waiting for the user (once; `--no-browser` skips the open and the
+  copyable link remains). At the terminal prompt, `o` + Enter re-opens the
+  page without confirming; Enter confirms, `abort` stops, and unrelated text
+  is rejected rather than silently confirmed.
+- The user chooses the account and only the selected repositories.
 - Verifies via `GET /app/installations` with the App JWT when possible. A
   query-string `installation_id` is never trusted as proof; if the API cannot
   verify it, the CLI provides a manual verification path.

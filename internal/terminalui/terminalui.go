@@ -429,19 +429,44 @@ func (u *UI) Show(ctx context.Context, message string) {
 
 // Manual implements provision.UI. The block is rendered with Lip Gloss
 // styling when color is available; the confirmation stays line-based in
-// every mode (Enter = done, "abort" = stop) so scripted and accessible
-// flows keep working.
+// every mode so scripted and accessible flows keep working. The contract:
+//   - Enter (empty line) confirms done;
+//   - "abort" stops with an error;
+//   - "o" + Enter, when the step carries links, returns
+//     provision.ErrManualReopen so the engine re-opens the link and
+//     presents the step again — the step is NOT marked done;
+//   - any other text is rejected with a hint and re-prompted, never
+//     silently treated as a confirmation.
 func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 	u.renderManualBlock(step)
-	u.writePrompt(fmt.Sprintf("Press Enter once done (%s), or type 'abort' to stop.", step.ConfirmLabel), " ")
-	line, err := u.readLine(ctx)
-	if err != nil {
-		return err
+	hasLinks := len(step.Links) > 0
+	for {
+		var prompt, reject string
+		if hasLinks {
+			prompt = fmt.Sprintf("Press Enter once done (%s), type 'o' + Enter to reopen the page, or 'abort' to stop.", step.ConfirmLabel)
+			reject = "Please press Enter once done, type 'o' + Enter to reopen the page, or 'abort' to stop."
+		} else {
+			prompt = fmt.Sprintf("Press Enter once done (%s), or type 'abort' to stop.", step.ConfirmLabel)
+			reject = "Please press Enter once done or type 'abort' to stop."
+		}
+		u.writePrompt(prompt, " ")
+		line, err := u.readLine(ctx)
+		if err != nil {
+			return err
+		}
+		answer := strings.TrimSpace(line)
+		switch {
+		case answer == "":
+			return nil
+		case strings.EqualFold(answer, "abort"):
+			return fmt.Errorf("manual step %q aborted by user", step.Title)
+		case hasLinks && strings.EqualFold(answer, "o"):
+			return provision.ErrManualReopen
+		default:
+			// Unrelated text is never a confirmation: reject and ask again.
+			fmt.Fprintln(u.out, reject)
+		}
 	}
-	if strings.EqualFold(strings.TrimSpace(line), "abort") {
-		return fmt.Errorf("manual step %q aborted by user", step.Title)
-	}
-	return nil
 }
 
 // Fail implements provision.UI.
