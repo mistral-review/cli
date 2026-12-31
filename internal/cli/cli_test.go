@@ -868,6 +868,7 @@ var (
 type missingToolsRunner struct{}
 
 func (missingToolsRunner) LookPath(file string) (string, error) { return "", fmt.Errorf("not found") }
+
 func (missingToolsRunner) Output(name string, args ...string) (string, error) {
 	return "", fmt.Errorf("not found")
 }
@@ -1290,6 +1291,7 @@ func (r *blockingRunner) LookPath(file string) (string, error) {
 	r.once.Do(func() { close(r.blocked); <-r.release })
 	return "", fmt.Errorf("not found")
 }
+
 func (r *blockingRunner) Output(name string, args ...string) (string, error) {
 	return "", fmt.Errorf("not found")
 }
