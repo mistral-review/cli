@@ -1,0 +1,60 @@
+version: 2
+updates:
+  # Go modules (go.mod at the repository root).
+  - package-ecosystem: gomod
+    directory: "/"
+    schedule:
+      interval: weekly
+    # Minor and patch bumps are grouped into one PR; majors stay separate
+    # for individual review.
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+
+  # GitHub Actions pinned by full commit SHA in .github/workflows/.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+
+  # WebUI browser checks (npm, package-lock.json).
+  - package-ecosystem: npm
+    directory: "/tests/webui"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+
+  # End-to-end journeys (pnpm, pnpm-lock.yaml — dependabot's npm ecosystem
+  # reads pnpm lockfiles).
+  - package-ecosystem: npm
+    directory: "/tests/e2e"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - minor
+          - patch
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
