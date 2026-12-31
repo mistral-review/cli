@@ -28,8 +28,13 @@ const (
 
 	// StateFile is the name of the non-sensitive state file.
 	StateFile = "state.json"
-	// CredentialsFile is the name of the sensitive credentials file.
+	// CredentialsFile is the name of the legacy sensitive credentials file.
 	CredentialsFile = "credentials.json"
+	// VaultFile is the name of the file-backed vault store (explicit
+	// restricted-file fallback backend). Distinct from the legacy
+	// CredentialsFile so migration can safely read the legacy file, write
+	// the vault file, verify, and only then remove the legacy file.
+	VaultFile = "vault-credentials.json"
 )
 
 // Step status values.
@@ -319,7 +324,8 @@ var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 // removed as a link, never through its target. Dangerous store directories
 // (filesystem root, the user's home directory, an empty path) are refused.
 //
-// Removed when present: state.json, credentials.json, .tmp-* temp files,
+// Removed when present: state.json, credentials.json (legacy), vault-credentials.json
+// (file vault backend), .tmp-* temp files,
 // releases/archives/mistral-review-workflow_*.tar.gz and the version-shaped
 // releases/work/<X.Y.Z> extraction directories. The directories themselves
 // are removed only when they end up empty (os.Remove, never RemoveAll on the
@@ -345,6 +351,7 @@ func (s *Store) Wipe() error {
 	}
 	removeFile(filepath.Join(s.dir, StateFile))
 	removeFile(filepath.Join(s.dir, CredentialsFile))
+	removeFile(filepath.Join(s.dir, VaultFile))
 	if matches, err := filepath.Glob(filepath.Join(s.dir, ".tmp-*")); err == nil {
 		for _, m := range matches {
 			removeFile(m)

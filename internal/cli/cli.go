@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/mistral-review/cli/internal/doctor"
@@ -20,6 +21,7 @@ import (
 	"github.com/mistral-review/cli/internal/state"
 	"github.com/mistral-review/cli/internal/terminalui"
 	"github.com/mistral-review/cli/internal/uninstall"
+	"github.com/mistral-review/cli/internal/vault"
 	"github.com/mistral-review/cli/internal/webui"
 )
 
@@ -213,10 +215,11 @@ func runVersion(args []string, stdout, stderr io.Writer) error {
 
 // commonFlags holds the flags shared by every command.
 type commonFlags struct {
-	home           string
-	releaseBaseURL string
-	githubAPIURL   string
-	mistralAPIURL  string
+	home               string
+	releaseBaseURL     string
+	githubAPIURL       string
+	mistralAPIURL      string
+	credentialsBackend string
 }
 
 func addCommonFlags(fs *flag.FlagSet) *commonFlags {
@@ -225,6 +228,7 @@ func addCommonFlags(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.releaseBaseURL, "release-base-url", envOr("MISTRAL_REVIEW_RELEASE_BASE_URL", release.DefaultBaseURL), "worker release download base URL")
 	fs.StringVar(&c.githubAPIURL, "github-api-url", envOr("MISTRAL_REVIEW_GITHUB_API_URL", github.DefaultAPIBase), "GitHub API base URL")
 	fs.StringVar(&c.mistralAPIURL, "mistral-api-url", envOr("MISTRAL_REVIEW_MISTRAL_API_URL", mistralapi.DefaultBaseURL), "Mistral API base URL")
+	fs.StringVar(&c.credentialsBackend, "credentials-backend", envOr("MISTRAL_REVIEW_CREDENTIALS_BACKEND", "auto"), "credential storage backend: auto (native OS vault when available, explicit file fallback otherwise) or file (restricted-file fallback for headless/CI)")
 	return c
 }
 
@@ -244,6 +248,58 @@ func (c *commonFlags) store() (*state.Store, error) {
 		}
 	}
 	return state.NewStore(dir), nil
+}
+
+// newVaultBackend is a test seam over the vault backend factory. Production
+// uses newVaultBackendDefault; tests inject mock backends.
+var newVaultBackend = newVaultBackendDefault
+
+// newVaultBackendDefault returns the vault backend selected by name. The
+// "auto" selection prefers a native OS vault; since native backends are not
+// yet implemented in this build, "auto" resolves to the explicit file
+// fallback and the caller is informed. A backend recorded in state.json from
+// a previous run always wins over the flag: there is no hidden downgrade.
+func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store, error) {
+	// If state.json already records a backend, honor it: never silently
+	// switch backends underneath an existing installation.
+	if st != nil {
+		if recorded, ok := st.Config[state.ConfigKeyCredentialsBackend].(string); ok && recorded != "" {
+			name = recorded
+		}
+	}
+	switch name {
+	case "auto", "":
+		// Native OS vault backends (macOS Keychain, Windows Credential
+		// Manager, Linux Secret Service) are designed-for but not yet
+		// implemented in this build. Fall back to the explicit file backend
+		// and make the choice visible in doctor output and state metadata.
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
+	case "file":
+		return vault.NewFileStore(filepath.Join(stateDir, state.VaultFile)), nil
+	default:
+		return nil, fmt.Errorf("unknown credentials backend %q (supported: auto, file); native OS vault backends (keychain, wincred, secret-service) are not yet implemented in this build", name)
+	}
+}
+
+// credentialStore builds the installation-scoped credential store for this
+// command. It loads the persisted state to honor any previously recorded
+// backend (no hidden downgrade), then constructs the vault backend and the
+// CredentialStore.
+func (c *commonFlags) credentialStore() (*state.CredentialStore, error) {
+	store, err := c.store()
+	if err != nil {
+		return nil, err
+	}
+	// Load existing state to check for a previously recorded backend.
+	st, err := store.LoadOrNew()
+	if err != nil {
+		return nil, err
+	}
+	backend, err := newVaultBackend(c.credentialsBackend, store.Dir(), st)
+	if err != nil {
+		return nil, err
+	}
+	return state.NewCredentialStore(store, backend, "")
 }
 
 func (c *commonFlags) githubClient() *github.Client {
@@ -305,6 +361,10 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	if err != nil {
 		return err
 	}
+	credStore, err := common.credentialStore()
+	if err != nil {
+		return err
+	}
 
 	// One terminal UI up front: it asks for the provisioning key (hidden)
 	// before either interaction mode starts, and drives the terminal mode.
@@ -356,15 +416,16 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		logOutput = termUI.LogWriter(stderr)
 	}
 	deps := provision.Deps{
-		Store:   store,
-		Runner:  newRunner(),
-		Release: common.releaseFetcher(),
-		GitHub:  common.githubClient(),
-		Mistral: common.mistralClient(),
-		Deploy:  deployFunc,
-		UI:      ui,
-		Browser: assistant,
-		Log:     logOutput,
+		Store:       store,
+		Credentials: credStore,
+		Runner:      newRunner(),
+		Release:     common.releaseFetcher(),
+		GitHub:      common.githubClient(),
+		Mistral:     common.mistralClient(),
+		Deploy:      deployFunc,
+		UI:          ui,
+		Browser:     assistant,
+		Log:         logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
@@ -510,6 +571,10 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if err != nil {
 		return err
 	}
+	credStore, err := common.credentialStore()
+	if err != nil {
+		return err
+	}
 	termUI := terminalui.NewWithTheme(stdin, stdout, theme)
 	termUI.SetVerbose(*verbose)
 	defer termUI.Flush()
@@ -554,14 +619,15 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		logOutput = stderr
 	}
 	deps := provision.Deps{
-		Store:   store,
-		Runner:  newRunner(),
-		Release: common.releaseFetcher(),
-		GitHub:  common.githubClient(),
-		Mistral: common.mistralClient(),
-		Deploy:  deployFunc,
-		UI:      ui,
-		Log:     logOutput,
+		Store:       store,
+		Credentials: credStore,
+		Runner:      newRunner(),
+		Release:     common.releaseFetcher(),
+		GitHub:      common.githubClient(),
+		Mistral:     common.mistralClient(),
+		Deploy:      deployFunc,
+		UI:          ui,
+		Log:         logOutput,
 	}
 	engine, err := provision.New(deps)
 	if err != nil {
@@ -676,11 +742,16 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err != nil {
 		return err
 	}
+	credStore, err := common.credentialStore()
+	if err != nil {
+		return err
+	}
 	report := doctor.Run(ctx, doctor.Deps{
-		Store:   store,
-		Runner:  newRunner(),
-		GitHub:  common.githubClient(),
-		Mistral: common.mistralClient(),
+		Store:       store,
+		Credentials: credStore,
+		Runner:      newRunner(),
+		GitHub:      common.githubClient(),
+		Mistral:     common.mistralClient(),
 	})
 	fmt.Fprintf(stdout, "CLI version: %s (local binary; independent from the worker release)\n", Version)
 	report.Write(stdout)
@@ -708,11 +779,16 @@ func runUninstall(ctx context.Context, args []string, stdin io.Reader, stdout, s
 	if err != nil {
 		return err
 	}
+	credStore, err := common.credentialStore()
+	if err != nil {
+		return err
+	}
 	ui := terminalui.NewWithTheme(stdin, stdout, theme)
 	return uninstall.Run(ctx, uninstall.Deps{
-		Store:  store,
-		GitHub: common.githubClient(),
-		UI:     ui,
+		Store:       store,
+		Credentials: credStore,
+		GitHub:      common.githubClient(),
+		UI:          ui,
 	}, uninstall.Options{Yes: *yes, KeepLocal: *keepLocal}, stdout)
 }
 

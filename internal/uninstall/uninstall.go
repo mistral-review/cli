@@ -30,9 +30,14 @@ type Resource struct {
 
 // Deps groups the uninstall dependencies.
 type Deps struct {
-	Store  *state.Store
-	GitHub *github.Client
-	UI     UI
+	Store *state.Store
+	// Credentials is the installation-scoped credential store. When set,
+	// uninstall deletes this installation's vault entries after the existing
+	// confirmation. When nil, only the legacy credentials.json is removed
+	// (via Store.Wipe).
+	Credentials *state.CredentialStore
+	GitHub      *github.Client
+	UI          UI
 }
 
 // UI is the interaction surface for uninstall.
@@ -247,6 +252,13 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "- %s: %s [%s]\n    %s\n", r.Name, id, r.Origin, r.Action)
 	}
+	// Show the vault credential entries that will be deleted (this
+	// installation's scope only).
+	if deps.Credentials != nil {
+		if meta, metaErr := deps.Credentials.ReadCredentialMetadata(); metaErr == nil && meta.Backend != "" {
+			fmt.Fprintf(out, "- Vault credentials: backend %q, installation %s [local]\n    deleted by this command after confirmation (this installation's entries only)\n", meta.Backend, meta.InstallationID)
+		}
+	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Pre-existing and shared resources are PRESERVED. Remote resources are NOT deleted")
 	fmt.Fprintln(out, "automatically: no delete API endpoint is part of the verified contract, so the")
@@ -263,7 +275,7 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 			fmt.Fprintln(out, "Confirmation mismatch. Nothing was changed.")
 			return fmt.Errorf("uninstall aborted: confirmation mismatch")
 		}
-		ok, err := deps.UI.Confirm(ctx, "Remove the local state directory "+deps.Store.Dir()+" (credentials included)?")
+		ok, err := deps.UI.Confirm(ctx, "Remove the local state directory "+deps.Store.Dir()+" and this installation's vault credential entries (credentials included)?")
 		if err != nil {
 			return err
 		}
@@ -274,6 +286,17 @@ func Run(ctx context.Context, deps Deps, opts Options, out io.Writer) error {
 	}
 
 	if !opts.KeepLocal {
+		// Delete this installation's vault entries BEFORE wiping the local
+		// state directory: the vault entries are scoped to this installation
+		// ID and must not outlive the uninstall. Only entries under this
+		// installation's namespace are touched; other installations sharing
+		// the same backend are unaffected.
+		if deps.Credentials != nil {
+			if err := deps.Credentials.DeleteCredentials(); err != nil {
+				return fmt.Errorf("uninstall: could not delete vault entries for installation %s: %w — the local state directory was NOT wiped; resolve the vault backend issue and rerun uninstall", deps.Credentials.InstallationID(), err)
+			}
+			fmt.Fprintln(out, "Vault credential entries for this installation deleted (backend: "+deps.Credentials.BackendName()+").")
+		}
 		if err := deps.Store.Wipe(); err != nil {
 			return err
 		}

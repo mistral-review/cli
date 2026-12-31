@@ -56,11 +56,14 @@ func (r *Report) OK() bool {
 
 // Deps groups the doctor dependencies.
 type Deps struct {
-	Store   *state.Store
-	Runner  preflight.Runner
-	GitHub  *github.Client
-	Mistral *mistralapi.Client
-	Now     func() time.Time
+	Store *state.Store
+	// Credentials is the installation-scoped credential store. When nil,
+	// doctor falls back to reading the legacy credentials.json file.
+	Credentials *state.CredentialStore
+	Runner      preflight.Runner
+	GitHub      *github.Client
+	Mistral     *mistralapi.Client
+	Now         func() time.Time
 }
 
 // Run performs every read-only check and returns the report. Secret values
@@ -82,18 +85,58 @@ func Run(ctx context.Context, deps Deps) *Report {
 	}
 	add("local state", StatusOK, "state file present (format v"+fmt.Sprint(st.FormatVersion)+")", "")
 
-	creds, err := deps.Store.LoadCredentials()
-	if err != nil {
-		add("credentials", StatusFail, "credentials file unreadable", "rerun setup to recreate the GitHub App credentials")
+	// --- Credentials (vault backend health, no secret values) ---------------
+	var creds *state.Credentials
+	if deps.Credentials != nil {
+		meta, metaErr := deps.Credentials.ReadCredentialMetadata()
+		switch {
+		case metaErr != nil:
+			add("credentials", StatusFail, "credential metadata unreadable: "+firstLine(metaErr.Error()), "rerun setup to recreate the GitHub App credentials")
+		case meta.Backend == "":
+			if meta.LegacyPresent {
+				add("credentials", StatusWarn, "legacy credentials.json present but not yet migrated to a vault backend", "rerun `mistral-review setup` to migrate credentials into the vault")
+			} else {
+				add("credentials", StatusFail, "no credential backend recorded in state.json", "rerun setup to create the GitHub App credentials")
+			}
+		default:
+			// Report backend health without revealing any secret value.
+			if availErr := deps.Credentials.VaultAvailable(); availErr != nil {
+				add("credentials", StatusFail, fmt.Sprintf("vault backend %q is unavailable: %s", meta.Backend, firstLine(availErr.Error())), "restore backend access (e.g. unlock the keyring) and rerun doctor")
+			} else if !deps.Credentials.HasCredentials() {
+				add("credentials", StatusFail, fmt.Sprintf("vault backend %q is reachable but credential entries are missing for installation %s", meta.Backend, meta.InstallationID), "rerun setup to recreate the GitHub App credentials")
+			} else {
+				detail := fmt.Sprintf("vault backend %q healthy; credentials present for installation %s (values not displayed)", meta.Backend, meta.InstallationID)
+				if meta.MigratedAt != "" {
+					detail += "; migrated from legacy credentials.json at " + meta.MigratedAt
+				}
+				if meta.LegacyPresent {
+					detail += "; WARNING: legacy credentials.json still present (migration may be incomplete)"
+					add("credentials", StatusWarn, detail, "verify the vault contents, then remove the legacy file manually")
+				} else {
+					add("credentials", StatusOK, detail, "")
+				}
+			}
+		}
+		// Load credentials for the GitHub JWT checks below.
+		if loaded, loadErr := deps.Credentials.LoadCredentials(); loadErr == nil {
+			creds = loaded
+		}
 	} else {
-		credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
-		permErr := state.CheckFilePermissions(credPath)
-		if creds.GitHubAppID == 0 || creds.PEM == "" || creds.WebhookSecret == "" {
-			add("credentials", StatusFail, "credentials file is missing required fields", "rerun the github_app step")
-		} else if permErr != nil {
-			add("credentials", StatusWarn, "credentials file permissions are not user-only: "+firstLine(permErr.Error()), "restore user-only permissions on "+credPath)
+		// Legacy path: read credentials.json directly.
+		loaded, err := deps.Store.LoadCredentials()
+		if err != nil {
+			add("credentials", StatusFail, "credentials file unreadable", "rerun setup to recreate the GitHub App credentials")
 		} else {
-			add("credentials", StatusOK, "credentials present, user-only permissions (values not displayed)", "")
+			creds = loaded
+			credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
+			permErr := state.CheckFilePermissions(credPath)
+			if creds.GitHubAppID == 0 || creds.PEM == "" || creds.WebhookSecret == "" {
+				add("credentials", StatusFail, "credentials file is missing required fields", "rerun the github_app step")
+			} else if permErr != nil {
+				add("credentials", StatusWarn, "credentials file permissions are not user-only: "+firstLine(permErr.Error()), "restore user-only permissions on "+credPath)
+			} else {
+				add("credentials", StatusOK, "credentials present in legacy credentials.json, user-only permissions (values not displayed)", "rerun `mistral-review setup` to migrate credentials into a vault backend")
+			}
 		}
 	}
 

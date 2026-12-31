@@ -45,6 +45,13 @@ fake credentials. Coverage includes:
   (namespace, key/name, expected env, workspace ID and metadata coherence),
   short-namespace and cross-workspace refusals, and ambiguous/legacy records
   reported without content;
+- credential vault store: installation-scoped save/load/delete round trips,
+  exact multiline PEM preservation, large payload handling, distinct
+  installation namespaces, migration success/failure/interruption/retry,
+  locked/unavailable/missing/corrupted backend handling, no silent plaintext
+  fallback, backend and installation ID mismatch refusal, scoped uninstall
+  (one installation's deletion never affects another), and metadata redaction
+  (no secret values in state.json);
 - installer fixtures and release-equivalent artifact checks described in
   [distribution.md](distribution.md) and [e2e.md](e2e.md).
 
@@ -109,6 +116,17 @@ real release environment, and remain explicit release checks:
     disposable real Mistral deployment covering consent, decline, integrity,
     resource preservation, reconciliation and billing. Fake endpoints do not
     satisfy these checks, and no such live validation is claimed here.
+14. **Real OS credential vault round-trips** on macOS (Keychain), Windows
+    (Credential Manager/DPAPI) and Linux (Secret Service / GNOME Keyring /
+    KWallet). The vault interface (`internal/vault`) is implemented and
+    mock-backed tests cover all lifecycle scenarios (save/load/delete,
+    migration success/failure/retry, locked/unavailable/corrupted backends,
+    installation scoping, multiline PEM round trips, scoped uninstall), but
+    native OS vault backends are NOT yet implemented in this build — the
+    `auto` selection resolves to the explicit `file` fallback. Real vault
+    validation with go-keyring or equivalent remains a release check. A
+    headless no-vault scenario is covered by mock-backed tests verifying the
+    explicit fallback/refusal behavior.
 
 ## Interfaces used defensively
 

@@ -26,6 +26,8 @@ REST deployment is an evaluation, not an implemented alternative.
 - `internal/provision/`: guided provisioning, stable target/deployment
   identity, resumable state transitions and workspace-secret safety.
 - `internal/config/`, `internal/state/`: configuration and local state.
+- `internal/vault/`: injectable credential-store interface (Get/Set/Delete/Has)
+  with mock and file backends; installation-scoped secret storage.
 - `internal/github/`: GitHub API calls (App JWT over HTTPS).
 - `internal/mistralapi/`: documented Mistral API calls, deployment listing and
   namespaced workspace-secret writes.
@@ -62,10 +64,13 @@ REST deployment is an evaluation, not an implemented alternative.
 
 - Never print, log, or persist secrets. `MISTRAL_API_KEY` is read from the
   environment at call time; a prompted key is held only in the process
-  environment and cleared on exit. Credentials live only in the selected
-  state directory's `credentials.json` (0600, directory 0700, or the
-  equivalent user-only ACL on Windows). Read `docs/security.md` before
-  touching anything that handles credentials.
+  environment and cleared on exit. Credentials live in the installation-scoped
+  vault backend (`internal/vault`): secret values (PEM, client secret, webhook
+  secret) in the configured backend, non-secret metadata in `state.json`.
+  The default `file` backend stores secrets in `vault-credentials.json`
+  (0600, directory 0700, or the equivalent user-only ACL on Windows). Never
+  silently fall back to plaintext on backend failure. Read
+  `docs/security.md` before touching anything that handles credentials.
 - `doctor` is read-only: it never displays secrets and never modifies state
   or remote resources. Its remote calls are `GET` requests.
 - The local web assistant binds `127.0.0.1` only, validates the `Host`

@@ -161,16 +161,22 @@ type DeployFunc func(ctx context.Context, workDir, organization, workspace strin
 
 // Deps groups every external dependency of the engine.
 type Deps struct {
-	Store   *state.Store
-	Runner  preflight.Runner
-	Release release.Fetcher
-	GitHub  *github.Client
-	Mistral *mistralapi.Client
-	Deploy  DeployFunc
-	UI      UI
-	Browser Browser
-	Now     func() time.Time
-	Log     io.Writer // redacted progress log (terminal)
+	Store *state.Store
+	// Credentials is the installation-scoped credential store (vault backend
+	// for secrets, state.json for non-sensitive metadata). When nil, the
+	// engine falls back to the legacy credentials.json file — only for
+	// backward compatibility with existing tests; production callers must
+	// always provide it.
+	Credentials *state.CredentialStore
+	Runner      preflight.Runner
+	Release     release.Fetcher
+	GitHub      *github.Client
+	Mistral     *mistralapi.Client
+	Deploy      DeployFunc
+	UI          UI
+	Browser     Browser
+	Now         func() time.Time
+	Log         io.Writer // redacted progress log (terminal)
 }
 
 // SetupOptions configures a setup run.
@@ -222,7 +228,14 @@ type prevAttempt struct {
 }
 
 // New loads the persisted state (or starts a fresh one) and the stored
-// credentials when present.
+// credentials when present. When a CredentialStore is configured, it first
+// attempts a safe migration of any legacy credentials.json into the vault
+// backend. A migration failure is logged but NOT fatal: the legacy file is
+// always preserved on failure, the migration is resumable on the next run,
+// and the setup flow can still create fresh credentials through the vault.
+// The migration itself never silently falls back to plaintext — it either
+// completes fully (secrets verified in vault, metadata persisted, legacy
+// file removed) or leaves everything untouched.
 func New(deps Deps) (*Engine, error) {
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -232,6 +245,34 @@ func New(deps Deps) (*Engine, error) {
 		return nil, err
 	}
 	e := &Engine{deps: deps, st: st, pollInterval: 10 * time.Second}
+	if deps.Credentials != nil {
+		// Attempt migration of a legacy credentials.json before loading.
+		// Failure is non-fatal: the legacy file is preserved and the
+		// migration is retried on the next run.
+		migrated, migErr := deps.Credentials.MigrateLegacyCredentials()
+		if migErr != nil {
+			e.log("credential migration deferred: %v (legacy file preserved; will retry on next run)", migErr)
+		}
+		if migrated {
+			e.log("migrated legacy credentials.json into vault backend %q (installation %s)", deps.Credentials.BackendName(), deps.Credentials.InstallationID())
+			// Reload state: migration persisted updated metadata.
+			st, err = deps.Store.LoadOrNew()
+			if err != nil {
+				return nil, err
+			}
+			e.st = st
+		}
+		if deps.Credentials.HasCredentials() {
+			creds, err := deps.Credentials.LoadCredentials()
+			if err != nil {
+				return nil, err
+			}
+			e.creds = creds
+		}
+		return e, nil
+	}
+	// Legacy path (no CredentialStore configured): read credentials.json
+	// directly. Production callers always provide a CredentialStore.
 	if deps.Store.HasCredentials() {
 		creds, err := deps.Store.LoadCredentials()
 		if err != nil {
@@ -1224,24 +1265,31 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := e.deps.Store.SaveCredentials(&state.Credentials{
+	newCreds := &state.Credentials{
 		GitHubAppID:   creds.ID,
 		GitHubAppSlug: creds.Slug,
 		ClientID:      creds.ClientID,
 		ClientSecret:  creds.ClientSecret,
 		WebhookSecret: creds.WebhookSecret,
 		PEM:           creds.PEM,
-	}); err != nil {
+	}
+	if e.deps.Credentials != nil {
+		if err := e.deps.Credentials.SaveCredentials(newCreds); err != nil {
+			return fmt.Errorf("github_app: persist credentials to vault backend %q: %w", e.deps.Credentials.BackendName(), err)
+		}
+		// SaveCredentials persisted credential metadata (backend name,
+		// installation ID) in state.json. Reload the engine state so the
+		// next e.save() does not overwrite that metadata with the stale
+		// in-memory copy.
+		fresh, err := e.deps.Store.Load()
+		if err != nil {
+			return fmt.Errorf("github_app: reload state after credential save: %w", err)
+		}
+		e.st = fresh
+	} else if err := e.deps.Store.SaveCredentials(newCreds); err != nil {
 		return err
 	}
-	e.creds = &state.Credentials{
-		GitHubAppID:   creds.ID,
-		GitHubAppSlug: creds.Slug,
-		ClientID:      creds.ClientID,
-		ClientSecret:  creds.ClientSecret,
-		WebhookSecret: creds.WebhookSecret,
-		PEM:           creds.PEM,
-	}
+	e.creds = newCreds
 	botLogin := config.BotLogin(creds.Slug)
 	keyword := config.TriggerKeyword(creds.Slug)
 	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
@@ -1259,7 +1307,11 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	if err := e.save(); err != nil {
 		return err
 	}
-	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with user-only permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	if e.deps.Credentials != nil {
+		e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored in the %q credential backend (installation %s) and never displayed.", creds.Slug, creds.ID, e.deps.Credentials.BackendName(), e.deps.Credentials.InstallationID()))
+	} else {
+		e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with user-only permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	}
 	// Optional branding, mentioned once right after creation: GitHub's
 	// manifest flow and REST API have no supported logo upload, so this
 	// stays a concise manual pointer — no extra confirmation, no auto-open,

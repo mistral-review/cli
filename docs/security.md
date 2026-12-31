@@ -121,14 +121,52 @@ assistant.
 
 ## Credential handling
 
-- GitHub App credentials (PEM, client secret and webhook secret) live only in
-  the selected state directory's `credentials.json` (default
-  `~/.mistral-review/credentials.json`), with user-only permissions (0600 and
-  directory 0700, or the equivalent user-only ACL on Windows).
+- GitHub App credentials (PEM, client secret and webhook secret) are stored
+  through an injectable credential-store interface (`internal/vault`), scoped
+  to a stable nonsecret installation identifier derived from the canonical
+  state directory (SHA-256, truncated to 16 hex characters). Vault entries
+  use the key format `mistral-review/<installation-id>/<field>`, so two
+  installations never overwrite each other's entries.
+- **Secret values** (PEM, client secret, webhook secret) live exclusively in
+  the configured vault backend. **Non-secret metadata** (backend name,
+  installation ID, migration timestamp, GitHub App ID, App slug, client ID)
+  lives in `state.json`.
+- **Backends**: the interface (`Get/Set/Delete/Has/BackendName/Available`)
+  is designed for native OS vaults (macOS Keychain, Windows Credential
+  Manager, Linux Secret Service). This build ships two backends:
+  - `file` (default via `auto`): the explicit restricted-file fallback —
+    `vault-credentials.json` in the state directory with user-only
+    permissions (0600 file, 0700 directory, or equivalent user-only ACL on
+    Windows). Selected explicitly via `--credentials-backend file` or
+    `MISTRAL_REVIEW_CREDENTIALS_BACKEND=file` for headless/CI environments.
+  - `mock`: in-memory, for tests only. Never used in production.
+- **Native OS vault backends are not yet implemented in this build.** Real
+  macOS/Windows/Linux vault validation has NOT been executed; see
+  [limits.md](limits.md) for the verification boundary. The `auto` selection
+  currently resolves to the `file` backend and records this choice visibly
+  in `state.json` metadata and `doctor` output.
+- **No silent plaintext fallback**: when the configured backend fails
+  (locked, unavailable, permission denied, corrupted), the error is returned
+  to the caller. The CLI never transparently writes credentials.json as a
+  fallback. A backend recorded in `state.json` from a previous run always
+  wins over the flag — there is no hidden downgrade after a previously
+  successful vault write.
+- **Legacy migration**: on upgrade, an existing `credentials.json` is
+  migrated safely: (1) the legacy file is parsed and validated (required
+  fields present, App identity consistent with `state.json`); (2) every
+  secret is written to the vault; (3) every secret is read back and verified
+  byte-for-byte; (4) non-secret metadata is persisted in `state.json`;
+  (5) ONLY THEN is the legacy file removed. Any failure before step 5
+  preserves the legacy file, making the migration resumable. The migration
+  refuses to overwrite existing vault entries that differ from the legacy
+  values. Ordinary deletion cannot guarantee erasure of old filesystem
+  backups or snapshots — after migration, old backups may still contain the
+  plaintext credentials and should be rotated or destroyed per your backup
+  policy.
 - `MISTRAL_API_KEY` is read from the environment at call time. If the CLI
   prompts for it, the value is held only in the process environment and cleared
   on exit; an exported key is not cleared by the CLI. It is not intentionally
-  persisted in state, credentials, logs or the deployed environment.
+  persisted in state, credentials, vault, logs or the deployed environment.
 - The store directory is created user-only on first use. A pre-existing custom
   `--home` directory is used only if it is already user-only; the CLI refuses
   to replace permissions or ACLs on a shared/third-party directory. Empty
