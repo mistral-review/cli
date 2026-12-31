@@ -262,12 +262,37 @@ pwsh -NoProfile -File install.ps1 -Version 1.2.3
   `install.ps1` appends the install dir to the **user** PATH (no admin)
   unless `-NoPathUpdate` is passed; restart the terminal afterwards.
 
+### CLI self-update (issue #17 releases only)
+
+Published v0.1.0 and older binaries do not have `self-update`; use the
+installers above to bootstrap or upgrade them. In an issue #17 release:
+
+```bash
+mistral-review self-update                  # latest stable CLI
+mistral-review self-update --version 1.2.3 # exact official release
+mistral-review version                      # confirm the running binary
+```
+
+The example version is illustrative, not evidence of publication. Latest
+resolution and pinned downloads use only official `mistral-review/cli` GitHub
+releases over HTTPS — no credentials, no alternate-source flag, no silent
+elevation. The command reads no installation state and changes no remote
+deployment or GitHub App; it verifies the exact platform archive against
+`checksums.txt` before extraction and the staged binary's version before
+replacement, so failures before replacement retain the working binary. Latest
+resolution never downgrades; an explicit older pin warns and proceeds. On
+Windows a reported `.mistral-review.old.*` file can remain after success —
+remove it manually. Only the CLI executable is replaced, not the worker, state,
+credentials or `PATH`. Full contract:
+[release-contract.md](release-contract.md#cli-self-update-issue-17).
+
 ### Upgrading an existing v0.1.0 installation
 
-The installers upgrade the **CLI binary only**. They do not upgrade the worker,
-migrate remote resources or prove that an old state file is ready for
-`update`. Reuse the same `--home`/`MISTRAL_REVIEW_HOME`, start a fresh setup
-process, and follow the guarded migration rules in
+The installers upgrade the **CLI binary only**. This installer path is required
+on published v0.1.0 because it predates self-update. The installers do not
+upgrade the worker, migrate remote resources or prove that an old state file is
+ready for `update`. Reuse the same `--home`/`MISTRAL_REVIEW_HOME`, start a fresh
+setup process, and follow the guarded migration rules in
 [release-contract.md](release-contract.md#version-compatibility). In particular,
 old name-only targets, fixed-prefix secrets and missing deployment blocks may
 require explicit reconciliation; do not use a different state directory or
@@ -326,6 +351,10 @@ install -m 0755 mistral-review ~/.local/bin/mistral-review   # no sudo
   skips the release pipe (verified locally).
 
 ## Verification status and limits
+
+The issue #17 self-update section describes source behavior and fake-endpoint
+test contracts, not live release validation; see [limits.md](limits.md) and
+[e2e.md](e2e.md).
 
 Verified locally (see [limits.md](limits.md) for the full list), on
 macOS arm64 with Go 1.27.5, actionlint 1.7.12, GoReleaser 2.20.7 and ORAS

@@ -8,7 +8,17 @@ provisioning engine and the same resumable state:
 | `mistral-review setup` | Web wizard on the loopback assistant; this is the setup default. |
 | `mistral-review setup --ui terminal` | Prompts in the terminal; the full web wizard is not opened. |
 | `mistral-review setup --ui terminal --no-browser` | Terminal prompts and copyable URLs without automatic browser opening. |
-| `mistral-review update --release-version X.Y.Z` | Update using the terminal UI by default; `--ui web` is also accepted. |
+| `mistral-review self-update [--version X.Y.Z]` | Local CLI binary update (issue #17 releases only); terminal only, no web assistant. |
+| `mistral-review update` | Discover a compatible worker (issue #17 releases only); terminal UI by default. |
+| `mistral-review update --release-version X.Y.Z` | Explicit worker update, terminal UI by default; required on published v0.1.0. |
+| `mistral-review update --ui web [--release-version X.Y.Z]` | Worker plan and confirmation in the loopback web assistant; omitting the pin is issue #17 discovery. |
+| `mistral-review version --worker` | Local CLI plus locally recorded worker/pending target (issue #17 releases only); remote version remains unverified. |
+
+**Release gate:** published v0.1.0 has no `self-update`, discovery,
+`--allow-downgrade` or `version --worker`; bootstrap or upgrade it with the
+official installer and keep passing `update --release-version X.Y.Z`. The
+issue #17 commands in this document apply only to a release that includes them
+(none published yet).
 
 The embedded assistant always listens on `127.0.0.1` during setup, including
 in terminal mode, because the GitHub App manifest flow needs its callback.
@@ -19,6 +29,75 @@ browser-based. `--no-browser` only disables automatic URL opening.
 See [security.md](security.md) for the loopback, Host, token, Origin and
 prompt-replay protections, and [provisioning.md](provisioning.md) for the
 complete setup sequence.
+
+## CLI and worker updates
+
+### Bootstrap or upgrade an older CLI with the installer
+
+Published v0.1.0 predates self-update; the installer is also the fallback when
+self-update is unavailable or fails:
+
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | sh
+
+# Windows PowerShell
+irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
+```
+
+It verifies the archive SHA256 before extraction, never replaces an existing
+installation on failure, and upgrades only the CLI — not the worker or remote
+resources.
+
+### CLI self-update (issue #17 releases only)
+
+```bash
+mistral-review self-update                  # latest stable CLI
+mistral-review self-update --version 1.2.3 # exact pin; no leading v
+```
+
+Local apart from unauthenticated official `mistral-review/cli` HTTPS downloads:
+no credentials, no installation state, no remote changes; the archive SHA256 is
+verified before extraction and the staged binary's version before replacement.
+Latest resolution never downgrades; an explicit older pin warns and proceeds.
+Windows can leave a reported `.mistral-review.old.*` file after success —
+remove it manually, never elevate. Contract:
+[release-contract.md](release-contract.md#cli-self-update-issue-17).
+
+### Worker update in terminal or web mode
+
+```bash
+# discover the newest compatible stable worker; terminal UI (default)
+mistral-review update
+
+# discovery and confirmation in the loopback web assistant
+mistral-review update --ui web
+
+# explicit worker target in either UI (also the published v0.1.0 form)
+mistral-review update --release-version 0.1.1
+mistral-review update --ui web --release-version 0.1.1
+
+# explicit older worker; issue #17 only, with a visible downgrade plan
+mistral-review update --release-version 0.1.0 --allow-downgrade
+
+# local recorded versions and read-only diagnostics
+mistral-review version --worker
+mistral-review doctor
+```
+
+Versions are syntax examples. Discovery selects the newest compatible stable
+release from the official worker repository and never downgrades; compatibility
+is fail-closed (baseline `0.1.0`, reviewed versions or a valid satisfied
+`minimum-cli-version: X.Y.Z` marker). An older explicit pin needs
+`--allow-downgrade`, which never applies to discovery or bypasses checks. Both
+forms show the recorded and target versions, the recorded deployment target and
+billing before explicit confirmation; non-deploy outcomes deploy nothing.
+Procedure and recovery table: [provisioning.md](provisioning.md#update);
+policy: [release-contract.md](release-contract.md#version-compatibility).
+
+`version` reports the local CLI binary; `version --worker` adds the locally
+recorded worker/pending target. Neither verifies the actual remote version —
+the Mistral API does not expose it — so check Studio > Deployments.
 
 ## Terminal display modes
 
@@ -97,7 +176,10 @@ Webhook, Trigger, Hook URL, Install, Verify
 ```
 
 Update uses the subset `Preflight`, `Release`, `Deployment`, `Secrets`,
-`Verify`. Terminal stage markers are `OK`, `ERROR` and `STOP` (interrupted),
+`Verify`. In issue #17 releases, discovery and the plan (installed version,
+resolved target, recorded deployment target and billing) happen before these
+stages; a non-deploy outcome never enters them. Terminal stage markers are
+`OK`, `ERROR` and `STOP` (interrupted),
 with elapsed time when available. Completed stages are buffered and rendered
 as one aggregate resume summary — for example `Resuming at Secrets: 5 steps
 complete`, or `All 11 steps already complete` when nothing remains — before
@@ -279,3 +361,6 @@ Browser/process harnesses use fake upstreams. They do not prove a
 real packaged TTY, SSH tunnel, Mistral permission set, deployment or review
 delivery. See [limits.md](limits.md) and [e2e.md](e2e.md) before relying on a
 live installation.
+
+The issue #17 update examples describe source behavior and fake-endpoint test
+contracts, not live validation; see [limits.md](limits.md).

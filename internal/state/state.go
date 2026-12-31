@@ -63,6 +63,12 @@ type Resources struct {
 	ReleaseSHA256  string `json:"releaseSha256,omitempty"`
 	ArchivePath    string `json:"archivePath,omitempty"`
 	WorkDir        string `json:"workDir,omitempty"`
+	// PendingReleaseVersion records the target of an interrupted update. It
+	// is deliberately separate from ReleaseVersion, which remains the last
+	// successfully deployed version until the deploy step commits a staged
+	// release. A resume must reuse this target rather than discover or pin a
+	// different version on top of an unresolved attempt.
+	PendingReleaseVersion string `json:"pendingReleaseVersion,omitempty"`
 
 	GitHubAppID          int64  `json:"githubAppId,omitempty"`
 	GitHubAppSlug        string `json:"githubAppSlug,omitempty"`

@@ -86,6 +86,21 @@ func e2eArchive(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+func e2eWorkerReleaseJSON(version string) string {
+	return fmt.Sprintf(`{"tag_name":%q,"name":%q,"draft":false,"prerelease":false,"published_at":"2024-01-01T00:00:00Z","body":%q,"assets":[{"name":%q},{"name":%q}]}`,
+		"v"+version, "v"+version, "minimum-cli-version: 0.1.0", release.AssetName(version), release.ChecksumsFile)
+}
+
+// useReleasedCLIVersion keeps the production fail-closed dev-version policy
+// intact while allowing CLI integration fixtures to exercise released-worker
+// compatibility markers.
+func useReleasedCLIVersion(t *testing.T) {
+	t.Helper()
+	old := Version
+	Version = "0.1.0"
+	t.Cleanup(func() { Version = old })
+}
+
 type e2eServices struct {
 	mu                sync.Mutex
 	counts            map[string]int
@@ -95,6 +110,7 @@ type e2eServices struct {
 	pemPEM            string
 	deploymentSecrets []json.RawMessage
 	deployed          bool
+	releaseFailures   int
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
@@ -125,6 +141,19 @@ func newE2EServices(t *testing.T) *e2eServices {
 	ghMux.HandleFunc("/app/installations", func(w http.ResponseWriter, r *http.Request) {
 		count("installations")
 		fmt.Fprint(w, `[{"id": 7, "account": {"login": "octocat"}, "repository_selection": "selected"}]`)
+	})
+	// Worker discovery and pin validation use this same fake GitHub API;
+	// no CLI test may fall through to the public GitHub endpoints.
+	for _, version := range []string{"0.1.0", "0.1.1"} {
+		version := version
+		ghMux.HandleFunc("/repos/mistral-review/workflow/releases/tags/v"+version, func(w http.ResponseWriter, r *http.Request) {
+			count("worker.release." + version)
+			fmt.Fprint(w, e2eWorkerReleaseJSON(version))
+		})
+	}
+	ghMux.HandleFunc("/repos/mistral-review/workflow/releases", func(w http.ResponseWriter, r *http.Request) {
+		count("worker.discovery")
+		fmt.Fprintf(w, "[%s,%s]", e2eWorkerReleaseJSON("0.1.1"), e2eWorkerReleaseJSON("0.1.0"))
 	})
 	s.ghSrv = httptest.NewServer(ghMux)
 	t.Cleanup(s.ghSrv.Close)
@@ -245,12 +274,23 @@ func newE2EServices(t *testing.T) *e2eServices {
 	archive := e2eArchive(t)
 	sum := sha256.Sum256(archive)
 	rMux := http.NewServeMux()
-	rMux.HandleFunc("/v0.1.0/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), release.AssetName("0.1.0"))
-	})
-	rMux.HandleFunc("/v0.1.0/"+release.AssetName("0.1.0"), func(w http.ResponseWriter, r *http.Request) {
-		w.Write(archive)
-	})
+	for _, version := range []string{"0.1.0", "0.1.1"} {
+		version := version
+		rMux.HandleFunc("/v"+version+"/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+			if s.failReleaseRequest() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), release.AssetName(version))
+		})
+		rMux.HandleFunc("/v"+version+"/"+release.AssetName(version), func(w http.ResponseWriter, r *http.Request) {
+			if s.failReleaseRequest() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(archive)
+		})
+	}
 	s.relSrv = httptest.NewServer(rMux)
 	t.Cleanup(s.relSrv.Close)
 	return s
@@ -260,6 +300,16 @@ func (s *e2eServices) count(key string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[key]
+}
+
+func (s *e2eServices) failReleaseRequest() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.releaseFailures == 0 {
+		return false
+	}
+	s.releaseFailures--
+	return true
 }
 
 func (s *e2eServices) markDeployed() {
@@ -605,14 +655,25 @@ func TestUninstallEmptyHome(t *testing.T) {
 	}
 }
 
-func TestUpdateRequiresVersion(t *testing.T) {
+func TestUpdateVersionIsOptional(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
 	var errOut bytes.Buffer
-	code := Run([]string{"update", "--home", t.TempDir()}, strings.NewReader(""), &bytes.Buffer{}, &errOut)
+	code := Run([]string{
+		"update", "--home", filepath.Join(t.TempDir(), "home"),
+		"--github-api-url", services.ghSrv.URL,
+		"--release-base-url", services.relSrv.URL,
+		"--mistral-api-url", services.iSrv.URL,
+	}, strings.NewReader(""), &bytes.Buffer{}, &errOut)
 	if code != 1 {
-		t.Errorf("exit = %d, want 1", code)
+		t.Errorf("exit = %d, want 1 (no existing installation)", code)
 	}
-	if !strings.Contains(errOut.String(), "--release-version") {
-		t.Errorf("stderr = %q", errOut.String())
+	if !strings.Contains(errOut.String(), "no existing installation") {
+		t.Errorf("stderr = %q, want discovery to reach the engine's installation check", errOut.String())
+	}
+	if strings.Contains(errOut.String(), "update requires --release-version") {
+		t.Errorf("stderr = %q, version must be optional", errOut.String())
 	}
 }
 
@@ -1187,6 +1248,8 @@ func (r *blockingRunner) Output(name string, args ...string) (string, error) {
 // it. It also proves the abort handler is installed (an idle abort is honored
 // instead of answering "no abort handler installed").
 func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	oldBrowser := openBrowserFunc
 	t.Cleanup(func() { openBrowserFunc = oldBrowser })
 	openBrowserFunc = visitingOpenFunc(t)
@@ -1199,7 +1262,12 @@ func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+		done <- Run([]string{
+			"update", "--home", home, "--release-version", "0.1.1", "--ui", "web",
+			"--github-api-url", services.ghSrv.URL,
+			"--release-base-url", services.relSrv.URL,
+			"--mistral-api-url", services.iSrv.URL,
+		}, strings.NewReader(""), stdout, stderr)
 	}()
 
 	var assistant *webui.Server
@@ -1279,6 +1347,8 @@ func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
 // engine unwinds as interrupted, the final page shows the aborted update with
 // its resume command, and closing the assistant exits the process non-zero.
 func TestUpdateWebAbortCancelsRun(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	oldRunner, oldBrowser := newRunner, openBrowserFunc
 	t.Cleanup(func() { newRunner, openBrowserFunc = oldRunner, oldBrowser })
 	runner := &blockingRunner{release: make(chan struct{})}
@@ -1294,7 +1364,12 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+		done <- Run([]string{
+			"update", "--home", home, "--release-version", "0.1.1", "--ui", "web",
+			"--github-api-url", services.ghSrv.URL,
+			"--release-base-url", services.relSrv.URL,
+			"--mistral-api-url", services.iSrv.URL,
+		}, strings.NewReader(""), stdout, stderr)
 	}()
 
 	var assistant *webui.Server
@@ -1358,10 +1433,17 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 // prints an accurate outcome and resume instruction (previously it returned
 // the bare engine error with no resume guidance).
 func TestUpdateTerminalReportsOutcomeAndResume(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	t.Setenv("MISTRAL_API_KEY", "test-key")
 	home := filepath.Join(t.TempDir(), "home") // no existing installation
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"update", "--home", home, "--release-version", "0.1.1"}, strings.NewReader(""), &stdout, &stderr)
+	code := Run([]string{
+		"update", "--home", home, "--release-version", "0.1.1",
+		"--github-api-url", services.ghSrv.URL,
+		"--release-base-url", services.relSrv.URL,
+		"--mistral-api-url", services.iSrv.URL,
+	}, strings.NewReader(""), &stdout, &stderr)
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}

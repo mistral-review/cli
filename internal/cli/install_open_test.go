@@ -39,7 +39,15 @@ func (r *openerRecorder) snapshot() []string {
 // captured output. extraArgs are appended to the base arguments.
 func runScriptedSetup(t *testing.T, extraArgs ...string) (stdout, stderr string, exitCode int) {
 	t.Helper()
-	services := newE2EServices(t)
+	stdout, stderr, exitCode, _, _ = runScriptedSetupFixture(t, extraArgs...)
+	return stdout, stderr, exitCode
+}
+
+// runScriptedSetupFixture also returns the home and fake services so a
+// subsequent real CLI update can resume the exact simulated installation.
+func runScriptedSetupFixture(t *testing.T, extraArgs ...string) (stdout, stderr string, exitCode int, home string, services *e2eServices) {
+	t.Helper()
+	services = newE2EServices(t)
 
 	oldRunner, oldDeploy := newRunner, deployFunc
 	defer func() { newRunner, deployFunc = oldRunner, oldDeploy }()
@@ -51,7 +59,7 @@ func runScriptedSetup(t *testing.T, extraArgs ...string) (stdout, stderr string,
 	}
 	t.Setenv("MISTRAL_API_KEY", "test-key")
 
-	home := t.TempDir() + "/home"
+	home = t.TempDir() + "/home"
 	args := []string{
 		"setup",
 		"--home", home,
@@ -96,7 +104,7 @@ func runScriptedSetup(t *testing.T, extraArgs ...string) (stdout, stderr string,
 	case <-time.After(30 * time.Second):
 		t.Fatalf("setup did not finish\nstdout:\n%s\nstderr:\n%s", out.String(), errOut.String())
 	}
-	return out.String(), errOut.String(), exitCode
+	return out.String(), errOut.String(), exitCode, home, services
 }
 
 // TestSetupOpensInstallPageThroughRealWiring proves the moved browser open

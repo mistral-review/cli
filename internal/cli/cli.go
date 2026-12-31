@@ -34,6 +34,14 @@ var (
 	openBrowserFunc = provision.OpenBrowser
 	stdinIsTerminal = terminalui.StdinIsTerminal
 	newAssistant    = func() (*webui.Server, error) { return webui.New() }
+	// newWorkerDiscoverer is separate from the GitHub App client: release
+	// discovery is unauthenticated and uses the same injectable API base in
+	// production and in fake-service tests.
+	newWorkerDiscoverer = func(apiBase string) release.Discoverer {
+		d := release.NewDiscoverer()
+		d.APIBase = apiBase
+		return d
+	}
 )
 
 const usage = `mistral-review — local installer for the Mistral Review worker
@@ -41,9 +49,10 @@ const usage = `mistral-review — local installer for the Mistral Review worker
 Usage:
   mistral-review setup     [flags]   guided provisioning (local web assistant)
   mistral-review update    [flags]   fetch a new worker release and redeploy
+  mistral-review self-update [--version X.Y.Z]  update the local CLI binary without reading worker state or credentials
   mistral-review doctor    [flags]   read-only diagnostics
   mistral-review uninstall [flags]   inventory + guided removal
-  mistral-review version             print the CLI version
+  mistral-review version [--worker]  print the CLI version; --worker also shows the recorded worker version
 
 Common flags:
   --home DIR                 state directory (default $MISTRAL_REVIEW_HOME or ~/.mistral-review)
@@ -77,10 +86,16 @@ setup flags:
   --verbose                  show full narration, key help and raw engine diagnostics on stderr
 
 update flags:
-  --release-version X.Y.Z    target worker release (required)
+  --release-version X.Y.Z    target worker release (default: discover the latest compatible stable release)
+  --allow-downgrade          allow an explicitly pinned older worker release (never implicit)
   --ui web|terminal          interaction surface (default terminal)
   --no-browser               do not auto-open URLs; browser-only steps print copyable links
   --verbose                  show full narration, key help and raw engine diagnostics on stderr
+
+version flags:
+  --home DIR                 state directory used by --worker
+  --worker                   also print the recorded worker version and any interrupted target;
+                             the actual remote deployment version remains unverified
 
 Notes:
   - Non-terminal stdin/stdout (pipes, CI, files) always gets plain output without ANSI sequences.
@@ -120,13 +135,14 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		err = runSetup(ctx, args[1:], stdin, stdout, stderr)
 	case "update":
 		err = runUpdate(ctx, args[1:], stdin, stdout, stderr)
+	case "self-update":
+		err = runSelfUpdate(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		err = runDoctor(ctx, args[1:], stdout, stderr)
 	case "uninstall":
 		err = runUninstall(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "mistral-review %s\n", Version)
-		return 0
+		err = runVersion(args[1:], stdout, stderr)
 	case "help", "--help", "-h":
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -147,6 +163,52 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// runVersion preserves the original machine-readable default output exactly.
+// Worker information is opt-in because installers and release checks parse the
+// default line; it is read from local state only and never claims to verify the
+// remote deployment version.
+func runVersion(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("version", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	home := fs.String("home", os.Getenv("MISTRAL_REVIEW_HOME"), "state directory used by --worker")
+	worker := fs.Bool("worker", false, "also show the recorded worker version")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("version: unexpected argument %q", fs.Arg(0))
+	}
+	fmt.Fprintf(stdout, "mistral-review %s\n", Version)
+	if !*worker {
+		return nil
+	}
+	dir := *home
+	if dir == "" {
+		var err error
+		dir, err = state.DefaultDir()
+		if err != nil {
+			return err
+		}
+	}
+	st, err := state.NewStore(dir).Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Fprintln(stdout, "worker: no recorded version (local state only; remote version unverified)")
+			return nil
+		}
+		return fmt.Errorf("version: cannot load worker state: %w", err)
+	}
+	if st.Resources.ReleaseVersion == "" {
+		fmt.Fprintln(stdout, "worker: no recorded version (local state only; remote version unverified)")
+	} else {
+		fmt.Fprintf(stdout, "worker: %s (recorded locally; actual remote deployment version unverified)\n", displayVersion(st.Resources.ReleaseVersion))
+	}
+	if st.Resources.PendingReleaseVersion != "" {
+		fmt.Fprintf(stdout, "worker update: interrupted target %s; resume with `%s`\n", displayVersion(st.Resources.PendingReleaseVersion), workerUpdateResumeCommand(st.Resources.PendingReleaseVersion))
+	}
+	return nil
 }
 
 // commonFlags holds the flags shared by every command.
@@ -365,10 +427,7 @@ func keepAssistantForFinalPage(uiMode string, visited bool, ctx context.Context)
 // updateSteps is the step order of `mistral-review update`: a subset of the
 // setup stages. It mirrors provision.Engine.Update; the terminal step list
 // and the web assistant status provider both read it.
-var updateSteps = []string{
-	provision.StepPreflight, provision.StepRelease, provision.StepDeploy,
-	provision.StepSecrets, provision.StepVerify,
-}
+var updateSteps = append([]string(nil), provision.UpdateSteps...)
 
 // stepStatusFunc returns the assistant status provider over the given step
 // IDs. It reads the PERSISTED state instead of the engine's in-memory state:
@@ -392,11 +451,31 @@ func stepStatusFunc(store *state.Store, ids []string) func() []webui.StepView {
 	}
 }
 
+func updateResumeCommandWithFlags(version string, fromDisk, allowDowngrade bool) string {
+	resume := workerUpdateResumeCommand(version)
+	if !fromDisk {
+		resume += " --from-disk=false"
+	}
+	if allowDowngrade {
+		resume += " --allow-downgrade"
+	}
+	return resume
+}
+
+func printWorkerUpdateOutcome(stdout io.Writer, outcome *WorkerUpdateOutcome) {
+	if outcome == nil {
+		return
+	}
+	fmt.Fprintf(stdout, "\n%s\n", outcome.Message)
+	fmt.Fprintln(stdout, "Diagnostics: `mistral-review doctor`.")
+}
+
 func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	common := addCommonFlags(fs)
-	version := fs.String("release-version", "", "target worker release version (X.Y.Z), required")
+	version := fs.String("release-version", "", "target worker release version (X.Y.Z); default discovers the latest compatible stable release")
+	allowDowngrade := fs.Bool("allow-downgrade", false, "allow an explicitly pinned older worker release")
 	fromDisk := fs.Bool("from-disk", true, "deploy with --from-disk (experimental)")
 	uiMode := fs.String("ui", "terminal", "interaction surface: web or terminal")
 	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
@@ -405,8 +484,8 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if *version == "" {
-		return fmt.Errorf("update requires --release-version X.Y.Z")
+	if fs.NArg() > 0 {
+		return fmt.Errorf("update: unexpected argument %q", fs.Arg(0))
 	}
 	if *uiMode != "web" && *uiMode != "terminal" {
 		return fmt.Errorf("unknown --ui value %q (web or terminal)", *uiMode)
@@ -434,6 +513,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	defer cancelUpdate()
 	termUI.SetOnCancel(cancelUpdate)
 
+	resume := updateResumeCommandWithFlags(*version, *fromDisk, *allowDowngrade)
 	var ui provision.UI = termUI
 	logOutput := io.Writer(termUI.LogWriter(stderr))
 	var assistant *webui.Server
@@ -448,9 +528,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		// this handler the button was a no-op.
 		assistant.SetAbortFunc(cancelUpdate)
 		assistant.SetStatusFunc(stepStatusFunc(store, updateSteps))
-		// The final pages and the abort button must name the update
-		// command and its resume instructions, not setup's.
-		assistant.SetRunInfo("update", "mistral-review update --release-version "+*version)
+		assistant.SetRunInfo("update", resume)
 		if !*noBrowser {
 			assistant.SetOpenFunc(openBrowserFunc())
 		}
@@ -477,16 +555,84 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if err != nil {
 		return err
 	}
-	err = engine.Update(updateCtx, provision.UpdateOptions{ReleaseVersion: *version, FromDisk: *fromDisk})
+	workerOpts := WorkerUpdateOptions{
+		PinnedVersion:  *version,
+		FromDisk:       *fromDisk,
+		AllowDowngrade: *allowDowngrade,
+	}
+	workerOpts.OnResolved = func(resolution *WorkerVersionResolution) {
+		// Only a target that will actually be deployed belongs in a resume
+		// command. Incompatible/up-to-date candidates must not become pins.
+		if resolution.Status != "pinned" && resolution.Status != "update-available" {
+			return
+		}
+		resume = updateResumeCommandWithFlags(resolution.Version, *fromDisk, *allowDowngrade)
+		if assistant != nil {
+			assistant.SetRunInfo("update", resume)
+		}
+	}
+	outcome, err := RunWorkerUpdateWithOutcome(updateCtx, engine, WorkerUpdateDeps{
+		Store:      store,
+		Discoverer: newWorkerDiscoverer(common.githubAPIURL),
+		UI:         ui,
+		CLIVersion: Version,
+	}, workerOpts)
+	if outcome != nil && (outcome.Status == "updated" || outcome.Status == "failed" || outcome.Status == "declined") && outcome.Version != "" {
+		// Also cover errors returned before OnResolved could be used by a
+		// caller, and keep the web final page on the exact attempted target.
+		resume = updateResumeCommandWithFlags(outcome.Version, *fromDisk, *allowDowngrade)
+		if assistant != nil {
+			assistant.SetRunInfo("update", resume)
+		}
+	}
+	// Resolution can fail before it returns an outcome (for example, when a
+	// different pin is rejected). The persisted interrupted target is the
+	// authoritative resume command in that case; never print the rejected
+	// pin as though it were safe to retry.
+	if resumeState, loadErr := store.Load(); loadErr == nil {
+		if resumeState.Resources.PendingReleaseVersion != "" {
+			resume = updateResumeCommandWithFlags(resumeState.Resources.PendingReleaseVersion, *fromDisk, *allowDowngrade)
+			if assistant != nil {
+				assistant.SetRunInfo("update", resume)
+			}
+		} else if *version == "" && len(findAmbiguousUpdateSteps(resumeState)) > 0 {
+			// Legacy ambiguous state has no recorded target. Discovery is
+			// deliberately refused for it, so do not print a bare update
+			// command that would fail again; require the user to declare the
+			// resume version explicitly.
+			resume = workerUpdateResumeCommand("<version>")
+			if assistant != nil {
+				assistant.SetRunInfo("update", resume)
+			}
+		}
+	}
 	termUI.Flush()
-	resume := "mistral-review update --release-version " + *version
-	printCommandOutcome(stdout, stderr, termUI, "Update", resume, err, *verbose)
+	webOutcomeErr := err
+	var declined *WorkerUpdateDeclinedError
+	switch {
+	case errors.As(err, &declined) && outcome != nil:
+		// A refusal is an honest non-zero outcome, not a generic engine
+		// failure and never a successful redeployment.
+		printWorkerUpdateOutcome(stdout, outcome)
+		printKeyFootnotesWithUI(termUI, *verbose)
+	case err != nil:
+		printCommandOutcome(stdout, stderr, termUI, "Update", resume, err, *verbose)
+	case outcome != nil && outcome.Status != "updated":
+		// Do not print the generic "Update finished" for up-to-date or
+		// incompatible runs. The web page receives the same explicit notice
+		// rather than a false completion screen.
+		printWorkerUpdateOutcome(stdout, outcome)
+		printKeyFootnotesWithUI(termUI, *verbose)
+		webOutcomeErr = errors.New(outcome.Message)
+	default:
+		printCommandOutcome(stdout, stderr, termUI, "Update", resume, nil, *verbose)
+	}
 	// Issue #7 lifecycle, same as setup: only when a browser actually
 	// loaded the assistant does the run keep it alive in a bounded way for
 	// the final page; automation without a browser exits immediately.
 	if assistant != nil && keepAssistantForFinalPage(*uiMode, assistant.Visited(), ctx) {
 		fmt.Fprintln(stdout, "The local assistant stays available briefly so the browser can show the final page; it then closes itself (or use its Close button).")
-		assistant.Finish(err)
+		assistant.Finish(webOutcomeErr)
 		assistant.WaitClosed(ctx)
 	}
 	if err != nil {
@@ -512,6 +658,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		GitHub:  common.githubClient(),
 		Mistral: common.mistralClient(),
 	})
+	fmt.Fprintf(stdout, "CLI version: %s (local binary; independent from the worker release)\n", Version)
 	report.Write(stdout)
 	if !report.OK() {
 		return fmt.Errorf("doctor found failing checks (nothing was modified)")

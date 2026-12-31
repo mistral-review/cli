@@ -95,7 +95,11 @@ delivery; use the resume and doctor commands printed there.
 Both `setup` and `update` web runs use this lifecycle, and the final pages
 name the command that actually ran: an update run renders its own outcome,
 its own resume command (`mistral-review update --release-version X.Y.Z`) and
-only the stages an update re-runs — never setup instructions.
+only the stages an update re-runs — never setup instructions. For issue #17
+discovery, `X.Y.Z` must be the **resolved** candidate (or the explicit pin),
+never a freshly rediscovered target on retry; non-deploy outcomes must not
+render a successful deployment. `self-update` is terminal-only and starts no
+assistant.
 
 ### Close endpoint security
 
@@ -144,6 +148,13 @@ only the stages an update re-runs — never setup instructions.
   withheld because they may echo secrets.
 - Release archives are scanned for credential-like files before use, and the
   directory sent to Mistral is isolated from the state directory.
+- Issue #17 `self-update` is deliberately independent of this credential
+  system: it reads no state directory or Mistral credentials, makes only
+  unauthenticated official GitHub HTTPS requests, and mutates no remote
+  deployment or GitHub App; its staged `version` subprocess receives a filtered
+  environment with credential-like variables removed. Only the running
+  executable is replaced; see
+  [release-contract.md](release-contract.md#cli-self-update-issue-17).
 
 ## Response headers and embedded assets
 
@@ -178,6 +189,8 @@ journey coverage remains a validation item in [limits.md](limits.md).
   can exercise real executable and form behavior without real accounts, but
   they do not prove live GitHub/Mistral API schemas, permissions or review
   delivery. See [e2e.md](e2e.md) and [limits.md](limits.md).
+- Issue #17 self-update and discovery are documented from source and
+  fake-endpoint contracts only, not live validation.
 - Payload encryption on the Mistral side is not enabled by the worker; review
   Mistral's payload-encryption guidance before sending repositories or
   credentials that require it.

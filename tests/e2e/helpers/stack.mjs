@@ -73,6 +73,19 @@ function workerArchive(version) {
   ]);
 }
 
+function workerRelease(version) {
+  const asset = `mistral-review-workflow_${version}.tar.gz`;
+  return {
+    tag_name: `v${version}`,
+    name: `v${version}`,
+    draft: false,
+    prerelease: false,
+    published_at: '2024-01-01T00:00:00Z',
+    body: version === '0.1.0' ? '' : 'minimum-cli-version: 0.1.0',
+    assets: [{ name: asset }, { name: 'checksums.txt' }]
+  };
+}
+
 export class FakeStack {
   constructor(runtime, root) {
     this.runtime = runtime;
@@ -177,6 +190,15 @@ export class FakeStack {
   }
 
   handleGitHub(req, res, body, url) {
+    const tagMatch = url.pathname.match(/^\/repos\/mistral-review\/workflow\/releases\/tags\/v(\d+\.\d+\.\d+)$/);
+    if (req.method === 'GET' && tagMatch && ['0.1.0', '0.1.1'].includes(tagMatch[1])) {
+      json(res, 200, workerRelease(tagMatch[1]));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/repos/mistral-review/workflow/releases') {
+      json(res, 200, ['0.1.1', '0.1.0'].map((version) => workerRelease(version)));
+      return;
+    }
     if (req.method === 'POST' && /^\/app-manifests\/[^/]+\/conversions$/.test(url.pathname)) {
       json(res, 201, {
         id: 42,

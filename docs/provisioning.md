@@ -12,6 +12,12 @@
 > **Release availability:** CLI binary releases and worker releases are
 > published independently. Verify both before creating anything for a new
 > installation, as described below.
+>
+> **Issue #17 (source only, no published release yet):** `self-update`, worker
+> discovery, `--allow-downgrade` and `version --worker` are not in published
+> v0.1.0. On v0.1.0 or older, bootstrap/upgrade with the official installer and
+> keep using explicit `update --release-version X.Y.Z`. Policy:
+> [release-contract.md](release-contract.md#version-compatibility).
 
 This is the procedure implemented by `mistral-review setup`. The deployment
 step currently wraps the external Mistral CLI (`mistral apps deploy`); the
@@ -35,6 +41,15 @@ create resources to work around a refusal.
      manually create resources to "help".
    - **Diagnose an existing installation:** run `mistral-review doctor`; it is
      read-only and never displays secret values.
+   - **Upgrade the CLI:** on published v0.1.0 or older, use the official
+     installer in step 5; in an issue #17 release, `mistral-review self-update`
+     (optionally `--version X.Y.Z`) replaces only the local binary and needs no
+     Mistral credentials.
+   - **Update the worker:** on v0.1.0, require
+     `mistral-review update --release-version X.Y.Z`; in an issue #17 release,
+     omitting the pin discovers the newest compatible stable worker. Relay the
+     installed/target versions, recorded target and billing warning, and obtain
+     explicit confirmation; declining sends no deployment.
 3. **Check release availability - CLI and worker independently.** A present
    CLI binary says nothing about whether the requested worker release exists.
    Distinguish HTTP 404 from an inconclusive network error. These checks gate
@@ -49,8 +64,10 @@ create resources to work around a refusal.
      `irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex`
 
    Both installers are user-space and verify the downloaded **archive**
-   against `checksums.txt` before extraction. `curl`/`irm` only bootstrap the
-   installer. If no usable CLI release exists, build from source in a clone
+   against `checksums.txt` before extraction. They are the required bootstrap
+   and upgrade path for published v0.1.0/older CLIs and the fallback when
+   issue #17 self-update is unavailable or fails. `curl`/`irm` only bootstrap
+   the installer. If no usable CLI release exists, build from source in a clone
    with Go 1.24+: `go build -o mistral-review ./cmd/mistral-review`. A local
    build still needs a published worker release for setup.
 6. **Verify the installation.** Open a fresh terminal (the Windows installer
@@ -118,7 +135,11 @@ create resources to work around a refusal.
 
 CLI binary releases (`mistral-review/cli`) and worker releases
 (`mistral-review/workflow`) use separate release processes. Publishing one
-never publishes the other.
+never publishes the other. These manual checks remain the bootstrap path for a
+new setup and for published v0.1.0, whose `update` requires an explicit pin;
+issue #17 releases can instead let `update` discover a compatible worker
+itself — do not substitute an arbitrary "latest" tag when discovery refuses a
+release or the network check is inconclusive.
 
 1. **CLI.** Query
    `https://api.github.com/repos/mistral-review/cli/releases/latest`, or
@@ -127,12 +148,14 @@ never publishes the other.
    `mistral-review_X.Y.Z_<os>_<arch>` archive (`.zip` on Windows) and
    `checksums.txt`; a `tag_name` alone is not proof that the needed assets are
    present.
-2. **Worker.** Query
+2. **Worker.** For setup or an explicit pin, query
    `https://api.github.com/repos/mistral-review/workflow/releases/tags/vX.Y.Z`
-   for the exact requested tag, or the default `0.1.0`. The release must list
-   both `mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`. `setup`
-   downloads the worker archive from this release and verifies its SHA256
-   before extraction.
+   for the exact requested tag, or the setup default `0.1.0`. The release must
+   list both `mistral-review-workflow_X.Y.Z.tar.gz` and `checksums.txt`.
+   `setup` and `update` download the worker archive from this release and
+   verify its SHA256 before extraction. In issue #17 releases, an explicit pin
+   also needs the compatibility policy under [`update`](#update); discovery
+   checks the official release list and those rules for you.
 
 For each check:
 
@@ -195,6 +218,14 @@ installer:
   interactive web run it remains available for a bounded period or until the
   user closes it; terminal and automation runs close the assistant immediately.
   A final page is not end-to-end proof: check a real pull-request review.
+
+For **issue #17** worker updates, `mistral-review update --ui web` uses this
+same assistant: the page shows the recorded installed version, resolved target,
+recorded deployment target and billing warning, then waits for explicit
+confirmation; non-deploy outcomes deploy nothing, and the resume command
+contains the **resolved** version so retrying cannot discover a different
+target. `self-update` is terminal-only; published v0.1.0 has neither discovery
+nor self-update.
 
 The form token, Origin, Host and prompt-ID protections are described in
 [security.md](security.md). The terminal alternative and SSH requirements are
@@ -451,12 +482,68 @@ ownership model, legacy migration and validation limits.
 
 ## `update`
 
-`mistral-review update --release-version X.Y.Z` requires an explicit worker
-version and an existing eligible installation. It defaults to the terminal UI
-and runs light preflight, release fetch/verification, deploy on the same
-target, secrets re-application and verification. It does not recreate the
-GitHub App, webhook, trigger or installation and does not intentionally touch
+> **Release gate:** published v0.1.0 requires
+> `mistral-review update --release-version X.Y.Z` and uses the official
+> installer for CLI upgrades. Discovery, `--allow-downgrade`, `self-update` and
+> `version --worker` exist only in a CLI release that includes issue #17 (none
+> published yet).
+
+Update requires an existing eligible installation. It defaults to the terminal
+UI; `--ui web` uses the loopback assistant over the same engine and state. It
+runs light preflight, release fetch/verification, deploy on the same target,
+secrets re-application and verification. `--from-disk` remains the default and
+is experimental in the external Mistral CLI; the manual pushed-commit fallback
+in the deploy step is unchanged. Update does not recreate the GitHub App,
+webhook, trigger or installation and does not intentionally touch
 `credentials.json`.
+
+```bash
+# issue #17: discover the newest compatible stable worker; terminal (default)
+mistral-review update
+
+# issue #17: the same discovery/plan/consent flow in the web assistant
+mistral-review update --ui web
+
+# explicit worker target (the only form on published v0.1.0)
+mistral-review update --release-version 0.1.1
+mistral-review update --ui web --release-version 0.1.1
+
+# issue #17: explicit older worker; separate opt-in, not a policy bypass
+mistral-review update --release-version 0.1.0 --allow-downgrade
+```
+
+The version numbers are syntax examples, not evidence that those releases exist
+or are compatible. Worker update needs the usual Mistral login session and
+provisioning key; CLI `self-update` is the separate credential-free local
+operation (see
+[release-contract.md](release-contract.md#cli-self-update-issue-17)).
+
+### Discovery versus an explicit worker pin
+
+- **No `--release-version` (issue #17):** discovery considers only official
+  `mistral-review/workflow` published stable releases with the versioned worker
+  archive and `checksums.txt`; it selects the newest **compatible** release and
+  never downgrades.
+- **Explicit `--release-version X.Y.Z`:** the requested target and existing
+  resume behavior are preserved under the same policy; pinning does not bypass
+  it.
+- **Compatibility (fail-closed):** worker `0.1.0` is the reviewed baseline;
+  later versions need a reviewed entry in the running CLI or a valid satisfied
+  `minimum-cli-version: X.Y.Z` marker. Missing, malformed or duplicate metadata
+  is refused; a `dev`/unknown CLI cannot bypass a declared minimum. If a newer
+  worker requires a newer CLI, upgrade the CLI first, then rerun `update`.
+- **Downgrades:** an explicit older pin is refused unless `--allow-downgrade`
+  is also present; the flag never applies to discovery or bypasses checks.
+
+Full policy: [release-contract.md](release-contract.md#version-compatibility).
+
+### Plan, consent and update safety
+
+Before deployment, terminal and web modes show the recorded installed worker
+version, the discovered or pinned target, the recorded deployment target and
+the billing warning; the engine revalidates the target and asks for the normal
+explicit billed-deploy confirmation. Declining sends no deployment, and
+discovery alone never authorizes an unattended remote deploy.
 
 Update safety rules:
 
@@ -470,16 +557,44 @@ Update safety rules:
   namespaced ownership, confirmation, intent and read-back checks. Existing
   App/config/webhook/trigger identities are preserved; a changed secret value
   still requires explicit confirmation and may require a manual restart.
+- **Pending-target resume (issue #17).** An interrupted update records its
+  target separately from the active version. Reuse the same
+  `--home`/`MISTRAL_REVIEW_HOME` and rerun the printed pinned command; omitting
+  the pin resumes that recorded target rather than discovering a newer one, and
+  a different pin is refused.
 - **Ambiguity guards.** A step that reached remote calls and then failed or
   was interrupted is ambiguous on resume. Reconciliation is mandatory before
-  retrying; a persistence failure stops the run before further action.
+  retrying; a persistence failure stops the run before further action. If no
+  pending target was recorded, do not guess one from a newer release.
 
-For v0.1.0 and other legacy installations, see
-[release-contract.md](release-contract.md#version-compatibility): an old state
-file can be readable while still lacking the stable IDs or deployment block
-required for a safe automatic update.
+### Outcome and recovery examples
+
+| Reported outcome | What it means | Action |
+| --- | --- | --- |
+| Already up to date | No newer compatible stable worker was selected | No redeploy. Inspect `version --worker` (issue #17) or doctor; verify the actual remote version in Studio. |
+| Declined confirmation | You refused the billed deploy | Nothing was deployed. Rerun the printed resolved/pinned command only when ready. |
+| CLI upgrade required | The candidate declares an unsatisfied or unverifiable minimum CLI | Upgrade the CLI (`self-update` in issue #17 releases, else the installer), then rerun `mistral-review update`; do not pin around the requirement. |
+| No compatible release / malformed or missing metadata | Compatibility cannot be proven | Do not assume `0.1.x` compatibility; choose a baseline/reviewed/satisfied-marker release or upgrade the CLI. |
+| Network or release-metadata error | Discovery was inconclusive, not proof of absence | Fix connectivity/rate limiting and rerun the same command; do not substitute an arbitrary tag. |
+| Checksum/archive verification failure | Integrity or archive contract failed | Nothing is extracted; the previous active release remains recorded. Do not bypass SHA256 or safety scans. |
+| Ambiguous target or remote outcome | A previous remote call may have applied | Stop. Reconcile Studio > Deployments/Secrets and local state, then use the printed pinned resume command on the same home; never recreate resources to work around the guard. |
+
+For v0.1.0 and other legacy installations, an old state file can be readable
+while still lacking the stable IDs or deployment block required for a safe
+automatic update. Follow the guarded migration rules in
+[release-contract.md](release-contract.md#reading-and-migrating-v010-installations)
+rather than guessing a billable target. No live discovered-update journey is
+claimed by these examples; see [limits.md](limits.md).
 
 ## `doctor`
+
+`mistral-review version` prints only the local CLI binary version. In issue #17
+releases, `mistral-review version --worker` also prints the worker version
+**recorded in local state** and any interrupted target with its pinned resume
+command. Neither output verifies the actual remote deployment version: the
+documented Mistral deployment API does not expose it, so doctor marks the remote
+version **unverified** and points to Mistral Studio > Deployments for manual
+confirmation.
 
 Read-only diagnostics cover local state and credential presence/permissions
 (values never displayed), the Mistral CLI and authentication, API-key
