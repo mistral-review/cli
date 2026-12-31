@@ -1353,10 +1353,10 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	// legacy file couldn't be migrated — deploying without credentials
 	// would create a worker that can never authenticate to GitHub.
 	if e.creds == nil {
-		return fmt.Errorf("deploy: refusing to proceed without GitHub App credentials — resolve the credential vault backend issue or re-run setup to recreate the GitHub App credentials")
+		return fmt.Errorf("deploy: refusing to proceed without GitHub App credentials — the credential vault backend may be unavailable or entries may be missing. To recover: (1) resolve the vault backend issue (unlock keychain, start Secret Service, or use --credentials-backend file), then (2) if the github_app step shows as completed but credentials are missing, clear that step's status in state.json (set steps.github_app.status to \"pending\") and re-run `mistral-review setup` to recreate the GitHub App credentials")
 	}
 	if e.creds.PEM == "" || e.creds.GitHubAppID == 0 {
-		return fmt.Errorf("deploy: refusing to proceed with incomplete GitHub App credentials (missing PEM or App ID) — re-run setup to recreate the GitHub App credentials")
+		return fmt.Errorf("deploy: refusing to proceed with incomplete GitHub App credentials (missing PEM or App ID) — the stored credentials are corrupted or incomplete. To recover: clear the github_app step status in state.json (set steps.github_app.status to \"pending\") and re-run `mistral-review setup` to recreate the GitHub App credentials")
 	}
 	a := e.answers()
 	if a.Organization == "" || a.Workspace == "" {

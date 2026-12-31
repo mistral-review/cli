@@ -113,6 +113,12 @@ func (c *CredentialStore) EnsureInstallationIDPersisted() error {
 	}
 	// Record the canonical (symlink-resolved) state directory so aliases
 	// of the same physical directory compare equal on future checks.
+	// NOTE: This function does NOT refuse on mismatch — the P0 protection
+	// against copied-directory takeover is in MigrateLegacyCredentials
+	// (which checks CheckStateDirectoryMismatch BEFORE calling this function)
+	// and in LoadCredentials/DeleteCredentials (which check before access).
+	// Refusing here would break legitimate path canonicalization (e.g.
+	// Windows 8.3 short names resolved by EvalSymlinks).
 	abs := resolvedDir(c.stateStore.Dir())
 	if existing, _ := st.Config[ConfigKeyCredentialsStateDir].(string); existing != abs {
 		st.Config[ConfigKeyCredentialsStateDir] = abs
@@ -253,7 +259,7 @@ func (c *CredentialStore) LoadCredentials() (*Credentials, error) {
 	if mismatchErr := c.CheckStateDirectoryMismatch(); mismatchErr != nil {
 		var mismatch *StateDirectoryMismatchError
 		if errors.As(mismatchErr, &mismatch) {
-			return nil, fmt.Errorf("state: state directory mismatch: state.json was recorded for %q but the current directory resolves to %q; the state directory may have been copied or moved — restore the original --home path, or explicitly confirm the move to adopt the new location", mismatch.RecordedDir, mismatch.CurrentDir)
+			return nil, fmt.Errorf("state: state directory mismatch: state.json was recorded for %q but the current directory resolves to %q; the state directory may have been copied or moved — restore the original --home path, or if this is a legitimate move, rerun with --adopt-state-dir to explicitly confirm and update the recorded path", mismatch.RecordedDir, mismatch.CurrentDir)
 		}
 		return nil, mismatchErr
 	}
@@ -574,7 +580,7 @@ func (c *CredentialStore) DeleteCredentials() error {
 	if mismatchErr := c.CheckStateDirectoryMismatch(); mismatchErr != nil {
 		var mismatch *StateDirectoryMismatchError
 		if errors.As(mismatchErr, &mismatch) {
-			return fmt.Errorf("state: refuse to delete credentials: state.json was recorded for directory %q but the current directory resolves to %q; the state directory may have been copied — refusing to delete entries that belong to the original installation. If this is a legitimate move, confirm it explicitly before uninstalling", mismatch.RecordedDir, mismatch.CurrentDir)
+			return fmt.Errorf("state: refuse to delete credentials: state.json was recorded for directory %q but the current directory resolves to %q; the state directory may have been copied — refusing to delete entries that belong to the original installation. If this is a legitimate move, rerun with --adopt-state-dir first", mismatch.RecordedDir, mismatch.CurrentDir)
 		}
 		return mismatchErr
 	}
@@ -652,6 +658,20 @@ func (c *CredentialStore) LegacyCredentialsPresent() bool {
 //
 // Returns (migrated, error). When no legacy file exists, returns (false, nil).
 func (c *CredentialStore) MigrateLegacyCredentials() (bool, error) {
+	// P0: Check state directory mismatch BEFORE any vault or metadata
+	// access. A copied state directory must not be able to rebind to the
+	// copy and delete the original installation's vault entries during
+	// migration or rollback. The check must happen before EnsureInstallationIDPersisted
+	// (which would otherwise overwrite the recorded directory with the
+	// copy's path) and before any vault read/write.
+	if mismatchErr := c.CheckStateDirectoryMismatch(); mismatchErr != nil {
+		var mismatch *StateDirectoryMismatchError
+		if errors.As(mismatchErr, &mismatch) {
+			return false, fmt.Errorf("state: migrate: refuse to migrate from a copied or moved state directory: state.json was recorded for %q but the current directory resolves to %q — refusing to touch vault entries that belong to the original installation. If this is a legitimate move, rerun with --adopt-state-dir", mismatch.RecordedDir, mismatch.CurrentDir)
+		}
+		return false, fmt.Errorf("state: migrate: cannot verify state directory identity: %w", mismatchErr)
+	}
+
 	legacyPath := filepath.Join(c.stateStore.Dir(), CredentialsFile)
 	if _, err := os.Lstat(legacyPath); err != nil {
 		if os.IsNotExist(err) {

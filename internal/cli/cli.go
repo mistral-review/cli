@@ -221,6 +221,7 @@ type commonFlags struct {
 	githubAPIURL       string
 	mistralAPIURL      string
 	credentialsBackend string
+	adoptStateDir      bool
 }
 
 func addCommonFlags(fs *flag.FlagSet) *commonFlags {
@@ -230,6 +231,7 @@ func addCommonFlags(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.githubAPIURL, "github-api-url", envOr("MISTRAL_REVIEW_GITHUB_API_URL", github.DefaultAPIBase), "GitHub API base URL")
 	fs.StringVar(&c.mistralAPIURL, "mistral-api-url", envOr("MISTRAL_REVIEW_MISTRAL_API_URL", mistralapi.DefaultBaseURL), "Mistral API base URL")
 	fs.StringVar(&c.credentialsBackend, "credentials-backend", envOr("MISTRAL_REVIEW_CREDENTIALS_BACKEND", "auto"), "credential storage backend: auto (prefer native OS vault; FAILS with guidance when unavailable — never silent plaintext) or file (explicit restricted-file opt-in for headless/CI)")
+	fs.BoolVar(&c.adoptStateDir, "adopt-state-dir", false, "explicitly adopt the current state directory after a legitimate move (updates recorded path only; never touches vault entries)")
 	return c
 }
 
@@ -268,11 +270,63 @@ var newVaultBackend = newVaultBackendDefault
 // native vault available; the overwrite guard requires explicit confirmation
 // via SaveCredentialsOverwrite.
 func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store, error) {
+	// Save the explicit flag value before any override.
+	explicitFlag := name
+
 	// If state.json already records a backend, honor it: never silently
 	// switch backends underneath an existing installation.
+	// P2b: EXCEPTION — when the user EXPLICITLY requests "file" and the
+	// recorded backend is a native one, check whether the native backend
+	// is confirmed empty (no entries). If empty, honor the explicit file
+	// opt-in (e.g. recovering from a failed native setup). If entries
+	// remain or emptiness cannot be verified, the recorded backend still
+	// wins — no silent fallback.
+	recordedBackend := ""
 	if st != nil {
 		if r, ok := st.Config[state.ConfigKeyCredentialsBackend].(string); ok && r != "" {
+			recordedBackend = r
 			name = r
+		}
+	}
+	// P2b: explicit file flag overrides recorded native backend ONLY when
+	// the native backend is confirmed empty. Check the EXPLICIT flag value,
+	// not the overridden name.
+	if explicitFlag == "file" && recordedBackend != "" && recordedBackend != "file" {
+		// User explicitly requested file, but a native backend is recorded.
+		// Check if the native backend has any entries for this installation.
+		nativeStore := vault.NewKeyringStore()
+		installationID := ""
+		if st != nil {
+			if id, ok := st.Config[state.ConfigKeyCredentialsInstallationID].(string); ok {
+				installationID = id
+			}
+		}
+		if installationID != "" {
+			ns, nsErr := vault.NewNamespaced(nativeStore, installationID)
+			if nsErr == nil {
+				hasEntries := false
+				canVerify := true
+				for _, field := range vault.Fields {
+					_, getErr := ns.Get(field)
+					if getErr == nil {
+						hasEntries = true
+						break
+					}
+					if !errors.Is(getErr, vault.ErrNotFound) {
+						// Can't verify emptiness (locked, unavailable, etc.)
+						canVerify = false
+						break
+					}
+				}
+				if hasEntries {
+					return nil, fmt.Errorf("state: recorded backend %q still holds credential entries for this installation — refusing to switch to file backend; refusing to orphan existing secrets. Migrate or delete the native entries first", recordedBackend)
+				}
+				if !canVerify {
+					return nil, fmt.Errorf("state: cannot verify whether recorded backend %q is empty (locked/unavailable) — refusing to switch to file backend; refusing to risk orphaning secrets. Resolve the backend issue first", recordedBackend)
+				}
+				// Native backend confirmed empty — honor explicit file opt-in.
+				name = "file"
+			}
 		}
 	}
 	switch name {
@@ -383,7 +437,19 @@ func (c *commonFlags) credentialStoreReadOnly() (*state.CredentialStore, error) 
 		}
 	}
 	backend := newVaultBackendReadOnly(name, store.Dir())
-	return state.NewCredentialStore(store, backend, "")
+	cs, err := state.NewCredentialStore(store, backend, "")
+	if err != nil {
+		return nil, err
+	}
+	// P1: Explicit adoption path for legitimate state directory moves.
+	if c.adoptStateDir {
+		if mismatchErr := cs.CheckStateDirectoryMismatch(); mismatchErr != nil {
+			if err := cs.AdoptStateDirectory(); err != nil {
+				return nil, fmt.Errorf("state: adoption failed: %w", err)
+			}
+		}
+	}
+	return cs, nil
 }
 
 // credentialStore builds the installation-scoped credential store for this
@@ -404,7 +470,22 @@ func (c *commonFlags) credentialStore() (*state.CredentialStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return state.NewCredentialStore(store, backend, "")
+	cs, err := state.NewCredentialStore(store, backend, "")
+	if err != nil {
+		return nil, err
+	}
+	// P1: Explicit adoption path for legitimate state directory moves.
+	// When --adopt-state-dir is set and a mismatch is detected, update the
+	// recorded directory after verifying installation identity. Never
+	// touches vault entries.
+	if c.adoptStateDir {
+		if mismatchErr := cs.CheckStateDirectoryMismatch(); mismatchErr != nil {
+			if err := cs.AdoptStateDirectory(); err != nil {
+				return nil, fmt.Errorf("state: adoption failed: %w", err)
+			}
+		}
+	}
+	return cs, nil
 }
 
 func (c *commonFlags) githubClient() *github.Client {

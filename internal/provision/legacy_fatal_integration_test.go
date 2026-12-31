@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -188,4 +189,44 @@ func TestProvisionNew_NoLegacyFile_NotFatal(t *testing.T) {
 		t.Error("FAIL: New() returned nil engine on fresh install")
 	}
 	t.Logf("PASS: fresh install (no legacy file) correctly succeeds")
+}
+
+// TestP2c_DeployRefusalMessageActionable verifies that the deploy refusal
+// error message provides accurate, actionable recovery instructions — not
+// a dead-end "rerun setup" that skips the completed github_app step.
+func TestP2c_DeployRefusalMessageActionable(t *testing.T) {
+	h := newHarness(t)
+
+	// Create an engine with NO credentials (simulating missing vault entries).
+	engine, err := New(h.deps)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// stepDeploy checks nil creds FIRST, before anything else. Call it
+	// directly — it should refuse immediately with an actionable message.
+	err = engine.stepDeploy(context.Background(), SetupOptions{FromDisk: true})
+	if err == nil {
+		t.Fatal("FAIL P2c: stepDeploy should refuse with nil credentials")
+	}
+
+	errMsg := err.Error()
+
+	// The message must NOT say just "re-run setup" (dead end — setup skips
+	// the completed github_app step).
+	if strings.Contains(errMsg, "re-run setup to recreate") && !strings.Contains(errMsg, "clear") && !strings.Contains(errMsg, "pending") {
+		t.Errorf("FAIL P2c: message is a dead end — says 're-run setup' without explaining how to reset the completed step: %s", errMsg)
+	}
+
+	// The message must provide actionable recovery: either mention clearing
+	// the step status, or mention resolving the vault backend issue.
+	hasActionableGuidance := strings.Contains(errMsg, "clear") ||
+		strings.Contains(errMsg, "pending") ||
+		strings.Contains(errMsg, "vault backend") ||
+		strings.Contains(errMsg, "--credentials-backend")
+	if !hasActionableGuidance {
+		t.Errorf("FAIL P2c: message lacks actionable recovery guidance: %s", errMsg)
+	}
+
+	t.Logf("PASS P2c: deploy refusal message is actionable: %s", errMsg)
 }

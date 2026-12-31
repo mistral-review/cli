@@ -156,3 +156,81 @@ func TestNewVaultBackendReadOnlyDefault(t *testing.T) {
 		}
 	}
 }
+
+// TestP2b_ExplicitFileFlagHonoredWhenNativeEmpty verifies that when the
+// user explicitly passes --credentials-backend file and the recorded native
+// backend is confirmed empty (0 entries), the explicit file opt-in is
+// honored. This is the P2b fix: previously the recorded backend always won,
+// blocking recovery from a failed native setup.
+func TestP2b_ExplicitFileFlagHonoredWhenNativeEmpty(t *testing.T) {
+	keyring.MockInit()
+	defer keyring.MockInit()
+
+	st := state.NewState(time.Now())
+	st.Config[state.ConfigKeyCredentialsBackend] = "keychain"
+	st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id"
+
+	// Explicit "file" flag with recorded "keychain" backend that is empty.
+	// Should honor the explicit file opt-in.
+	backend, err := newVaultBackendDefault("file", t.TempDir(), st)
+	if err != nil {
+		t.Fatalf("FAIL P2b: explicit file flag should be honored when native backend is empty: %v", err)
+	}
+	if backend.BackendName() != vault.FileStoreName {
+		t.Errorf("FAIL P2b: expected file backend, got %q", backend.BackendName())
+	}
+}
+
+// TestP2b_ExplicitFileFlagRefusedWhenNativeHasEntries verifies that when
+// the recorded native backend has entries, the explicit file flag is
+// refused (no silent fallback that would orphan secrets).
+func TestP2b_ExplicitFileFlagRefusedWhenNativeHasEntries(t *testing.T) {
+	keyring.MockInit()
+	defer keyring.MockInit()
+
+	// Pre-populate the mock keyring with an entry for this installation.
+	ks := vault.NewKeyringStore()
+	ns, err := vault.NewNamespaced(ks, "test-install-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ns.Set(vault.FieldPEM, "existing-pem"); err != nil {
+		t.Fatal(err)
+	}
+
+	st := state.NewState(time.Now())
+	st.Config[state.ConfigKeyCredentialsBackend] = "keychain"
+	st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id"
+
+	// Explicit "file" flag with recorded "keychain" backend that HAS entries.
+	// Should be REFUSED.
+	_, err = newVaultBackendDefault("file", t.TempDir(), st)
+	if err == nil {
+		t.Error("FAIL P2b: explicit file flag should be refused when native backend has entries")
+	}
+	if !strings.Contains(err.Error(), "still holds") && !strings.Contains(err.Error(), "orphan") {
+		t.Errorf("FAIL P2b: error should mention entries/orphaning, got: %v", err)
+	}
+}
+
+// TestP2b_ExplicitFileFlagRefusedWhenNativeUnverifiable verifies that when
+// the recorded native backend cannot be verified (locked/unavailable), the
+// explicit file flag is refused.
+func TestP2b_ExplicitFileFlagRefusedWhenNativeUnverifiable(t *testing.T) {
+	keyring.MockInitWithError(errors.New("exit status 36")) // locked
+	defer keyring.MockInit()
+
+	st := state.NewState(time.Now())
+	st.Config[state.ConfigKeyCredentialsBackend] = "keychain"
+	st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id"
+
+	// Explicit "file" flag with recorded "keychain" backend that is locked.
+	// Should be REFUSED (can't verify emptiness).
+	_, err := newVaultBackendDefault("file", t.TempDir(), st)
+	if err == nil {
+		t.Error("FAIL P2b: explicit file flag should be refused when native backend is unverifiable")
+	}
+	if !strings.Contains(err.Error(), "cannot verify") && !strings.Contains(err.Error(), "unverifiable") {
+		t.Errorf("FAIL P2b: error should mention verification failure, got: %v", err)
+	}
+}

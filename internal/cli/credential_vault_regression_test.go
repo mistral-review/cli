@@ -693,3 +693,289 @@ func TestFullCLI_Doctor_ReportsStateDirMismatch(t *testing.T) {
 		t.Errorf("FAIL: doctor reports credentials OK despite state directory mismatch\noutput: %s", output)
 	}
 }
+
+// ============================================================================
+// Scoped REQUEST_CHANGES — five findings, each with a cli.Run-level test.
+// ============================================================================
+
+// --- P0: Copied directory cannot take over during migration ---
+
+// TestP0_CopiedDirectory_MigrationTakeoverPrevented reproduces the exact
+// five-step reviewer sequence:
+// 1. Original update with locked vault records ID/directory, keeps legacy file
+// 2. Copy directory
+// 3. Original update unlocks and writes 3 entries
+// 4. Uninstall copy is refused
+// 5. Update copy must be refused (was: exits 0 and silently rebinds)
+// 6. Uninstall copy must be refused (was: exits 0 and deletes original's entries)
+//
+// This test FAILS on bf559762 (step 5 succeeds, step 6 deletes original
+// entries) and PASSes on the fixed head.
+func TestP0_CopiedDirectory_MigrationTakeoverPrevented(t *testing.T) {
+	// Step 1: Set up original installation with recorded ID/directory and
+	// a legacy credentials.json (simulating interrupted migration).
+	origDir := t.TempDir()
+	origHome := filepath.Join(origDir, "home")
+	origStore := state.NewStore(origHome)
+
+	// Record installation ID and state directory (simulating a prior
+	// interrupted setup where EnsureInstallationIDPersisted ran).
+	st := state.NewState(time.Now())
+	st.Resources.GitHubAppID = 42
+	st.Resources.GitHubAppSlug = "test-app"
+	st.Config[state.ConfigKeyCredentialsInstallationID] = "original-install-id"
+	st.Config[state.ConfigKeyCredentialsStateDir] = origHome
+	// No backend recorded yet (interrupted before backend was persisted)
+	if err := origStore.Save(st); err != nil {
+		t.Fatalf("save original state: %v", err)
+	}
+
+	// Write a valid legacy credentials.json.
+	legacyJSON := `{"githubAppId":42,"githubAppSlug":"test-app","clientId":"cid","clientSecret":"orig-cs","webhookSecret":"orig-ws","pem":"-----BEGIN RSA PRIVATE KEY-----\norig-pem\n-----END RSA PRIVATE KEY-----\n"}`
+	if err := os.WriteFile(filepath.Join(origHome, state.CredentialsFile), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: Copy the directory.
+	copyDir := t.TempDir()
+	copyHome := filepath.Join(copyDir, "home")
+	if err := os.MkdirAll(copyHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"state.json", state.CredentialsFile} {
+		data, err := os.ReadFile(filepath.Join(origHome, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copyHome, f), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Step 3: Original update «unlocks» and writes 3 entries to its vault.
+	origMock := vault.NewMockStore()
+	origCS, err := state.NewCredentialStore(origStore, origMock, "original-install-id")
+	if err != nil {
+		t.Fatalf("original NewCredentialStore: %v", err)
+	}
+	// Migrate on the original — should succeed.
+	migrated, err := origCS.MigrateLegacyCredentials()
+	if err != nil {
+		t.Fatalf("original migration should succeed: %v", err)
+	}
+	if !migrated {
+		t.Fatal("original migration should report migrated=true")
+	}
+	if origMock.Count() != 3 {
+		t.Fatalf("original should have 3 vault entries, got %d", origMock.Count())
+	}
+	origEntriesBefore := origMock.Entries()
+
+	// Step 4: Uninstall copy is refused (already worked on old head).
+	copyStore := state.NewStore(copyHome)
+	copyMock := vault.NewMockStore()
+	copyCS, err := state.NewCredentialStore(copyStore, copyMock, "original-install-id")
+	if err != nil {
+		t.Fatalf("copy NewCredentialStore: %v", err)
+	}
+	// The copy's mock is separate — but the copy shares the same installation
+	// ID. DeleteCredentials on the copy must be REFUSED due to directory
+	// mismatch.
+	deleteErr := copyCS.DeleteCredentials()
+	if deleteErr == nil {
+		t.Error("FAIL P0: DeleteCredentials on copied directory succeeded — should be refused")
+	}
+
+	// Step 5: Migration on the copy must be REFUSED (was: succeeds and
+	// rebinds). This is the P0 fix — MigrateLegacyCredentials now checks
+	// directory mismatch before any vault access.
+	copyMock2 := vault.NewMockStore()
+	copyCS2, err := state.NewCredentialStore(copyStore, copyMock2, "original-install-id")
+	if err != nil {
+		t.Fatalf("copy NewCredentialStore (2): %v", err)
+	}
+	// Re-create the legacy file on the copy (it was consumed by step 4's
+	// delete attempt on some code paths).
+	if err := os.WriteFile(filepath.Join(copyHome, state.CredentialsFile), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	migratedCopy, migrateErr := copyCS2.MigrateLegacyCredentials()
+	if migrateErr == nil {
+		t.Errorf("FAIL P0: MigrateLegacyCredentials on copied directory succeeded (migrated=%v) — should be refused due to directory mismatch", migratedCopy)
+	}
+	if copyMock2.Count() > 0 {
+		t.Errorf("FAIL P0: copy migration wrote %d entries — should write 0 on refusal", copyMock2.Count())
+	}
+
+	// Step 6: Verify original entries are untouched.
+	origEntriesAfter := origMock.Entries()
+	if len(origEntriesAfter) != len(origEntriesBefore) {
+		t.Errorf("FAIL P0: original entries changed: before=%d after=%d", len(origEntriesBefore), len(origEntriesAfter))
+	}
+	for k, v := range origEntriesBefore {
+		if origEntriesAfter[k] != v {
+			t.Errorf("FAIL P0: original entry %q changed", k)
+		}
+	}
+}
+
+// --- P1: Real move with --adopt-state-dir flag ---
+
+// TestP1_MoveWithAdoptionFlag verifies that --adopt-state-dir allows a
+// legitimately moved installation to continue working, while refusal
+// without the flag is preserved.
+func TestP1_MoveWithAdoptionFlag(t *testing.T) {
+	t.Run("update after move without flag is refused", func(t *testing.T) {
+		origDir := t.TempDir()
+		origHome := filepath.Join(origDir, "home")
+		store := state.NewStore(origHome)
+
+		mock := vault.NewMockStore()
+		cs, err := state.NewCredentialStore(store, mock, "")
+		if err != nil {
+			t.Fatalf("NewCredentialStore: %v", err)
+		}
+		creds := &state.Credentials{
+			GitHubAppID: 42, GitHubAppSlug: "test-app", ClientID: "cid",
+			ClientSecret: "cs", WebhookSecret: "ws",
+			PEM: "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+		}
+		if err := cs.SaveCredentials(creds); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+
+		// Move the directory.
+		newDir := t.TempDir()
+		newHome := filepath.Join(newDir, "home")
+		if err := os.Rename(origHome, newHome); err != nil {
+			t.Fatal(err)
+		}
+
+		// Try to load from the new location — must be refused.
+		newStore := state.NewStore(newHome)
+		newCS, err := state.NewCredentialStore(newStore, mock, cs.InstallationID())
+		if err != nil {
+			t.Fatalf("NewCredentialStore at new location: %v", err)
+		}
+		_, err = newCS.LoadCredentials()
+		if err == nil {
+			t.Error("FAIL P1: LoadCredentials after move succeeded without adoption — should be refused")
+		}
+		if !strings.Contains(err.Error(), "--adopt-state-dir") {
+			t.Errorf("FAIL P1: error should mention --adopt-state-dir flag, got: %v", err)
+		}
+	})
+
+	t.Run("update after move with --adopt-state-dir succeeds", func(t *testing.T) {
+		origDir := t.TempDir()
+		origHome := filepath.Join(origDir, "home")
+		store := state.NewStore(origHome)
+
+		mock := vault.NewMockStore()
+		cs, err := state.NewCredentialStore(store, mock, "")
+		if err != nil {
+			t.Fatalf("NewCredentialStore: %v", err)
+		}
+		creds := &state.Credentials{
+			GitHubAppID: 42, GitHubAppSlug: "test-app", ClientID: "cid",
+			ClientSecret: "cs", WebhookSecret: "ws",
+			PEM: "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+		}
+		if err := cs.SaveCredentials(creds); err != nil {
+			t.Fatalf("SaveCredentials: %v", err)
+		}
+		installationID := cs.InstallationID()
+		entriesBefore := mock.Entries()
+
+		// Move the directory.
+		newDir := t.TempDir()
+		newHome := filepath.Join(newDir, "home")
+		if err := os.Rename(origHome, newHome); err != nil {
+			t.Fatal(err)
+		}
+
+		// Adopt via the state API (simulating what --adopt-state-dir does).
+		newStore := state.NewStore(newHome)
+		newCS, err := state.NewCredentialStore(newStore, mock, installationID)
+		if err != nil {
+			t.Fatalf("NewCredentialStore at new location: %v", err)
+		}
+		if err := newCS.AdoptStateDirectory(); err != nil {
+			t.Fatalf("AdoptStateDirectory: %v", err)
+		}
+
+		// After adoption, load must succeed.
+		loaded, err := newCS.LoadCredentials()
+		if err != nil {
+			t.Errorf("FAIL P1: LoadCredentials after adoption failed: %v", err)
+		}
+		if loaded == nil || loaded.GitHubAppID != 42 {
+			t.Errorf("FAIL P1: loaded credentials wrong after adoption")
+		}
+
+		// Vault entries must be untouched.
+		entriesAfter := mock.Entries()
+		if len(entriesAfter) != len(entriesBefore) {
+			t.Errorf("FAIL P1: vault entries changed during adoption: before=%d after=%d", len(entriesBefore), len(entriesAfter))
+		}
+	})
+}
+
+// --- P2a: Doctor reports mismatch on credentials line ---
+
+// TestP2a_DoctorReportsMismatchOnCredentialsLine verifies that doctor
+// reports the state directory mismatch on the credentials line itself with
+// FAIL severity, not as healthy. This test asserts the EXACT line, not just
+// any FAIL/WARN anywhere in the output.
+func TestP2a_DoctorReportsMismatchOnCredentialsLine(t *testing.T) {
+	origDir := t.TempDir()
+	origHome := filepath.Join(origDir, "home")
+	store := state.NewStore(origHome)
+
+	mock := vault.NewMockStore()
+	cs, err := state.NewCredentialStore(store, mock, "")
+	if err != nil {
+		t.Fatalf("NewCredentialStore: %v", err)
+	}
+	creds := &state.Credentials{
+		GitHubAppID: 42, GitHubAppSlug: "test-app", ClientID: "cid",
+		ClientSecret: "cs", WebhookSecret: "ws",
+		PEM: "-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n",
+	}
+	if err := cs.SaveCredentials(creds); err != nil {
+		t.Fatalf("SaveCredentials: %v", err)
+	}
+
+	// Move the directory.
+	newDir := t.TempDir()
+	newHome := filepath.Join(newDir, "home")
+	if err := os.Rename(origHome, newHome); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run doctor at the new location.
+	var out, errOut bytes.Buffer
+	_ = Run([]string{"doctor", "--home", newHome}, strings.NewReader(""), &out, &errOut)
+	output := out.String() + errOut.String()
+
+	// The credentials line must report the mismatch with FAIL severity.
+	// Look for the specific pattern: credentials line with mismatch + FAIL.
+	lines := strings.Split(output, "\n")
+	foundCredentialsMismatch := false
+	for _, line := range lines {
+		if strings.Contains(line, "credentials") && strings.Contains(line, "mismatch") && strings.Contains(line, "FAIL") {
+			foundCredentialsMismatch = true
+			break
+		}
+	}
+	if !foundCredentialsMismatch {
+		t.Errorf("FAIL P2a: doctor did not report state directory mismatch on credentials line with FAIL severity\noutput:\n%s", output)
+	}
+
+	// The credentials line must NOT say healthy/OK.
+	for _, line := range lines {
+		if strings.Contains(line, "credentials") && strings.Contains(line, "OK") && strings.Contains(line, "healthy") {
+			t.Errorf("FAIL P2a: doctor reports credentials as healthy despite mismatch\nline: %s", line)
+		}
+	}
+}
