@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // stubBackgroundQuery replaces the terminal background probe for the duration
@@ -171,6 +173,46 @@ func TestReadBackgroundResponseDeadline(t *testing.T) {
 	dark, ok := parseOSCBackground(resp)
 	if !ok || dark {
 		t.Errorf("parseOSCBackground(%q) = %v,%v, want light (false,true)", resp, dark, ok)
+	}
+}
+
+// TestReadBackgroundResponseSurvivesSignals interrupts the wait repeatedly:
+// signals (the Go runtime sends itself SIGURG for preemption) must neither
+// abort the read nor extend its deadline.
+func TestReadBackgroundResponseSurvivesSignals(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = unix.Kill(unix.Getpid(), unix.SIGURG)
+				time.Sleep(100 * time.Microsecond)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	start := time.Now()
+	resp, err := readBackgroundResponse(int(r.Fd()), 300*time.Millisecond)
+	if err != nil || resp != "" {
+		t.Fatalf("readBackgroundResponse = %q, %v, want empty response and no error", resp, err)
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
+		t.Errorf("interrupted read took %v, want ~300ms deadline", elapsed)
 	}
 }
 
