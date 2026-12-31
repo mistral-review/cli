@@ -63,7 +63,8 @@ func replaceExecutable(ctx context.Context, target, newBinary, wantVersion strin
 	if err := copyFileExclusive(staged, newBinary, mode); err != nil {
 		return fmt.Errorf("self-update: stage the new binary next to %s: %w", target, err)
 	}
-	defer os.Remove(staged) // no-op once the staged file has been renamed
+	//nolint:errcheck // best-effort cleanup; no-op once the staged file has been renamed
+	defer os.Remove(staged)
 
 	// Verify the STAGED binary before the target is touched: if the new
 	// binary does not run or reports the wrong version, the installed
@@ -93,6 +94,7 @@ func replaceExecutable(ctx context.Context, target, newBinary, wantVersion strin
 // which can then inspect a different file if the path was replaced. The
 // handle is closed before returning so the caller can rename the target.
 func statStable(name string) (os.FileInfo, error) {
+	//nolint:gosec // G304: name is the installed binary path resolved by the caller from the local install location
 	f, err := os.Open(name)
 	if err != nil {
 		return nil, err
@@ -115,7 +117,7 @@ func sameFileVersion(before, after os.FileInfo) bool {
 	if !os.SameFile(before, after) {
 		return false
 	}
-	return before.Size() == after.Size() && before.ModTime() == after.ModTime()
+	return before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
 // replaceAtomicUnix replaces target with staged in a single atomic rename.
@@ -138,13 +140,14 @@ func replaceLockedWindows(target, staged, backup string, stderr io.Writer) error
 	}
 	if err := os.Rename(staged, target); err != nil {
 		if rb := os.Rename(backup, target); rb != nil {
-			return fmt.Errorf("self-update: install failed: %v; rollback also failed: %v — the previous binary is preserved at %s", err, rb, backup)
+			return fmt.Errorf("self-update: install failed: %w; rollback also failed: %w — the previous binary is preserved at %s", err, rb, backup)
 		}
 		return fmt.Errorf("self-update: install failed: %w (the previous binary was restored)", err)
 	}
 	// Success. Removing the previous binary is best-effort: on Windows the
 	// updater's own running image cannot be deleted until the process exits.
 	if err := os.Remove(backup); err != nil {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "self-update: note: the previous binary is kept at %s (it could not be removed yet: %v); delete it manually once this process has exited.\n", backup, err)
 	}
 	return nil
@@ -174,21 +177,27 @@ func replacementMode(target, newBinary string) (os.FileMode, error) {
 // file at dst — planted by an attacker racing the random suffix, for
 // instance — is never overwritten; the copy fails instead.
 func copyFileExclusive(dst, src string, mode os.FileMode) error {
+	//nolint:gosec // G304: src is the staged update binary inside the updater own temp directory
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
+	//nolint:errcheck // read-only source file; a close error carries no actionable information
 	defer in.Close()
+	//nolint:gosec // G304: dst is the staging path next to the install target, opened with O_EXCL so a pre-existing file is never overwritten
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
+		//nolint:errcheck,gosec // error path: the copy error is reported and the partial file removed; this close is best-effort
 		out.Close()
+		//nolint:errcheck,gosec // best-effort removal of the partial staging file on the error path
 		os.Remove(dst)
 		return err
 	}
 	if err := out.Close(); err != nil {
+		//nolint:errcheck,gosec // best-effort removal of the staging file after the close error is reported
 		os.Remove(dst)
 		return err
 	}

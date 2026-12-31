@@ -37,6 +37,7 @@ func readPasswordTTY(ctx context.Context, f *os.File) (string, error) {
 	if err := windows.SetConsoleMode(handle, newMode); err != nil {
 		return "", err
 	}
+	//nolint:errcheck // best-effort restore of the saved console mode on return; a deferred call cannot report a failure usefully
 	defer windows.SetConsoleMode(handle, oldMode)
 
 	var line []uint16
@@ -59,6 +60,7 @@ func readPasswordTTY(ctx context.Context, f *os.File) (string, error) {
 			return "", errors.New("terminalui: unexpected wait result on the console input handle")
 		}
 		var n uint32
+		//nolint:gosec // G115: buf is a fixed 256-element slice, so uint32(len(buf)) cannot overflow
 		if err := windows.ReadConsole(handle, &buf[0], uint32(len(buf)), &n, nil); err != nil {
 			return "", err
 		}

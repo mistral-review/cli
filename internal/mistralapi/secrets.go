@@ -185,6 +185,7 @@ func (c *Client) PutWorkspaceSecret(ctx context.Context, workspaceID, name, valu
 	if err != nil {
 		return &WorkspaceSecretWriteError{Err: fmt.Errorf("mistral: PUT %s: %w", path, err)}
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	// The response schema is unused and the body may echo the value. Drain a
 	// bounded amount for connection reuse, but never include it in errors.

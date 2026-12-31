@@ -142,7 +142,7 @@ func (u *routineRecordingUI) ConfirmRoutine(ctx context.Context, message string)
 	u.mu.Lock()
 	u.routineCalls = append(u.routineCalls, message)
 	u.mu.Unlock()
-	return u.fakeUI.Confirm(ctx, message)
+	return u.Confirm(ctx, message)
 }
 
 func (u *routineRecordingUI) routines() []string {
@@ -159,23 +159,23 @@ type enterOnlyUI struct {
 }
 
 func (u *enterOnlyUI) Confirm(ctx context.Context, message string) (bool, error) {
-	u.fakeUI.mu.Lock()
-	u.fakeUI.confirmCalls = append(u.fakeUI.confirmCalls, message)
-	u.fakeUI.mu.Unlock()
+	u.mu.Lock()
+	u.confirmCalls = append(u.confirmCalls, message)
+	u.mu.Unlock()
 	return false, nil
 }
 
 func (u *enterOnlyUI) ConfirmRoutine(ctx context.Context, message string) (bool, error) {
-	u.fakeUI.mu.Lock()
-	u.fakeUI.confirmCalls = append(u.fakeUI.confirmCalls, message)
-	u.fakeUI.mu.Unlock()
+	u.mu.Lock()
+	u.confirmCalls = append(u.confirmCalls, message)
+	u.mu.Unlock()
 	return true, nil
 }
 
 func (u *enterOnlyUI) Ask(ctx context.Context, prompt, defaultValue string) (string, error) {
-	u.fakeUI.mu.Lock()
-	u.fakeUI.askCalls = append(u.fakeUI.askCalls, prompt)
-	u.fakeUI.mu.Unlock()
+	u.mu.Lock()
+	u.askCalls = append(u.askCalls, prompt)
+	u.mu.Unlock()
 	return "", nil
 }
 

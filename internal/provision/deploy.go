@@ -97,6 +97,7 @@ const maxStructuredMessage = 300
 // guess it.
 func ExecDeploy(ctx context.Context, workDir, organization, workspace string, fromDisk bool, log io.Writer) (string, error) {
 	args := buildDeployArgs(organization, workspace, fromDisk)
+	//nolint:gosec // G204: fixed "mistral" binary invoked without a shell; arguments travel as separate argv entries
 	cmd := exec.CommandContext(ctx, "mistral", args...)
 	cmd.Dir = workDir
 	var stdout, stderr strings.Builder
@@ -104,6 +105,7 @@ func ExecDeploy(ctx context.Context, workDir, organization, workspace string, fr
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
 	if log != nil {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(log, "$ mistral %s\n", strings.Join(args, " "))
 	}
 	name, err := parseDeployResult([]byte(stdout.String()), []byte(stderr.String()), runErr)
@@ -111,6 +113,7 @@ func ExecDeploy(ctx context.Context, workDir, organization, workspace string, fr
 		return "", err
 	}
 	if log != nil && name != "" {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(log, "deploy output reports deployment name %q\n", name)
 	}
 	return name, nil
@@ -174,6 +177,7 @@ func findStructuredError(data []byte) (code string, exitCode int, message string
 		case float64:
 			exitCode = int(v)
 		case string:
+			//nolint:errcheck,gosec // best-effort parse of the external CLI error JSON; a malformed exitCode string keeps the zero value, same as an absent field
 			fmt.Sscanf(v, "%d", &exitCode)
 		}
 		if m, isStr := errObj["message"].(string); isStr {
@@ -223,13 +227,6 @@ func scanDeploymentName(stdout []byte) string {
 		}
 	}
 	return ""
-}
-
-// parseDeploymentName extracts a deployment name from the JSON output of
-// `mistral apps deploy --json`. Kept for callers that hold a single output
-// blob; new code should prefer scanDeploymentName on separated stdout.
-func parseDeploymentName(out []byte) string {
-	return scanDeploymentName(out)
 }
 
 // findName extracts a deployment name from a parsed JSON value. The exact
@@ -343,10 +340,13 @@ func findModuleDeploymentName(item any) string {
 func OpenBrowser() func(url string) error {
 	switch runtime.GOOS {
 	case "darwin":
+		//nolint:gosec // G204: fixed opener binary without a shell; url is the loopback assistant address built by this CLI (opener guard tests)
 		return func(url string) error { return exec.Command("open", url).Start() }
 	case "windows":
+		//nolint:gosec // G204: fixed opener binary without a shell; url is the loopback assistant address built by this CLI (opener guard tests)
 		return func(url string) error { return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start() }
 	default:
+		//nolint:gosec // G204: fixed opener binary without a shell; url is the loopback assistant address built by this CLI (opener guard tests)
 		return func(url string) error { return exec.Command("xdg-open", url).Start() }
 	}
 }

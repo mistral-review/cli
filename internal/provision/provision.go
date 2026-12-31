@@ -263,6 +263,7 @@ func (e *Engine) log(format string, args ...any) {
 	if e.deps.Log == nil {
 		return
 	}
+	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(e.deps.Log, format+"\n", args...)
 }
 
@@ -370,13 +371,13 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 				rec.RemoteCalled = true
 				detail := "completion could not be persisted after a remote attempt; outcome remains ambiguous"
 				if recoveryErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, detail); recoveryErr != nil {
-					return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — the remote outcome is ambiguous and the warning could not be persisted: %v; reconcile the remote state before retrying", id, mErr, recoveryErr)
+					return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — the remote outcome is ambiguous and the warning could not be persisted: %w; reconcile the remote state before retrying", id, mErr, recoveryErr)
 				}
 				return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — the remote outcome remains ambiguous; reconcile the remote state before retrying", id, mErr)
 			}
 			detail := "completion could not be persisted; no remote call was recorded"
 			if recoveryErr := e.deps.Store.MarkStep(e.st, id, state.StatusPending, detail); recoveryErr != nil {
-				return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — no remote call was recorded, but the clean retry state could not be persisted: %v; inspect the step and state before retrying", id, mErr, recoveryErr)
+				return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — no remote call was recorded, but the clean retry state could not be persisted: %w; inspect the step and state before retrying", id, mErr, recoveryErr)
 			}
 			return fmt.Errorf("step %s succeeded but its completion could not be persisted: %w — no remote call was recorded; the step was reset for a clean retry of read-only/local work", id, mErr)
 		}
@@ -396,7 +397,7 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 			}
 			mErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, detail)
 			if mErr != nil {
-				return fmt.Errorf("step %s interrupted after remote calls (outcome ambiguous) and the failure could not be persisted: %v — reconcile the remote state before retrying", id, mErr)
+				return fmt.Errorf("step %s interrupted after remote calls (outcome ambiguous) and the failure could not be persisted: %w — reconcile the remote state before retrying", id, mErr)
 			}
 			e.deps.UI.Fail(ctx, errors.New(e.redact(fmt.Sprintf("step %s interrupted after remote calls; outcome ambiguous — reconcile before retrying", id))))
 			e.log("step %s: interrupted after remote calls (ambiguous)", id)
@@ -417,7 +418,7 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 	}
 	mErr := e.deps.Store.MarkStep(e.st, id, state.StatusFailed, detail)
 	if mErr != nil {
-		return fmt.Errorf("step %s failed (%s) and persisting the failure also failed: %v — reconcile the remote state before retrying", id, e.redact(err.Error()), mErr)
+		return fmt.Errorf("step %s failed (%s) and persisting the failure also failed: %w — reconcile the remote state before retrying", id, e.redact(err.Error()), mErr)
 	}
 	e.deps.UI.Fail(ctx, errors.New(e.redact(err.Error())))
 	e.log("step %s: failed: %s", id, e.redact(err.Error()))
@@ -514,10 +515,6 @@ func updateResumeCommand(version string) string {
 	return "mistral-review update --release-version " + version
 }
 
-func (e *Engine) ambiguousUpdateError(id, version string) error {
-	return fmt.Errorf("update: the previous attempt of step %s for worker v%s may have completed a remote mutation; refusing to replay it implicitly. No new remote mutation was sent. Inspect Mistral Studio > Deployments/Secrets and reconcile the recorded outcome, then rerun `%s` and explicitly confirm the reconciliation retry", id, version, updateResumeCommand(version))
-}
-
 // confirmUpdateReconciliation authorizes one retry of an ambiguous update
 // step in this process only. Refusal returns before runStep changes the
 // persisted record, so the original evidence remains intact for the next run.
@@ -584,7 +581,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 		return fmt.Errorf("update: no deployment target block recorded from the previous deploy; refusing to guess it — redeploy manually or rerun setup")
 	}
 	if err := release.ValidateDeploymentBlock(e.st.Resources.DeploymentBlock); err != nil {
-		return fmt.Errorf("update: the recorded deployment target is incoherent (%v); refusing to guess — redeploy manually or rerun setup", err)
+		return fmt.Errorf("update: the recorded deployment target is incoherent (%w); refusing to guess — redeploy manually or rerun setup", err)
 	}
 
 	// A refusal before any remote write is a cancelled transaction, not an
@@ -612,7 +609,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 		e.updateRun = false
 		e.prev = nil
 		if err := e.save(); err != nil {
-			retErr = fmt.Errorf("%w; clean refusal could not restore the pre-update state: %v — no deployment call was made, but inspect the local state before retrying", retErr, err)
+			retErr = fmt.Errorf("%w; clean refusal could not restore the pre-update state: %w — no deployment call was made, but inspect the local state before retrying", retErr, err)
 		}
 	}()
 
@@ -713,7 +710,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 	}{
 		{StepPreflight, e.stepPreflightLight},
 		{StepRelease, func(ctx context.Context) error {
-			return e.stepRelease(ctx, SetupOptions{ReleaseVersion: opts.ReleaseVersion, FromDisk: opts.FromDisk})
+			return e.stepRelease(ctx, SetupOptions(opts))
 		}},
 		{StepDeploy, func(ctx context.Context) error {
 			return e.stepDeploy(ctx, SetupOptions{FromDisk: opts.FromDisk})
@@ -1601,14 +1598,6 @@ func (e *Engine) secretsDownstreamDone() bool {
 	return true
 }
 
-// manualSecrets falls back to a manual Studio step. No PATCH is sent when
-// the existing bindings cannot be read reliably: the PATCH replaces the
-// whole list and would erase unrelated bindings. Enter is only permission to
-// perform the fresh verification below; it is never proof of the remote state.
-func (e *Engine) manualSecrets(ctx context.Context, depName string, bindings []config.Binding, reason string) error {
-	return e.manualSecretsInWorkspace(ctx, e.st.WorkspaceID, depName, bindings, reason)
-}
-
 func (e *Engine) manualSecretsInWorkspace(ctx context.Context, workspaceID, depName string, bindings []config.Binding, reason string) error {
 	lines := []string{
 		"Automatic binding was NOT attempted: " + reason + ".",
@@ -1909,7 +1898,7 @@ func (e *Engine) updateHookURL(ctx context.Context, jwt string) error {
 			rec := e.deps.Store.Step(e.st, StepHookURL)
 			rec.RemoteCalled = false
 			if saveErr := e.deps.Store.Save(e.st); saveErr != nil {
-				return fmt.Errorf("hook_url: pre-send DNS failure could not be recorded safely: %v; reconcile before retrying", saveErr)
+				return fmt.Errorf("hook_url: pre-send DNS failure could not be recorded safely: %w; reconcile before retrying", saveErr)
 			}
 			// Stop with the concise network error instead of blaming the API
 			// key or demanding a manual URL confirmation. The next run can
@@ -2009,22 +1998,28 @@ func (e *Engine) stepVerify(ctx context.Context) error {
 		keyword = config.TriggerKeyword(slug)
 	}
 	var b strings.Builder
+	// writef appends a formatted line to the summary. A strings.Builder write
+	// never fails, so the error return is discarded explicitly here, once,
+	// instead of at every call site.
+	writef := func(format string, args ...any) {
+		_, _ = fmt.Fprintf(&b, format, args...)
+	}
 	b.WriteString("Setup summary\n")
 	b.WriteString("=============\n")
 	for _, id := range SetupSteps {
 		rec := e.deps.Store.Step(e.st, id)
-		b.WriteString(fmt.Sprintf("- %s: %s\n", id, rec.Status))
+		writef("- %s: %s\n", id, rec.Status)
 	}
 	b.WriteString("\nLinks\n")
 	a := e.answers()
-	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, slug)))
-	b.WriteString(fmt.Sprintf("- GitHub App installation: %s\n", e.deps.GitHub.InstallURL(slug)))
+	writef("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, slug))
+	writef("- GitHub App installation: %s\n", e.deps.GitHub.InstallURL(slug))
 	b.WriteString("- Mistral Studio: open the Webhooks, Triggers, Secrets Manager and deployment pages of your workspace (section names, not deep links).\n")
-	b.WriteString(fmt.Sprintf("- Worker release: mistral-review/workflow %s (SHA256 %s)\n", e.st.Resources.ReleaseVersion, e.st.Resources.ReleaseSHA256))
+	writef("- Worker release: mistral-review/workflow %s (SHA256 %s)\n", e.st.Resources.ReleaseVersion, e.st.Resources.ReleaseSHA256)
 	b.WriteString("\nMentions\n")
-	b.WriteString(fmt.Sprintf("- Normal review: comment `%s review` on a pull request.\n", keyword))
-	b.WriteString(fmt.Sprintf("- Security review: comment `%s security` on a pull request.\n", keyword))
-	b.WriteString(fmt.Sprintf("- Bot login: %s\n", e.st.Resources.BotLogin))
+	writef("- Normal review: comment `%s review` on a pull request.\n", keyword)
+	writef("- Security review: comment `%s security` on a pull request.\n", keyword)
+	writef("- Bot login: %s\n", e.st.Resources.BotLogin)
 	e.deps.UI.Show(ctx, b.String())
 
 	// Baseline BEFORE the user triggers anything: only events that appear

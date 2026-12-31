@@ -182,6 +182,7 @@ func validateAutomaticSecretBindingCoherence(dep *mistralapi.Deployment, summary
 	listFP, listErr := bindingsSnapshotFingerprint(summary.ManagedSecrets)
 	detailFP, detailErr := bindingsSnapshotFingerprint(dep.Secrets)
 	if listErr != nil || detailErr != nil {
+		//nolint:errorlint // one of listErr/detailErr may be nil here; %w would render %!w(<nil>) and change the message
 		return fmt.Errorf("secrets: managed.spec.secrets contradiction for %q: cannot compare malformed binding lists (list: %v; detail: %v)", summary.Name, listErr, detailErr)
 	}
 	if listFP != detailFP {

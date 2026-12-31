@@ -159,6 +159,7 @@ func checkUserOnlyACL(path string, directory bool) error {
 	if err != nil {
 		return err
 	}
+	//nolint:gosec // G103: GetAce validated the ACE buffer and its type above; the cast only reinterprets the validated ACCESS_ALLOWED_ACE.SidStart as a SID for comparison
 	entrySID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
 	if !sid.Equals(entrySID) {
 		return fmt.Errorf("DACL entry is not restricted to the current user")

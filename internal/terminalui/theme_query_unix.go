@@ -46,7 +46,7 @@ func queryTerminalBackground(in, out *os.File) (dark bool, ok bool) {
 	if err != nil {
 		return false, false
 	}
-	defer unix.IoctlSetTermios(fd, ioctlWriteTermios, old) //nolint:errcheck
+	defer unix.IoctlSetTermios(fd, ioctlWriteTermios, old) //nolint:errcheck // best-effort restore of the saved termios on return; a failure here cannot be reported usefully
 	noEcho := *old
 	noEcho.Lflag &^= unix.ECHO | unix.ICANON
 	noEcho.Cc[unix.VMIN] = 1

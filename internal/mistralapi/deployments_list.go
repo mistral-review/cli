@@ -180,6 +180,7 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out
 	if err != nil {
 		return fmt.Errorf("mistral: GET %s: %w", path, err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
@@ -405,11 +406,6 @@ func (c *Client) ListAllDeployments(ctx context.Context, maxPages int) (*Deploym
 		q = url.Values{"limit": {"100"}, "active_only": {"false"}, "cursor": {list.NextCursor}}
 	}
 	return nil, fmt.Errorf("mistral: GET /v1/workflows/deployments: cursor pagination exceeded %d pages; refusing an incomplete deployment list", maxPages)
-}
-
-func firstBool(obj map[string]any, keys ...string) bool {
-	value, _ := firstBoolPresent(obj, keys...)
-	return value
 }
 
 func firstBoolPresent(obj map[string]any, keys ...string) (bool, bool) {

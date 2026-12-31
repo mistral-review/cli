@@ -160,10 +160,6 @@ func (e *Engine) loadSecretOperations() (map[string]WorkspaceSecretOperation, er
 	return decodeSecretOperations(e.st.Config)
 }
 
-func (e *Engine) loadSecretBindingRecord() (*WorkspaceSecretBindingRecord, error) {
-	return decodeSecretBindingRecord(e.st.Config)
-}
-
 // saveConfigChanges applies a small State.Config transaction and restores the
 // exact in-memory values if persistence fails. This prevents same-process
 // retries from treating unpersisted ownership or intent changes as real.
@@ -247,19 +243,6 @@ func (e *Engine) saveSecretBindingRecord(record WorkspaceSecretBindingRecord) er
 type desiredSecret struct {
 	binding config.Binding
 	value   string
-}
-
-// desiredWorkspaceSecrets is kept as a small integration wrapper. New code
-// should persist/read the namespace first; an absent namespace is refused.
-func (e *Engine) desiredWorkspaceSecrets(workspaceID string) ([]desiredSecret, error) {
-	namespace, err := mistralapi.WorkspaceSecretNamespaceFromConfig(e.st.Config)
-	if err != nil {
-		return nil, err
-	}
-	if namespace == "" {
-		return nil, fmt.Errorf("secrets: per-install workspace secret namespace is not initialized")
-	}
-	return e.desiredWorkspaceSecretsInNamespace(workspaceID, namespace)
 }
 
 // desiredWorkspaceSecretsInNamespace performs every local validation and
@@ -858,14 +841,13 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 			return nil
 		}
 		dep = freshDep
-		getErr = nil
-		bindingsKnown = true
-		bindingCurrent = false
 	}
 
 	merged := mergeBindings(dep.Secrets, required)
-	mergedFP, err := bindingsSnapshotFingerprint(merged)
-	if err != nil {
+	// The merged list is fingerprinted before consent so a malformed bindings
+	// list stops here, before the user is asked to confirm anything; the value
+	// itself is recomputed from fresh data after consent.
+	if _, err := bindingsSnapshotFingerprint(merged); err != nil {
 		return fmt.Errorf("secrets: cannot fingerprint the merged bindings for %q: %w", depName, err)
 	}
 	ok, err := e.deps.UI.Confirm(ctx, formatBindingConfirmation(depName, required, merged))
@@ -894,7 +876,7 @@ func (e *Engine) provisionWorkspaceSecrets(ctx context.Context, workspaceID stri
 	dep = freshDep
 	target = freshTarget
 	merged = mergeBindings(dep.Secrets, required)
-	mergedFP, err = bindingsSnapshotFingerprint(merged)
+	mergedFP, err := bindingsSnapshotFingerprint(merged)
 	if err != nil {
 		return fmt.Errorf("secrets: cannot fingerprint the fresh merged bindings for %q: %w", depName, err)
 	}
@@ -992,7 +974,7 @@ func (e *Engine) secretWriteFailed(intent WorkspaceSecretWriteIntent, writeErr e
 		intent.Note = "request definitely rejected; not ownership"
 	}
 	if err := e.saveSecretWriteIntent(intent); err != nil {
-		return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — the outcome update could not be persisted: %v; treat the outcome as ambiguous and explicitly reconcile before retry", intent.SecretName, intent.EnvVar, writeErr, err)
+		return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — the outcome update could not be persisted: %w; treat the outcome as ambiguous and explicitly reconcile before retry", intent.SecretName, intent.EnvVar, writeErr, err)
 	}
 	if unknown {
 		return fmt.Errorf("secrets: writing workspace secret %q (env %s) failed: %w — outcome ambiguous; no further secret was written, this name was NOT marked owned, and explicit reconciliation is required before any retry", intent.SecretName, intent.EnvVar, writeErr)
@@ -1005,7 +987,7 @@ func (e *Engine) bindingWriteFailed(intent WorkspaceSecretBindingIntent, cause e
 	intent.At = e.deps.Now()
 	intent.Note = "PATCH outcome or verification uncertain; explicit reconciliation required; not verified"
 	if err := e.saveSecretBindingIntent(intent); err != nil {
-		return fmt.Errorf("secrets: binding operation on %q failed: %w — the uncertain intent could not be updated: %v; explicit reconciliation is required before retry", intent.Deployment, cause, err)
+		return fmt.Errorf("secrets: binding operation on %q failed: %w — the uncertain intent could not be updated: %w; explicit reconciliation is required before retry", intent.Deployment, cause, err)
 	}
 	return fmt.Errorf("secrets: binding operation on %q failed: %w — outcome ambiguous or unverified; the binding was NOT marked verified and explicit reconciliation is required before any retry", intent.Deployment, cause)
 }

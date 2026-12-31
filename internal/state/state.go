@@ -216,6 +216,7 @@ func NewState(now time.Time) *State {
 func (s *Store) Load() (*State, error) {
 	path := filepath.Join(s.dir, StateFile)
 	s.mu.RLock()
+	//nolint:gosec // G304: path is the state directory joined with the constant state file name
 	data, err := os.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {
@@ -260,6 +261,7 @@ func (s *Store) Save(st *State) error {
 func (s *Store) LoadCredentials() (*Credentials, error) {
 	path := filepath.Join(s.dir, CredentialsFile)
 	s.mu.RLock()
+	//nolint:gosec // G304: path is the state directory joined with the constant credentials file name
 	data, err := os.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {
@@ -432,8 +434,10 @@ func (s *Store) writeJSON(name string, v any) error {
 		return fmt.Errorf("state: create temp file: %w", err)
 	}
 	tmpName := tmp.Name()
+	//nolint:errcheck // best-effort cleanup of the temp file; after a successful rename it no longer exists
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
+		//nolint:errcheck,gosec // error path: the write error is the one reported; this close is best-effort
 		tmp.Close()
 		return fmt.Errorf("state: write temp file: %w", err)
 	}
@@ -483,7 +487,7 @@ func (s *Store) prepareDir() error {
 	// Verify only: a pre-existing directory is used when it is already
 	// user-only and refused otherwise — its rights are never replaced.
 	if err := CheckDirPermissions(s.dir); err != nil {
-		return fmt.Errorf("state: refusing store directory %q: %v; point --home at a dedicated directory with user-only permissions", s.dir, err)
+		return fmt.Errorf("state: refusing store directory %q: %w; point --home at a dedicated directory with user-only permissions", s.dir, err)
 	}
 	return nil
 }

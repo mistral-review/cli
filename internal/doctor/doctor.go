@@ -144,8 +144,8 @@ func Run(ctx context.Context, deps Deps) *Report {
 	// verified from the available read-only APIs. This check never claims
 	// otherwise: it reports the recorded version and states explicitly that
 	// the remote version is unverified.
-	switch {
-	case st.Resources.ReleaseVersion == "":
+	switch st.Resources.ReleaseVersion {
+	case "":
 		add("worker version", StatusWarn, "no worker version recorded in local state", "run `mistral-review setup` first")
 	default:
 		detail := "recorded worker version v" + st.Resources.ReleaseVersion + " (from local state; the actual remote deployment version is NOT verifiable from the available Mistral API — verify in Studio > Deployments)"
@@ -382,18 +382,24 @@ func answerString(st *state.State, key string) string {
 // construction: checks only ever include identifiers, URLs and statuses.
 func (r *Report) Write(w io.Writer) {
 	for _, c := range r.Checks {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(w, "[%-4s] %s", c.Status, c.Name)
 		if c.Detail != "" {
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(w, ": %s", c.Detail)
 		}
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w)
 		if c.Hint != "" {
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(w, "       hint: %s\n", c.Hint)
 		}
 	}
 	if r.OK() {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w, "\nNo failing check. WARN lines deserve a manual look.")
 	} else {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(w, "\nSome checks FAILED; read the hints above. Doctor modified nothing.")
 	}
 }

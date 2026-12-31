@@ -220,11 +220,13 @@ func New() (*Server, error) {
 	}
 	tokenBuf := make([]byte, 32)
 	if _, err := rand.Read(tokenBuf); err != nil {
+		//nolint:errcheck,gosec // error path: the listener is closed best-effort before returning the real error
 		ln.Close()
 		return nil, fmt.Errorf("webui: generate session token: %w", err)
 	}
 	tmpl, err := template.ParseFS(templatesFS, "templates/*.html")
 	if err != nil {
+		//nolint:errcheck,gosec // error path: the listener is closed best-effort before returning the real error
 		ln.Close()
 		return nil, fmt.Errorf("webui: parse templates: %w", err)
 	}
@@ -426,6 +428,7 @@ func (s *Server) Start() {
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
 		close(s.closed)
+		//nolint:errcheck,gosec // shutdown path; Close reports nothing and the assistant is going away
 		s.ln.Close()
 		s.mu.Lock()
 		if s.pending != nil {
@@ -1103,6 +1106,7 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if f == nil {
+		//nolint:errcheck // HTTP response write; a failed write means the loopback client disconnected, leaving no channel to report on
 		fmt.Fprintln(w, "no abort handler installed")
 		return
 	}
@@ -1115,6 +1119,7 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 	// the engine unwinds in its own goroutine — so this cannot deadlock the
 	// response; the confirmation is still written and flushed right after.
 	f()
+	//nolint:errcheck // HTTP response write; a failed write means the loopback client disconnected, leaving no channel to report on
 	fmt.Fprintln(w, "abort requested; the current step will stop and stay resumable. You can close this page.")
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()

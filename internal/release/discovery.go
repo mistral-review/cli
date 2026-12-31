@@ -260,6 +260,7 @@ func (d Discoverer) ListReleases(ctx context.Context) ([]GitHubRelease, error) {
 			return nil, fmt.Errorf("release discovery: GET %s: %w", url, err)
 		}
 		body, err := func() ([]byte, error) {
+			//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				return nil, fmt.Errorf("release discovery: GET %s: unexpected status %s", url, resp.Status)
@@ -317,6 +318,7 @@ func (d Discoverer) GetReleaseByTag(ctx context.Context, tag string) (*GitHubRel
 	if err != nil {
 		return nil, fmt.Errorf("release discovery: GET %s: %w", url, err)
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, nil

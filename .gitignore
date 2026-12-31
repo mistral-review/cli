@@ -10,3 +10,6 @@
 
 # OS noise
 .DS_Store
+
+# Python bytecode caches (tests/install fixture server)
+__pycache__/

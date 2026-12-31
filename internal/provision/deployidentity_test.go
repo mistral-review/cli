@@ -147,7 +147,6 @@ func TestExpectedDeployNamesDeduplicates(t *testing.T) {
 // run with a working list endpoint.
 type proxyListServer struct {
 	*listServer
-	deployed *bool
 }
 
 func newProxyListServer(t *testing.T, h *harness, listBody func() string) *proxyListServer {

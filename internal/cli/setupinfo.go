@@ -52,20 +52,27 @@ func ensureProvisioningKey(ctx context.Context, ui *terminalui.UI, stdout, stder
 	}
 	key, err := promptHiddenKey(ctx, ui, "Provisioning key (hidden):")
 	if err != nil {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stderr, "Key error: %v\n", err)
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr, "Set MISTRAL_API_KEY in the environment and rerun:")
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr, "  export MISTRAL_API_KEY='...'    # bash/zsh")
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr, "  $env:MISTRAL_API_KEY='...'      # PowerShell")
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr, "Automation: use the environment; secrets are never echoed, logged or persisted.")
 		return nil, fmt.Errorf("MISTRAL_API_KEY is required for the Mistral API calls")
 	}
 	if strings.TrimSpace(key) == "" {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintln(stderr, "Key error: empty value; provide MISTRAL_API_KEY or rerun the hidden prompt.")
 		return nil, fmt.Errorf("MISTRAL_API_KEY is required for the Mistral API calls (empty key provided)")
 	}
 	if err := os.Setenv("MISTRAL_API_KEY", key); err != nil {
 		return nil, fmt.Errorf("could not hold the key in memory: %w", err)
 	}
+	//nolint:errcheck // constant valid key name; a failure would only leave the key in this process env until it exits right after
 	return func() { os.Unsetenv("MISTRAL_API_KEY") }, nil
 }
 

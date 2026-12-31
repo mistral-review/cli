@@ -8,6 +8,7 @@ import (
 )
 
 func secureDir(path string) error {
+	//nolint:gosec // G302: 0700 is the required mode for a directory; the 0600-or-less rule targets files (see secureFile)
 	if err := os.Chmod(path, 0o700); err != nil {
 		return fmt.Errorf("chmod directory %s: %w", path, err)
 	}

@@ -170,6 +170,7 @@ func Run(ctx context.Context, opts Options) error {
 			return err
 		}
 		target = latest
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Latest stable release: %s (running %s)\n", target, current)
 	}
 
@@ -181,14 +182,17 @@ func Run(ctx context.Context, opts Options) error {
 		}
 		switch {
 		case cmp == 0:
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stdout, "mistral-review %s is already up to date.\n", current)
 			return nil
 		case cmp < 0 && pinned == "":
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stdout, "mistral-review %s is newer than the latest stable release %s; nothing to do (self-update never downgrades implicitly).\n", current, target)
 			return nil
 		case cmp < 0:
 			// An explicit pin of an older version is explicit intent, not
 			// an implicit downgrade: proceed, but say so loudly.
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(stderr, "self-update: warning: --version %s explicitly downgrades the running %s binary.\n", target, current)
 		}
 	}
@@ -224,14 +228,17 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("self-update: create temporary directory: %w", err)
 	}
+	//nolint:errcheck // best-effort cleanup of the temporary work directory
 	defer os.RemoveAll(workDir)
 
 	asset := assetName(target, goos, goarch)
+	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "Downloading %s\n", asset)
 	archive, err := downloadVerified(ctx, opts.httpClient(), opts.downloadBase(), target, asset)
 	if err != nil {
 		return err
 	}
+	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "SHA256 verified against %s\n", ChecksumsFile)
 
 	extractDir := filepath.Join(workDir, "extract")
@@ -249,13 +256,16 @@ func Run(ctx context.Context, opts Options) error {
 	// Stage, verify the staged binary, then replace atomically. The
 	// pre-download target identity is passed so a target changed during
 	// the download is refused.
+	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprintf(stdout, "Installing mistral-review %s over %s\n", target, resolved)
 	if err := replaceExecutable(ctx, resolved, newBinary, target, targetInfo, stderr); err != nil {
 		return err
 	}
 	if currentValid {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Successfully updated mistral-review from %s to %s.\n", current, target)
 	} else {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(stdout, "Successfully installed mistral-review %s (replaced development build %q).\n", target, current)
 	}
 	return nil

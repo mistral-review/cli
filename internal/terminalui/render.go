@@ -147,10 +147,12 @@ func (u *UI) printBrand(command, uiMode string) {
 	}
 	for i, line := range mark {
 		if titles[i] == "" {
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintln(u.out, line)
 			continue
 		}
 		padding := strings.Repeat(" ", markWidth-ansi.StringWidth(line))
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(u.out, "%s%s  %s\n", line, padding, titles[i])
 	}
 }
@@ -248,9 +250,11 @@ func (u *UI) writeLabel(label, value, color string, align bool) {
 	}
 	for i, line := range lines {
 		if i == 0 {
+			//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 			fmt.Fprintf(u.out, "%s%s%s\n", indent, u.paint(prefix, color, true), u.paint(line, u.pal.text, false))
 			continue
 		}
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(u.out, "%s%s%s\n", indent, strings.Repeat(" ", ansi.StringWidth(prefix)), u.paint(line, u.pal.text, false))
 	}
 }
@@ -268,12 +272,14 @@ func (u *UI) writePrompt(message, suffix string) {
 	if strings.HasSuffix(suffix, " ") && !strings.HasSuffix(text, " ") {
 		text += " "
 	}
+	//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 	fmt.Fprint(u.out, indent+text)
 }
 
 func (u *UI) writeText(message, indent, color string, bold bool) {
 	width := u.width - ansi.StringWidth(indent)
 	for _, line := range wrapBlock(message, widthAtLeast(width, 1)) {
+		//nolint:errcheck // best-effort terminal output; a failed write has no alternate reporting channel
 		fmt.Fprintf(u.out, "%s%s\n", indent, u.paint(line, color, bold))
 	}
 }

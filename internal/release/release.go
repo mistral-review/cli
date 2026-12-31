@@ -165,6 +165,7 @@ func (f Fetcher) Fetch(ctx context.Context, version, destDir string) (*Artifact,
 	}
 
 	manifestPath := filepath.Join(workDir, ManifestFile)
+	//nolint:gosec // G304: manifestPath is filepath.Join(workDir, ManifestFile), a constant name inside the work directory
 	manifestData, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("release: %s not found at the archive root: %w", ManifestFile, err)
@@ -205,6 +206,7 @@ func (f Fetcher) Fetch(ctx context.Context, version, destDir string) (*Artifact,
 // VerifyArchive re-checks a stored archive against its recorded SHA256.
 // Used by doctor to detect local corruption.
 func VerifyArchive(archivePath, wantSHA256 string) error {
+	//nolint:gosec // G304: archivePath is the archive location recorded in this CLI own local state (doctor re-verification), not remote input
 	data, err := os.ReadFile(archivePath)
 	if err != nil {
 		return fmt.Errorf("release: read archive: %w", err)
@@ -223,6 +225,7 @@ func VerifyArchive(archivePath, wantSHA256 string) error {
 // key. The raw message preserves every field, including fields this CLI does
 // not know, so the block can be reinjected byte-faithfully later.
 func ReadDeploymentBlock(workDir string) (json.RawMessage, error) {
+	//nolint:gosec // G304: path is the work directory joined with the constant manifest file name
 	data, err := os.ReadFile(filepath.Join(workDir, ManifestFile))
 	if err != nil {
 		return nil, fmt.Errorf("release: read %s: %w", ManifestFile, err)
@@ -269,6 +272,7 @@ func ReinjectDeploymentBlock(workDir string, block json.RawMessage) error {
 		return err
 	}
 	manifestPath := filepath.Join(workDir, ManifestFile)
+	//nolint:gosec // G304: manifestPath is filepath.Join(workDir, ManifestFile), a constant name inside the work directory
 	data, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return fmt.Errorf("release: read %s: %w", ManifestFile, err)
@@ -325,6 +329,7 @@ func get(ctx context.Context, client *http.Client, url string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	//nolint:errcheck // the read result is what matters; a body close error after the read is not actionable here
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %s", resp.Status)
@@ -364,6 +369,7 @@ func extractTarGz(data []byte, dest string) error {
 	if err != nil {
 		return fmt.Errorf("gzip: %w", err)
 	}
+	//nolint:errcheck // gzip reader close releases no external resource and reports nothing after a full read
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	var total int64
@@ -399,11 +405,13 @@ func extractTarGz(data []byte, dest string) error {
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}
+			//nolint:gosec // G304: target was validated against path traversal above (absolute and ..-escaping entry names are refused before the join)
 			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 			if err != nil {
 				return err
 			}
 			if _, err := io.Copy(f, io.LimitReader(tr, hdr.Size+1)); err != nil {
+				//nolint:errcheck,gosec // error path: the copy error is the one reported; this close is best-effort
 				f.Close()
 				return err
 			}

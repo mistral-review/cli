@@ -23,12 +23,14 @@ func openPTY(t *testing.T) (master, slave *os.File) {
 		t.Skipf("open /dev/ptmx: %v", err)
 	}
 	for _, req := range []uintptr{unix.TIOCPTYGRANT, unix.TIOCPTYUNLK} {
+		//nolint:staticcheck // x/sys/unix ships no wrapper for the ptmx ioctls (TIOCPTYGRANT/TIOCPTYUNLK); the raw SYS_IOCTL number is required on darwin
 		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(m), req, 0); errno != 0 {
 			unix.Close(m)
 			t.Skipf("pty ioctl %#x: %v", req, errno)
 		}
 	}
 	var name [128]byte
+	//nolint:staticcheck // x/sys/unix ships no wrapper for TIOCPTYGNAME; the raw SYS_IOCTL number is required on darwin
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(m), uintptr(unix.TIOCPTYGNAME), uintptr(unsafe.Pointer(&name[0]))); errno != 0 {
 		unix.Close(m)
 		t.Skipf("TIOCPTYGNAME: %v", errno)
