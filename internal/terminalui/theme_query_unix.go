@@ -3,6 +3,7 @@
 package terminalui
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -74,11 +75,19 @@ func queryTerminalBackground(in, out *os.File) (dark bool, ok bool) {
 func readBackgroundResponse(fd int, timeout time.Duration) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var buf []byte
-	for time.Now().Before(deadline) {
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
 		var fds unix.FdSet
 		fds.Set(fd)
-		tv := unix.NsecToTimeval(time.Until(deadline).Nanoseconds())
+		tv := unix.NsecToTimeval(remaining.Nanoseconds())
 		n, err := unix.Select(fd+1, &fds, nil, nil, &tv)
+		if errors.Is(err, unix.EINTR) {
+			// A signal interrupted the wait: retry within the deadline.
+			continue
+		}
 		if err != nil {
 			return "", err
 		}
@@ -89,6 +98,9 @@ func readBackgroundResponse(fd int, timeout time.Duration) (string, error) {
 		m, err := unix.Read(fd, chunk[:])
 		if m > 0 {
 			buf = append(buf, chunk[:m]...)
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
 		}
 		if err != nil {
 			return string(buf), err
