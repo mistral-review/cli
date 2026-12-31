@@ -86,20 +86,41 @@ func e2eArchive(t *testing.T) []byte {
 	return buf.Bytes()
 }
 
+func e2eWorkerReleaseJSON(version string) string {
+	return fmt.Sprintf(`{"tag_name":%q,"name":%q,"draft":false,"prerelease":false,"published_at":"2024-01-01T00:00:00Z","body":%q,"assets":[{"name":%q},{"name":%q}]}`,
+		"v"+version, "v"+version, "minimum-cli-version: 0.1.0", release.AssetName(version), release.ChecksumsFile)
+}
+
+// useReleasedCLIVersion keeps the production fail-closed dev-version policy
+// intact while allowing CLI integration fixtures to exercise released-worker
+// compatibility markers.
+func useReleasedCLIVersion(t *testing.T) {
+	t.Helper()
+	old := Version
+	Version = "0.1.0"
+	t.Cleanup(func() { Version = old })
+}
+
 type e2eServices struct {
 	mu                sync.Mutex
 	counts            map[string]int
 	ghSrv             *httptest.Server
 	iSrv              *httptest.Server
 	relSrv            *httptest.Server
+	ghMux             *http.ServeMux
+	relMux            *http.ServeMux
+	archive           []byte
+	archiveSum        [32]byte
+	workerVersions    []string
 	pemPEM            string
 	deploymentSecrets []json.RawMessage
 	deployed          bool
+	releaseFailures   int
 }
 
 func newE2EServices(t *testing.T) *e2eServices {
 	t.Helper()
-	s := &e2eServices{counts: map[string]int{}}
+	s := &e2eServices{counts: map[string]int{}, workerVersions: []string{"0.1.1", "0.1.0"}}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -113,6 +134,7 @@ func newE2EServices(t *testing.T) *e2eServices {
 	}
 
 	ghMux := http.NewServeMux()
+	s.ghMux = ghMux
 	ghMux.HandleFunc("/app-manifests/", func(w http.ResponseWriter, r *http.Request) {
 		count("conversions")
 		w.WriteHeader(http.StatusCreated)
@@ -125,6 +147,26 @@ func newE2EServices(t *testing.T) *e2eServices {
 	ghMux.HandleFunc("/app/installations", func(w http.ResponseWriter, r *http.Request) {
 		count("installations")
 		fmt.Fprint(w, `[{"id": 7, "account": {"login": "octocat"}, "repository_selection": "selected"}]`)
+	})
+	// Worker discovery and pin validation use this same fake GitHub API;
+	// no CLI test may fall through to the public GitHub endpoints.
+	for _, version := range []string{"0.1.0", "0.1.1"} {
+		version := version
+		ghMux.HandleFunc("/repos/mistral-review/workflow/releases/tags/v"+version, func(w http.ResponseWriter, r *http.Request) {
+			count("worker.release." + version)
+			fmt.Fprint(w, e2eWorkerReleaseJSON(version))
+		})
+	}
+	ghMux.HandleFunc("/repos/mistral-review/workflow/releases", func(w http.ResponseWriter, r *http.Request) {
+		count("worker.discovery")
+		s.mu.Lock()
+		versions := append([]string(nil), s.workerVersions...)
+		s.mu.Unlock()
+		releases := make([]string, 0, len(versions))
+		for _, version := range versions {
+			releases = append(releases, e2eWorkerReleaseJSON(version))
+		}
+		fmt.Fprintf(w, "[%s]", strings.Join(releases, ","))
 	})
 	s.ghSrv = httptest.NewServer(ghMux)
 	t.Cleanup(s.ghSrv.Close)
@@ -244,13 +286,27 @@ func newE2EServices(t *testing.T) *e2eServices {
 
 	archive := e2eArchive(t)
 	sum := sha256.Sum256(archive)
+	s.archive = archive
+	s.archiveSum = sum
 	rMux := http.NewServeMux()
-	rMux.HandleFunc("/v0.1.0/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), release.AssetName("0.1.0"))
-	})
-	rMux.HandleFunc("/v0.1.0/"+release.AssetName("0.1.0"), func(w http.ResponseWriter, r *http.Request) {
-		w.Write(archive)
-	})
+	s.relMux = rMux
+	for _, version := range []string{"0.1.0", "0.1.1"} {
+		version := version
+		rMux.HandleFunc("/v"+version+"/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+			if s.failReleaseRequest() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), release.AssetName(version))
+		})
+		rMux.HandleFunc("/v"+version+"/"+release.AssetName(version), func(w http.ResponseWriter, r *http.Request) {
+			if s.failReleaseRequest() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(archive)
+		})
+	}
 	s.relSrv = httptest.NewServer(rMux)
 	t.Cleanup(s.relSrv.Close)
 	return s
@@ -262,9 +318,46 @@ func (s *e2eServices) count(key string) int {
 	return s.counts[key]
 }
 
+func (s *e2eServices) failReleaseRequest() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.releaseFailures == 0 {
+		return false
+	}
+	s.releaseFailures--
+	return true
+}
+
 func (s *e2eServices) markDeployed() {
 	s.mu.Lock()
 	s.deployed = true
+	s.mu.Unlock()
+}
+
+// addWorkerRelease publishes another fake worker version after a test has
+// started. The discovery handler reads workerVersions dynamically, allowing a
+// regression to prove that a clean refusal permits genuine rediscovery.
+func (s *e2eServices) addWorkerRelease(version string) {
+	s.ghMux.HandleFunc("/repos/mistral-review/workflow/releases/tags/v"+version, func(w http.ResponseWriter, r *http.Request) {
+		s.count("worker.release." + version)
+		fmt.Fprint(w, e2eWorkerReleaseJSON(version))
+	})
+	s.relMux.HandleFunc("/v"+version+"/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+		if s.failReleaseRequest() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(s.archiveSum[:]), release.AssetName(version))
+	})
+	s.relMux.HandleFunc("/v"+version+"/"+release.AssetName(version), func(w http.ResponseWriter, r *http.Request) {
+		if s.failReleaseRequest() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(s.archive)
+	})
+	s.mu.Lock()
+	s.workerVersions = append([]string{version}, s.workerVersions...)
 	s.mu.Unlock()
 }
 
@@ -605,14 +698,31 @@ func TestUninstallEmptyHome(t *testing.T) {
 	}
 }
 
-func TestUpdateRequiresVersion(t *testing.T) {
-	var errOut bytes.Buffer
-	code := Run([]string{"update", "--home", t.TempDir()}, strings.NewReader(""), &bytes.Buffer{}, &errOut)
+func TestUpdateVersionIsOptional(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
+	t.Setenv("MISTRAL_API_KEY", "test-key")
+	var out, errOut bytes.Buffer
+	code := Run([]string{
+		"update", "--home", filepath.Join(t.TempDir(), "home"),
+		"--github-api-url", services.ghSrv.URL,
+		"--release-base-url", services.relSrv.URL,
+		"--mistral-api-url", services.iSrv.URL,
+	}, strings.NewReader(""), &out, &errOut)
 	if code != 1 {
-		t.Errorf("exit = %d, want 1", code)
+		t.Errorf("exit = %d, want 1 (no existing installation)", code)
 	}
-	if !strings.Contains(errOut.String(), "--release-version") {
-		t.Errorf("stderr = %q", errOut.String())
+	if !strings.Contains(errOut.String(), "no existing installation") {
+		t.Errorf("stderr = %q, want an early installation error", errOut.String())
+	}
+	if got := services.count("worker.discovery"); got != 0 {
+		t.Errorf("missing installation performed %d discovery calls, want zero", got)
+	}
+	if strings.Contains(out.String()+errOut.String(), "Worker update plan") {
+		t.Errorf("missing installation rendered a plan: %q%s", out.String(), errOut.String())
+	}
+	if strings.Contains(errOut.String(), "update requires --release-version") {
+		t.Errorf("stderr = %q, version must be optional", errOut.String())
 	}
 }
 
@@ -1166,14 +1276,18 @@ func waitForStepStatus(t *testing.T, home, id, want string) {
 }
 
 // blockingRunner blocks the first tool lookup until released, so a test can
-// abort the run while the engine is mid-step.
+// abort the run while the engine is mid-step. blocked is closed once the
+// first lookup is actually parked inside the barrier, letting the test prove
+// the engine was genuinely blocked — not merely marked in progress — when
+// the abort arrived.
 type blockingRunner struct {
 	release chan struct{}
+	blocked chan struct{}
 	once    sync.Once
 }
 
 func (r *blockingRunner) LookPath(file string) (string, error) {
-	r.once.Do(func() { <-r.release })
+	r.once.Do(func() { close(r.blocked); <-r.release })
 	return "", fmt.Errorf("not found")
 }
 func (r *blockingRunner) Output(name string, args ...string) (string, error) {
@@ -1187,6 +1301,8 @@ func (r *blockingRunner) Output(name string, args ...string) (string, error) {
 // it. It also proves the abort handler is installed (an idle abort is honored
 // instead of answering "no abort handler installed").
 func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	oldBrowser := openBrowserFunc
 	t.Cleanup(func() { openBrowserFunc = oldBrowser })
 	openBrowserFunc = visitingOpenFunc(t)
@@ -1199,7 +1315,12 @@ func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+		done <- Run([]string{
+			"update", "--home", home, "--release-version", "0.1.1", "--ui", "web",
+			"--github-api-url", services.ghSrv.URL,
+			"--release-base-url", services.relSrv.URL,
+			"--mistral-api-url", services.iSrv.URL,
+		}, strings.NewReader(""), stdout, stderr)
 	}()
 
 	var assistant *webui.Server
@@ -1279,9 +1400,11 @@ func TestUpdateWebServesFinalErrorPageThenExits(t *testing.T) {
 // engine unwinds as interrupted, the final page shows the aborted update with
 // its resume command, and closing the assistant exits the process non-zero.
 func TestUpdateWebAbortCancelsRun(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	oldRunner, oldBrowser := newRunner, openBrowserFunc
 	t.Cleanup(func() { newRunner, openBrowserFunc = oldRunner, oldBrowser })
-	runner := &blockingRunner{release: make(chan struct{})}
+	runner := &blockingRunner{release: make(chan struct{}), blocked: make(chan struct{})}
 	newRunner = func() preflight.Runner { return runner }
 	openBrowserFunc = visitingOpenFunc(t)
 	assistantCh := captureAssistant(t, time.Hour, time.Hour)
@@ -1294,7 +1417,12 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- Run([]string{"update", "--home", home, "--release-version", "0.1.1", "--ui", "web"}, strings.NewReader(""), stdout, stderr)
+		done <- Run([]string{
+			"update", "--home", home, "--release-version", "0.1.1", "--ui", "web",
+			"--github-api-url", services.ghSrv.URL,
+			"--release-base-url", services.relSrv.URL,
+			"--mistral-api-url", services.iSrv.URL,
+		}, strings.NewReader(""), stdout, stderr)
 	}()
 
 	var assistant *webui.Server
@@ -1305,8 +1433,14 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 	}
 	waitForAssistantURL(t, stdout)
 
-	// The engine is blocked inside the preflight step.
+	// The engine is blocked inside the preflight step: the step is marked in
+	// progress AND the first tool lookup is actually parked in the barrier.
 	waitForStepStatus(t, home, provision.StepPreflight, state.StatusInProgress)
+	select {
+	case <-runner.blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("engine never entered the runner barrier")
+	}
 
 	// The browser aborts the run from the assistant page (idle abort: no
 	// prompt is pending, empty identifier).
@@ -1335,6 +1469,29 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 		}
 	}
 
+	// The engine unwound as interrupted, not as an ordinary failure: the step
+	// stays pending (resumable) because no remote call was reached.
+	store := state.NewStore(home)
+	st, err := store.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if rec := st.Steps[provision.StepPreflight]; rec == nil || rec.Status != state.StatusPending {
+		t.Errorf("preflight record = %+v, want pending (interrupted before any remote call)", rec)
+	}
+
+	// No remote mutation: the abort landed in the read-only preflight, so no
+	// fake service may have received a mutating call.
+	for _, key := range []string{
+		"conversions", "webhooks", "triggers", "secret.put",
+		"hookconfig.PATCH", "hookconfig.PUT", "hookconfig.POST",
+		"deployment.PATCH", "deployment.POST", "deployment.PUT", "deployment.DELETE",
+	} {
+		if got := services.count(key); got != 0 {
+			t.Errorf("remote mutation %s: %d calls, want zero", key, got)
+		}
+	}
+
 	// Dismiss via Close: the process exits non-zero.
 	resp, err = http.PostForm(assistant.URL()+"/api/close", url.Values{"token": {assistant.Token()}})
 	if err != nil {
@@ -1352,16 +1509,26 @@ func TestUpdateWebAbortCancelsRun(t *testing.T) {
 	if !strings.Contains(stderr.String(), "Update stopped") {
 		t.Error("stderr missing the update-stopped report")
 	}
+	if !strings.Contains(stderr.String(), "Rerun `mistral-review update --release-version 0.1.1`") {
+		t.Error("stderr missing the update resume command")
+	}
 }
 
 // TestUpdateTerminalReportsOutcomeAndResume proves the terminal update path
 // prints an accurate outcome and resume instruction (previously it returned
 // the bare engine error with no resume guidance).
 func TestUpdateTerminalReportsOutcomeAndResume(t *testing.T) {
+	services := newE2EServices(t)
+	useReleasedCLIVersion(t)
 	t.Setenv("MISTRAL_API_KEY", "test-key")
 	home := filepath.Join(t.TempDir(), "home") // no existing installation
 	var stdout, stderr bytes.Buffer
-	code := Run([]string{"update", "--home", home, "--release-version", "0.1.1"}, strings.NewReader(""), &stdout, &stderr)
+	code := Run([]string{
+		"update", "--home", home, "--release-version", "0.1.1",
+		"--github-api-url", services.ghSrv.URL,
+		"--release-base-url", services.relSrv.URL,
+		"--mistral-api-url", services.iSrv.URL,
+	}, strings.NewReader(""), &stdout, &stderr)
 	if code != 1 {
 		t.Errorf("exit = %d, want 1", code)
 	}

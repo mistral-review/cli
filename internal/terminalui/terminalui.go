@@ -97,18 +97,27 @@ const invalidFd = ^uintptr(0)
 // and Close exist only to satisfy that interface: bubbletea never reads the
 // form output, and Close is deliberately a no-op so the shared underlying
 // writer is never closed from under the UI.
+//
+// The descriptor is captured once at construction, while the file is known
+// to be open, and stored as an immutable uintptr. Fd must never call
+// os.File.Fd after construction: os.File.Close writes the internal descriptor
+// field without synchronization, so a concurrent Fd (bubbletea's checkResize
+// goroutines can fire after a form returns) would be a data race. The
+// snapshot also means a later Close of the underlying file cannot turn Fd
+// into a stale-descriptor read of a reused number — the caller owns the
+// file lifecycle and must keep it open while the UI is in use.
 type syncWriter struct {
 	mu sync.Mutex
 	w  io.Writer
-	f  *os.File // wrapped file, nil when w is not an *os.File
+	fd uintptr // snapshot at construction; invalidFd when w is not an *os.File
 }
 
-// newSyncWriter wraps w for serialized writes, remembering the underlying
-// file when there is one so Fd can forward it.
+// newSyncWriter wraps w for serialized writes, snapshotting the underlying
+// file's descriptor when there is one so Fd never touches the file again.
 func newSyncWriter(w io.Writer) *syncWriter {
-	s := &syncWriter{w: w}
+	s := &syncWriter{w: w, fd: invalidFd}
 	if f, ok := w.(*os.File); ok {
-		s.f = f
+		s.fd = f.Fd()
 	}
 	return s
 }
@@ -119,13 +128,12 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
-// Fd implements term.File: it forwards the wrapped file's descriptor, or
-// invalidFd when the writer is not a file.
+// Fd implements term.File: it returns the descriptor snapshotted at
+// construction, or invalidFd when the writer is not a file. It never
+// dereferences the wrapped *os.File, so it is safe to call concurrently
+// with os.File.Close on that file.
 func (s *syncWriter) Fd() uintptr {
-	if s.f == nil {
-		return invalidFd
-	}
-	return s.f.Fd()
+	return s.fd
 }
 
 // Read implements term.File. Nothing reads the form output; it forwards to

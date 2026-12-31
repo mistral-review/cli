@@ -136,9 +136,10 @@ const (
 // (provision.Engine.redact) before they reach the terminal — and this page —
 // so the message is safe to render; html/template additionally escapes it.
 type finalOutcome struct {
-	err     error
-	message string
-	aborted bool // the run was interrupted (abort button, Ctrl-C)
+	err           error
+	message       string
+	aborted       bool // the run was interrupted (abort button, Ctrl-C)
+	informational bool // an honest no-op/upgrade/decline status, not success or failure
 }
 
 type manifestEntry struct {
@@ -291,6 +292,10 @@ func (s *Server) SetOpenFunc(f func(url string) error) {
 
 // SetAbortFunc installs the abort handler called by the "Abort setup" button.
 // It typically cancels the setup context: the current step stays resumable.
+// The handler is invoked synchronously, BEFORE the acknowledgement is
+// written, so a client that has received the 200 already observes the
+// cancelled context; it must therefore be non-blocking (a context cancel
+// function qualifies).
 func (s *Server) SetAbortFunc(f func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -328,14 +333,26 @@ func (s *Server) SetFinalWindow(graceAfterServe, hardCap time.Duration) {
 // engine's returned error, already redacted of credential values; nil means
 // success. Finish is idempotent: only the first call counts.
 func (s *Server) Finish(setupErr error) {
+	outcome := &finalOutcome{err: setupErr, aborted: errors.Is(setupErr, context.Canceled)}
+	if setupErr != nil {
+		outcome.message = setupErr.Error()
+	}
+	s.finish(outcome)
+}
+
+// FinishInformational records an honest no-op, upgrade-required or declined
+// outcome. It uses the same bounded final-page lifecycle as Finish but renders
+// an informational status instead of claiming a successful update or an
+// engine failure. The CLI may still return a non-zero status for a decline.
+func (s *Server) FinishInformational(message string) {
+	s.finish(&finalOutcome{message: message, informational: true})
+}
+
+func (s *Server) finish(outcome *finalOutcome) {
 	s.mu.Lock()
 	if s.final != nil {
 		s.mu.Unlock()
 		return
-	}
-	outcome := &finalOutcome{err: setupErr, aborted: errors.Is(setupErr, context.Canceled)}
-	if setupErr != nil {
-		outcome.message = setupErr.Error()
 	}
 	grace, hardCap := s.finalGrace, s.finalHardCap
 	s.final = outcome
@@ -859,9 +876,12 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	finalFailed := s.final != nil && s.final.err != nil
+	finalInformational := s.final != nil && s.final.informational
 	switch {
 	case data.Pending != nil:
 		data.State = "prompt"
+	case finalInformational:
+		data.State = "info"
 	case finalFailed:
 		data.State = "error"
 	case s.final != nil:
@@ -879,7 +899,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	// The final page was served: start the bounded shutdown countdown. The
 	// page is static HTML, so once delivered it stays readable in the
 	// browser even after the server closes.
-	if data.Final != nil && (data.State == "done" || data.State == "error") {
+	if data.Final != nil && (data.State == "done" || data.State == "error" || data.State == "info") {
 		s.finalServedOnce.Do(func() { close(s.finalServed) })
 	}
 	if data.HasStages {
@@ -1086,14 +1106,19 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "no abort handler installed")
 		return
 	}
-	// Write and flush the confirmation BEFORE invoking the handler: the
-	// cancellation can unwind the engine and exit the process immediately,
-	// and an unflushed response would be lost.
+	// Invoke the handler BEFORE writing the confirmation: the cancellation
+	// must be ordered before the acknowledgement, so that any client action
+	// triggered by the 200 (a blocked step released on the strength of the
+	// response, a page navigated away) observes an already-cancelled context
+	// and the engine unwinds as interrupted rather than as an ordinary
+	// failure. The handler is a context cancel function — non-blocking, and
+	// the engine unwinds in its own goroutine — so this cannot deadlock the
+	// response; the confirmation is still written and flushed right after.
+	f()
 	fmt.Fprintln(w, "abort requested; the current step will stop and stay resumable. You can close this page.")
 	if fl, ok := w.(http.Flusher); ok {
 		fl.Flush()
 	}
-	go f()
 }
 
 // handleClose implements the "Close the assistant" button of the final

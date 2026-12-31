@@ -141,6 +141,24 @@ other production backdoors** in this harness.
 | Release gate (#10) | Local release-equivalent archive installation, or native GoReleaser asset installation with `E2E_RELEASE_DIR=dist`; all six release assets are required in dist mode. In the release workflow, each of the six artifacts is additionally installed and executed on its own OS/architecture by the verify matrix (see below). |
 | Fake Mistral API wire format | The `mock-contract` project's 14 specs assert the public OpenAPI shapes over loopback HTTP: `workspace_id` only on the DeploymentListResponse envelope, DeploymentResponse/Detail activity fields (`is_active`, `worker_count`, `active_worker_count`, `managed.*`) with no undocumented aliases, ManagedDeploymentResponse on POST/PATCH 202, TriggerEventList `{ data: [...] }`, Webhook/Trigger create required fields, UserIdentity/WhoamiResponse/ListWorkspacesResponse, the exact secret PUT `{ "value": "..." }` body, lost-identity 404s and recreated-deployment stable-ID coherence. |
 
+## CLI v0.2.0+ verification boundary
+
+The CLI v0.2.0+ source includes fake-release tests for CLI latest/pinned
+resolution, checksum/archive/staged-version refusals and binary preservation,
+plus simulated worker-update tests for compatible discovery, pins/downgrades,
+minimum-CLI metadata and pending-target reconciliation. These do not by
+themselves prove command-dispatch integration, a packaged installed-CLI
+journey, native replacement on every supported OS, or a live remote deployment.
+
+Before CLI v0.2.0+ is advertised as validated, add installed-binary/release-matrix
+journeys for latest and pinned self-update on each OS/architecture (including
+Windows locked-file handling), assert that self-update makes no
+Mistral/remote-deployment calls, and exercise discovery without resource
+recreation or target changes on retry. An authorized disposable real Mistral
+deployment remains required for the live worker update, billing and
+reconciliation journey; all product upstreams in this harness remain loopback
+fakes with fake credentials.
+
 ## CI and release enforcement
 
 `.github/workflows/ci.yaml` runs the suite on Ubuntu, macOS and Windows.

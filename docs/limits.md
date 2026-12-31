@@ -17,6 +17,11 @@ fake credentials. Coverage includes:
 - release download, SHA256 verification, safe extraction, archive contract
   refusals, credential-file scans, deployment-block read-back/reinjection and
   update staging/refusal behavior;
+- CLI v0.2.0+ source tests with fake release endpoints for CLI latest/pinned
+  resolution, checksum/archive/staged-version refusals and binary preservation,
+  plus simulated worker discovery, compatibility metadata, pins/downgrades,
+  pending-target resume and declined/deploy-guard outcomes. These are
+  local/fake contracts, not live official-release or Mistral validation;
 - resumable state transitions, remote-call markers, interruption and crash
   ambiguity, duplicate guards, refusal paths and preservation of completed
   steps;
@@ -98,6 +103,12 @@ real release environment, and remain explicit release checks:
 12. Real packaged TTY and SSH journeys, including port forwarding, browser
     location, screen readers and mobile/accessibility behavior. Fake browser
     and non-TTY process coverage does not prove these environments.
+13. CLI v0.2.0+ live update journeys: official GitHub CLI latest/pinned downloads
+    and local replacement on each supported OS/architecture (including locked
+    Windows cleanup and rollback), live worker discovery, and an authorized
+    disposable real Mistral deployment covering consent, decline, integrity,
+    resource preservation, reconciliation and billing. Fake endpoints do not
+    satisfy these checks, and no such live validation is claimed here.
 
 ## Interfaces used defensively
 
@@ -172,11 +183,15 @@ real release environment, and remain explicit release checks:
   prompt, automatic namespaced workspace secrets, stable workspace/deployment
   ID recording, resume identity recovery, and the workspace-secret inventory
   in `doctor`/`uninstall` require a newer CLI (build from `main` or wait for
-  the next release). On the published v0.1.0: prefer `--ui terminal`, provide
+  the next release). CLI v0.2.0+ `self-update`, worker discovery,
+  `--allow-downgrade` and `version --worker` are introduced in CLI v0.2.0.
+  On published v0.1.0/older,
+  bootstrap or upgrade with the official installer, keep
+  `update --release-version X.Y.Z` explicit, prefer `--ui terminal`, provide
   `MISTRAL_API_KEY` through safe shell input (for example
   `read -s MISTRAL_API_KEY; export MISTRAL_API_KEY`), and expect the manual
-  Studio secrets flow — v0.1.0 has no identity recovery. See the version gates
-  in [provisioning.md](provisioning.md) and the README.
+  Studio secrets flow. See the version gates in
+  [provisioning.md](provisioning.md) and the README.
 - **Ambiguity cannot be eliminated.** Duplicate guards, intents and
   read-backs reduce risk; a crashed remote call can still have an unknown
   outcome. Follow reconciliation prompts and never retry billable/destructive
@@ -184,8 +199,28 @@ real release environment, and remain explicit release checks:
 - **Single installation per state directory.** There is no multi-profile
   support. Use `--home` or `MISTRAL_REVIEW_HOME` to separate independent
   installations, and reuse the same home to resume one.
-- **No `latest` worker update.** `update` requires an explicit
-  `--release-version X.Y.Z` because asset names embed the version.
+- **Published v0.1.0 has no latest-worker discovery or self-update.** It
+  requires explicit `update --release-version X.Y.Z`; bootstrap/upgrade the CLI
+  with the official installer. CLI v0.2.0+ behaviors exist only in a release that
+  includes them (introduced in CLI v0.2.0).
+- **Discovery is fail-closed, not a blanket compatibility guarantee.** Worker
+  `0.1.0` is the baseline; later versions need a reviewed entry or a valid
+  satisfied `minimum-cli-version: X.Y.Z` marker. Missing/malformed/duplicate
+  required metadata and unverifiable dev CLI versions do not bypass the policy.
+  Discovery never downgrades; an older explicit worker pin needs
+  `--allow-downgrade`, and an older explicit CLI `self-update --version` pin
+  warns and proceeds. Policy:
+  [release-contract.md](release-contract.md#version-compatibility).
+- **Self-update is local and exact, with a Windows file-lock caveat.** It uses
+  official CLI assets only, needs no credentials/state/remote mutation, checks
+  SHA256 before extraction and verifies the staged version before replacement.
+  Windows can retain a reported `.mistral-review.old.*` image after success;
+  follow the printed cleanup/rollback path and never elevate.
+- **Recorded worker version is not remote verification.** `version` reports the
+  local CLI binary; CLI v0.2.0+ `version --worker` adds local worker/pending
+  recordings. The available Mistral API does not expose the deployed worker
+  version, so reachability does not prove what is running; verify in
+  Studio > Deployments.
 - **Loopback HTTP without TLS.** This is intentional for the local assistant;
   do not expose it through an untrusted proxy. Product credential calls use
   HTTPS directly.
@@ -206,5 +241,9 @@ mention. Observe billing and cleanup rather than assuming them. For direct
 REST, additionally complete every packing, signed-upload, rollout, hardened
 runtime, identity and migration check listed in
 [deployment-identity.md](deployment-identity.md#direct-rest-deploy-evaluation-only-external-cli-retained).
-Until then, describe the installation as simulated or unverified, not as a
-live-proven setup.
+For CLI v0.2.0+, also exercise official latest/pinned self-update on each native
+OS/architecture (including Windows lock/rollback), live compatible discovery,
+and a disposable real worker update with decline, resume/reconciliation,
+resource-preservation and billing observations. Until then, describe the
+installation and CLI v0.2.0+ update journeys as simulated or unverified, not as
+live-proven setup or fully validated updates.

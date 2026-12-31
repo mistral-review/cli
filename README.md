@@ -5,12 +5,21 @@ Workflows app that reviews pull requests on your own GitHub account and in
 your own Mistral workspace. The CLI runs on your machine during installation;
 the worker runs on Mistral afterwards.
 
+> **Release availability:** published **v0.1.0** predates the CLI v0.2.0+
+> behaviors marked below — `self-update`, worker discovery when `update` omits
+> `--release-version`, `--allow-downgrade`, `version --worker`. They are
+> introduced in CLI v0.2.0. On v0.1.0 or
+> older, bootstrap/upgrade with the official installer and keep passing an
+> explicit `update --release-version X.Y.Z`. Policy:
+> [docs/release-contract.md](docs/release-contract.md#version-compatibility).
+
 ```text
 mistral-review setup      guided provisioning (web by default, terminal available)
-mistral-review update     fetch a worker release and redeploy the existing worker
+mistral-review self-update  upgrade the local CLI binary (CLI v0.2.0+ only)
+mistral-review update     discover a compatible worker or redeploy an explicit release
 mistral-review doctor     read-only diagnostics; never displays secrets or modifies resources
 mistral-review uninstall  inventory, confirmation, local cleanup and a manual remote checklist
-mistral-review version    print the CLI version
+mistral-review version [--worker]  print the CLI and optionally recorded worker version
 ```
 
 The deployment step currently uses the external **Mistral CLI** (
@@ -55,10 +64,14 @@ The installer uses `%LOCALAPPDATA%\Programs\mistral-review` and appends it to
 the **user** `PATH` unless `-NoPathUpdate` is passed. Restart the terminal
 afterwards.
 
+Published v0.1.0 predates `self-update`: rerun the appropriate installer above
+to bootstrap or upgrade that binary. The installer remains the fallback for
+older CLIs, development builds and unsupported platforms; `self-update` (CLI v0.2.0+ only) replaces just the running CLI binary, never the worker.
+
 CLI and worker releases are independent. Installing or upgrading the CLI does
 not publish or upgrade the worker. Before a new installation, verify both the
-CLI release you intend to use and the requested worker release (the default is
-worker `0.1.0`). See [docs/distribution.md](docs/distribution.md),
+CLI release you intend to use and the requested worker release (setup still
+defaults to worker `0.1.0`). See [docs/distribution.md](docs/distribution.md),
 [docs/release-contract.md](docs/release-contract.md), and
 [docs/provisioning.md](docs/provisioning.md#checking-release-availability-cli-and-worker-independently).
 To build the CLI from source instead, use Go 1.24 or newer:
@@ -251,36 +264,93 @@ automatic or guarantee a seamless update:
   `ALLOWED_TRIGGER_AUTHORS` refuses every event. Older configurations with
   empty bindings must be rebound with explicit lists or an explicit global
   choice before reviews can work.
-- Upgrade the CLI binary independently of the worker release. Verify the
-  requested worker release separately, then use `setup` to resume/migrate or
-  `update --release-version X.Y.Z` only when the recorded target is complete.
+- Upgrade the CLI binary independently of the worker release: on published
+  v0.1.0/older rerun the official installer; `self-update` exists only in
+  CLI v0.2.0+ and migrates nothing. Verify the requested worker release
+  separately, then use `setup` to resume/migrate or `update --release-version
+  X.Y.Z` when the recorded target is complete (CLI v0.2.0+ may omit the
+  pin for compatible discovery).
 
 See [docs/release-contract.md](docs/release-contract.md#version-compatibility)
 and [docs/limits.md](docs/limits.md) for the exact limits.
 
 ## Update, diagnose and uninstall
 
+### CLI self-update (CLI v0.2.0+)
+
 ```bash
-# update an eligible existing installation to an explicit worker release
-mistral-review update --release-version 0.1.1
-
-# read-only diagnostics
-mistral-review doctor
-
-# inventory and guided local/remote removal
-mistral-review uninstall
+mistral-review version
+mistral-review self-update                 # latest stable CLI
+mistral-review self-update --version 1.2.3 # exact official release; no leading v
+mistral-review version
 ```
 
-Update stages the new release and changes the recorded active release only
-after a successful deploy. It preserves the GitHub App, configuration,
-webhook, trigger and installation, and re-applies required secret bindings
-behind the same safety checks. It refuses an absent or incoherent target
-rather than guessing.
+Example versions are syntax illustrations, not publication claims. Self-update
+is local apart from unauthenticated HTTPS downloads from the official
+`mistral-review/cli` releases: it reads no credentials or installation state,
+changes no remote deployment, verifies the archive SHA256 before extraction and
+the staged binary's version before replacement, and never elevates. Latest
+resolution never downgrades; an explicit older pin warns and proceeds. Windows
+can leave a reported `.mistral-review.old.*` file after success — remove it
+manually. Full contract:
+[docs/release-contract.md](docs/release-contract.md#cli-self-update-cli-v020).
 
-Doctor uses read-only checks and remote `GET` requests. It reports stable
-identity mismatches, legacy/name-only recordings, namespaced secret ownership,
-and uncertain or rejected secret intents without displaying values. A successful
-doctor result is not proof that a review was delivered.
+### Worker update: discovery or an explicit pin
+
+Published v0.1.0 supports only the explicit form. In an CLI v0.2.0+:
+
+```bash
+# discover the newest compatible stable worker; terminal UI (default)
+mistral-review update
+
+# the same discovery and confirmation flow in the loopback web assistant
+mistral-review update --ui web
+
+# explicit worker target, terminal or web (the only form on v0.1.0)
+mistral-review update --release-version 0.1.1
+mistral-review update --ui web --release-version 0.1.1
+
+# explicit older worker: separate opt-in, compatibility still checked
+mistral-review update --release-version 0.1.0 --allow-downgrade
+```
+
+These versions are syntax examples. Discovery considers only published stable
+releases on the official `mistral-review/workflow` with the required archive
+and `checksums.txt`, selects the newest **compatible** one and never downgrades;
+compatibility is fail-closed (baseline `0.1.0`, reviewed versions or a valid
+satisfied `minimum-cli-version: X.Y.Z` marker). An older explicit pin requires
+`--allow-downgrade`, which never applies to discovery or bypasses checks.
+
+Both forms show the recorded and target versions, the recorded deployment
+target and the billing warning before explicit consent; declining or an
+already-up-to-date result deploys nothing. Update stages and verifies the
+archive and changes the recorded active release only after a successful deploy,
+preserving the GitHub App, configuration, webhook, trigger, installation and
+secret bindings; an absent or incoherent target stops the update. A clean
+refusal before any remote write restores the prior completed steps and leaves
+no pending pin, so a bare `update` can rediscover or a different explicit pin
+can be chosen. An interrupted update with a preserved pending target resumes
+that target on the same state directory — discovery cannot replace it;
+ambiguous outcomes require Studio reconciliation, never resource recreation or
+a blind billable retry. Unlike self-update, worker
+update uses the usual Mistral login and provisioning key.
+
+Policy: [docs/release-contract.md](docs/release-contract.md#version-compatibility);
+procedure: [docs/provisioning.md](docs/provisioning.md#update).
+
+### Recorded versions, doctor and uninstall
+
+`mistral-review version` reports the **local CLI binary**; in CLI v0.2.0+
+releases `version --worker` adds the **locally recorded** worker version and
+any interrupted target. Neither verifies the actual remote version — the
+Mistral deployment API does not expose it — so doctor marks the remote version
+**unverified**; confirm it in Studio > Deployments.
+
+Doctor otherwise uses read-only checks and remote `GET` requests. It reports
+stable identity mismatches, legacy/name-only recordings, namespaced secret
+ownership, and uncertain or rejected secret intents without displaying values.
+A successful doctor result is not proof of the remote worker version or that a
+review was delivered.
 
 Uninstall makes no remote delete calls. The ownership model claims a workspace
 secret only when its record passes per-record validation: the record namespace
@@ -305,9 +375,12 @@ removal is limited to installer-owned files and refuses dangerous store paths;
 Code, tests and docs cover local and simulated scope. **The documented
 verification scope does not include a real GitHub or Mistral account driven
 end-to-end**, and no live deploy, direct REST deployment, secret write,
-billing result or review delivery is guaranteed. Browser/process harnesses use fake upstreams; real
-account, permission, API-schema, packaging and end-to-end review validation
-remain explicit release checks. See [docs/limits.md](docs/limits.md) and
+billing result or review delivery is guaranteed. Browser/process harnesses use
+fake upstreams; real account, permission, API-schema, packaging and end-to-end
+review validation remain explicit release checks.
+
+CLI v0.2.0+ behaviors are described from source and fake-endpoint tests, not
+live validation. See [docs/limits.md](docs/limits.md) and
 [docs/e2e.md](docs/e2e.md).
 
 ## Documentation
@@ -369,7 +442,8 @@ internal/cli/              command wiring and provisioning-key briefing/prompt
 internal/provision/        resumable engine, deployment identity and secret safety
 internal/webui/            embedded loopback web assistant
 internal/terminalui/       terminal prompts, stages and accessible/plain modes
-internal/release/          release download, SHA256 verification and extraction
+internal/release/          worker discovery, release download and verification
+internal/selfupdate/       local CLI download, verification and replacement
 internal/github/           manifest flow, App JWT, hook config and installations
 internal/mistralapi/       documented Mistral API calls and workspace-secret writes
 internal/state/            local state and protected credentials store

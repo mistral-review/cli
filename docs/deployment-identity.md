@@ -47,6 +47,14 @@ than deploying blind. If only the API key workspace cannot be verified, the
 CLI reports the reduced verification level and continues only on the previously
 confirmed target; it does not silently switch targets.
 
+CLI v0.2.0+ worker discovery selects a **release version only**; it never selects
+or changes the deployment target. Plans show the recorded target and billing
+before the engine revalidates that same target and asks for explicit consent;
+non-deploy outcomes deploy nothing. An interrupted update resumes its recorded
+pending version on the same verified target; ambiguous identity or remote
+outcomes stop for Studio reconciliation, never a new target or recreated
+resources.
+
 | Verification level | Meaning | Behavior |
 | --- | --- | --- |
 | `id` | Stable IDs resolved live and matched | Match by ID; a rename with the same ID is accepted. |

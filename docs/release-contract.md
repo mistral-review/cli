@@ -92,6 +92,46 @@ irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
 See [distribution.md](distribution.md) for pinned versions, the ghcr.io mirror
 and public-visibility activation.
 
+### CLI self-update (CLI v0.2.0+)
+
+> **Availability:** published v0.1.0 has no `self-update`; bootstrap or
+> upgrade it with `install.sh` / `install.ps1` above. The command is
+> introduced in CLI v0.2.0.
+
+```bash
+mistral-review self-update                  # latest stable CLI
+mistral-review self-update --version X.Y.Z  # exact official tag vX.Y.Z (bare version, no leading v)
+```
+
+Latest resolution uses the official GitHub `releases/latest` metadata and
+refuses drafts, prereleases and malformed tags; a pin downloads that exact
+official tag. Sources are hardcoded to `mistral-review/cli` over HTTPS, with
+redirects restricted to GitHub/CDN hosts: there is no alternate-source flag
+and no credential is attached. The replacement contract:
+
+```text
+select exact darwin/linux/windows amd64/arm64 asset
+  -> verify SHA256 against checksums.txt before extraction
+  -> reject traversal, links and non-regular entries; require root binary
+  -> stage next to the running executable
+  -> staged `<binary> version` first line == "mistral-review X.Y.Z" exactly
+  -> only then replace the intended executable
+```
+
+Any checksum, archive or staged-version failure aborts before replacement;
+Unix uses an atomic rename. Windows renames the locked running image aside,
+attempts rollback on failure and reports a preserved previous-binary path if
+rollback itself fails; after success a `.mistral-review.old.*` file can remain
+until process exit — remove it manually and never elevate. Only the running
+executable changes: no state directory, credential, GitHub App, remote
+deployment or worker release is read or mutated.
+
+Latest resolution never downgrades and refuses to pick a target for a
+development build (use a pin or the installer); an explicit older `--version`
+pin prints a downgrade warning and proceeds as explicit intent. This CLI pin
+is separate from the worker `--release-version` / `--allow-downgrade` policy
+below.
+
 ## Worker environment variables and bindings
 
 The CLI uses the worker's existing variable names, including:
@@ -129,17 +169,85 @@ on both sides.
 
 ### CLI and worker versions are independent
 
-- The CLI validates versions against `X.Y.Z` and refuses other forms. `update`
-  requires an explicit `--release-version`; there is no `latest` magic in
-  worker URLs.
-- The default worker version `0.1.0` is not the CLI's own version. Installing
-  or upgrading a CLI binary does not install or upgrade a worker release.
-  Verify the CLI assets and the requested worker assets independently before a
-  new installation.
+- CLI and worker versions use strict `X.Y.Z` forms but are released and
+  installed independently. Setup still defaults to worker `0.1.0`; installing
+  or upgrading a CLI binary does not install or upgrade a worker. Verify CLI
+  and worker assets independently before a new installation.
+- **Published v0.1.0:** `update` requires an explicit `--release-version X.Y.Z`
+  and the CLI binary is upgraded by rerunning the installer; it has no
+  `self-update`, discovery, `--allow-downgrade` or `version --worker`.
+- **CLI v0.2.0:** `update` without a
+  pin discovers the newest compatible stable worker; the explicit pin remains
+  available. Discovery applies to `update`, not to the setup default.
 - No live compatibility guarantee is made for future worker lines such as
-  0.2.0. The supported range must be revalidated when the worker contract
-  changes; the old statement that one CLI major line automatically covers all
-  0.1.x workers is not a substitute for that validation.
+  0.2.0; blanket compatibility across `0.1.x` or a CLI major line is not
+  assumed. Revalidate the supported range when the worker contract changes.
+
+### Worker discovery and explicit pins (CLI v0.2.0+)
+
+Without a pin, `mistral-review update` queries the official
+`mistral-review/workflow` releases: drafts, prereleases, malformed tags and
+releases missing `mistral-review-workflow_X.Y.Z.tar.gz` or `checksums.txt`
+are not candidates. The newest compatible stable release is shown as a plan;
+nothing deploys without the existing target and billing confirmation.
+Network/metadata failures are inconclusive errors, not proof that no release
+exists.
+
+Worker commands keep the `--github-api-url` (or `MISTRAL_REVIEW_GITHUB_API_URL`)
+and `--release-base-url` overrides used by fake services and advanced
+configurations; an alternate endpoint must be trusted by the user and never
+bypasses compatibility or checksum checks. CLI self-update is stricter: no
+alternate endpoint flags, official CLI repository only.
+
+An explicit `mistral-review update --release-version X.Y.Z` preserves targeted
+updates under the same compatibility policy and archive verification; a pin
+never bypasses a minimum CLI requirement, malformed metadata, missing assets
+or checksum verification.
+
+### Baseline, reviewed versions and metadata marker
+
+The CLI v0.2.0+ compatibility policy fails closed:
+
+1. **Baseline:** worker `0.1.0` is the reviewed known-good baseline.
+2. **Reviewed versions:** a later worker is supported when the running CLI
+   build explicitly reviews it; do not infer that every `0.1.x` release is
+   reviewed.
+3. **Metadata marker:** any other version needs exactly one valid
+   release-notes line `minimum-cli-version: X.Y.Z` that the running CLI
+   satisfies (a known semantic version greater than or equal to the minimum).
+   For an unreviewed version a missing marker means compatibility is unknown
+   and the release is refused; malformed or duplicate markers are also
+   refused — no minimum is guessed. A `dev`/unknown CLI version cannot verify
+   a declared minimum and cannot bypass it. A declared marker is enforced even
+   for baseline or reviewed versions.
+
+These rules apply to discovery and explicit pins alike. Discovery skips
+incompatible candidates and explains why; if the newest published worker
+requires a newer CLI, the outcome is an actionable CLI-upgrade-required
+result, not a silent deploy or a misleading "latest compatible" claim. A
+marker is a compatibility declaration, not evidence of a live deployment.
+
+### Downgrades, interrupted updates and reported versions
+
+- **Worker downgrades:** discovery never selects an older worker (an
+  older-or-equal candidate is an already-up-to-date outcome). An explicit pin
+  older than the recorded worker is refused unless `--allow-downgrade` is
+  also present; that flag applies only to an explicit pin, shows the
+  downgrade in the plan and never bypasses compatibility or integrity checks.
+- **CLI self-update:** a separate rule — latest resolution never downgrades,
+  while an explicit older `--version` pin warns and proceeds.
+- **Interrupted updates:** an interrupted worker update records its target
+  separately from the last deployed version. Resume reuses that pending
+  target and prints a pinned resume command; a different pin is refused and
+  discovery cannot replace it. An ambiguous remote step without a recorded
+  pending target stops for explicit Studio/state reconciliation. The recorded
+  active version changes only after a successful deploy.
+- **Reported versions:** `version` reports the local CLI binary;
+  `version --worker` adds the locally recorded worker version and any pending
+  target. Doctor identifies the local CLI, the recorded worker and the actual
+  remote version as **unverified**: the documented Mistral deployment API does
+  not expose the deployed worker version, so verify it in Mistral Studio >
+  Deployments.
 
 ### Reading and migrating v0.1.0 installations
 
@@ -166,9 +274,12 @@ resource can be migrated automatically:
 - Worker 0.1.0+ allowlists fail closed. An older configuration with empty
   `ALLOWED_REPOSITORIES` or `ALLOWED_TRIGGER_AUTHORS` bindings refuses every
   event until explicit lists or an explicit global choice are rebound.
-- Upgrade the CLI binary separately from the worker. Use the same `--home` or
-  `MISTRAL_REVIEW_HOME` when resuming; a different home starts a separate
-  installation and cannot resume the old state.
+- Upgrade the CLI binary separately from the worker: on published v0.1.0 or
+  older rerun the official installer (CLI v0.2.0+ flags do not exist there); a
+  later release's `self-update` replaces only the CLI binary and migrates
+  nothing. Use the same `--home` or `MISTRAL_REVIEW_HOME` when resuming; a
+  different home starts a separate installation and cannot resume the old
+  state.
 
 The v0.1.0 web assistant also predates the current prompt-ID and Origin/referrer
 fixes. After upgrading, start a fresh `mistral-review setup` process and use its
