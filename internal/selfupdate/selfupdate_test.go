@@ -92,7 +92,7 @@ var helperBuild struct {
 func testHelperBinary(t *testing.T) []byte {
 	t.Helper()
 	helperBuild.once.Do(func() {
-		helperBuild.data, helperBuild.err = buildHelperBinary()
+		helperBuild.data, helperBuild.err = buildHelperBinary(helperSource)
 	})
 	if helperBuild.err != nil {
 		t.Fatalf("build the helper binary: %v", helperBuild.err)
@@ -100,7 +100,7 @@ func testHelperBinary(t *testing.T) []byte {
 	return helperBuild.data
 }
 
-func buildHelperBinary() ([]byte, error) {
+func buildHelperBinary(source string) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "mistral-review-selfupdate-helper-")
 	if err != nil {
 		return nil, err
@@ -109,7 +109,7 @@ func buildHelperBinary() ([]byte, error) {
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module selfupdatehelper\n\ngo 1.24\n"), 0o600); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(helperSource), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(source), 0o600); err != nil {
 		return nil, err
 	}
 	name := "helper"
@@ -593,7 +593,13 @@ func TestExtractTarGzRejectsUnsafeEntries(t *testing.T) {
 		entries []tarEntry
 	}{
 		{"path traversal", []tarEntry{{name: "../evil", body: good, mode: 0o755}}},
+		{"nested path traversal", []tarEntry{{name: "docs/../../evil", body: good, mode: 0o755}}},
 		{"absolute path", []tarEntry{{name: "/evil", body: good, mode: 0o755}}},
+		{"backslash traversal", []tarEntry{{name: `..\evil`, body: good, mode: 0o755}}},
+		{"backslash absolute path", []tarEntry{{name: `\evil`, body: good, mode: 0o755}}},
+		{"drive letter", []tarEntry{{name: "C:/evil", body: good, mode: 0o755}}},
+		{"drive-relative path", []tarEntry{{name: "C:evil", body: good, mode: 0o755}}},
+		{"UNC path", []tarEntry{{name: `\\server\share\evil`, body: good, mode: 0o755}}},
 		{"symlink", []tarEntry{{name: "mistral-review", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"}}},
 		{"hardlink", []tarEntry{{name: "mistral-review", typeflag: tar.TypeLink, linkname: "other"}}},
 		{"device", []tarEntry{{name: "dev", typeflag: tar.TypeChar}}},
@@ -623,12 +629,25 @@ func TestExtractTarGzRejectsUnsafeEntries(t *testing.T) {
 		if err := extractTarGz(data, dest); err != nil {
 			t.Fatalf("extractTarGz rejected a legitimate archive: %v", err)
 		}
-		info, err := os.Stat(filepath.Join(dest, "mistral-review"))
+		binaryPath := filepath.Join(dest, "mistral-review")
+		info, err := os.Stat(binaryPath)
 		if err != nil {
 			t.Fatalf("binary missing after extraction: %v", err)
 		}
-		if info.Mode().Perm() != 0o755 {
+		if runtime.GOOS == "windows" {
+			// Windows does not preserve Unix execute bits. Require meaningful
+			// read permission and verify the extracted bytes are readable.
+			if info.Mode().Perm()&0o444 == 0 {
+				t.Errorf("binary mode = %o, want read permission on Windows", info.Mode().Perm())
+			}
+		} else if info.Mode().Perm() != 0o755 {
 			t.Errorf("binary mode = %o, want 755 (archive modes are preserved)", info.Mode().Perm())
+		}
+		got, err := os.ReadFile(binaryPath)
+		if err != nil {
+			t.Errorf("binary is not readable after extraction: %v", err)
+		} else if !bytes.Equal(got, good) {
+			t.Errorf("binary content = %q, want %q", got, good)
 		}
 		if _, err := os.Stat(filepath.Join(dest, filepath.FromSlash(longName))); err != nil {
 			t.Errorf("long-name entry missing after extraction: %v", err)
@@ -642,9 +661,13 @@ func TestExtractZipRejectsUnsafeEntries(t *testing.T) {
 		entries []zipEntry
 	}{
 		{"path traversal", []zipEntry{{name: "../evil", body: []byte("x")}}},
+		{"nested path traversal", []zipEntry{{name: "docs/../../evil", body: []byte("x")}}},
 		{"backslash traversal", []zipEntry{{name: `..\evil`, body: []byte("x")}}},
+		{"backslash absolute path", []zipEntry{{name: `\evil`, body: []byte("x")}}},
 		{"absolute path", []zipEntry{{name: "/evil", body: []byte("x")}}},
 		{"drive letter", []zipEntry{{name: "C:/evil", body: []byte("x")}}},
+		{"drive-relative path", []zipEntry{{name: "C:evil", body: []byte("x")}}},
+		{"UNC path", []zipEntry{{name: `\\server\share\evil`, body: []byte("x")}}},
 		{"symlink", []zipEntry{{name: "mistral-review.exe", mode: os.ModeSymlink | 0o777}}},
 	}
 	for _, c := range cases {
@@ -1284,6 +1307,7 @@ type targetChangingTransport struct {
 	target string
 	after  string
 	done   bool
+	change func() error
 }
 
 func (t *targetChangingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1293,9 +1317,87 @@ func (t *targetChangingTransport) RoundTrip(req *http.Request) (*http.Response, 
 	}
 	if !t.done && strings.Contains(req.URL.Path, t.after) {
 		t.done = true
-		_ = os.WriteFile(t.target, []byte("externally-replaced"), 0o755)
+		if t.change != nil {
+			if err := t.change(); err != nil {
+				resp.Body.Close()
+				return nil, fmt.Errorf("change target: %w", err)
+			}
+		} else {
+			_ = os.WriteFile(t.target, []byte("externally-replaced"), 0o755)
+		}
 	}
 	return resp, err
+}
+
+func TestRunTargetReplacedWithSameSizeAndModTime(t *testing.T) {
+	// Identity must be captured before the download: a replacement with the
+	// same size and mtime is still a different file and must be refused.
+	old := []byte("old-binary-1.0.0")
+	newBin := testHelperBinary(t)
+	e := newE2ERun(t, old, "9.9.9")
+	e.fake.serveVersion("9.9.9", nativeArchive(t, newBin))
+	fixedModTime := time.Unix(1700000000, 0)
+	if err := os.Chtimes(e.target, fixedModTime, fixedModTime); err != nil {
+		t.Fatalf("set target mtime: %v", err)
+	}
+	before, err := statStable(e.target)
+	if err != nil {
+		t.Fatalf("stat target: %v", err)
+	}
+	replacement := bytes.Repeat([]byte("R"), len(old))
+	opts := e.options("1.0.0", "")
+	opts.HTTP = &http.Client{
+		Transport: &targetChangingTransport{
+			base:   http.DefaultTransport,
+			target: e.target,
+			after:  "/checksums.txt",
+			change: func() error {
+				return replaceTargetSameMetadata(e.target, replacement, before.ModTime())
+			},
+		},
+	}
+
+	err = Run(context.Background(), opts)
+	if err == nil || !strings.Contains(err.Error(), "changed during the update") {
+		t.Fatalf("err = %v, want a same-metadata target-changed refusal", err)
+	}
+	after, err := statStable(e.target)
+	if err != nil {
+		t.Fatalf("stat replacement target: %v", err)
+	}
+	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("regression setup changed metadata: size %d -> %d, mtime %v -> %v", before.Size(), after.Size(), before.ModTime(), after.ModTime())
+	}
+	if os.SameFile(before, after) {
+		t.Fatal("regression setup did not change the target identity")
+	}
+	if got := e.targetBytes(t); !bytes.Equal(got, replacement) {
+		t.Errorf("target content = %q, want external replacement %q", got, replacement)
+	}
+}
+
+// replaceTargetSameMetadata substitutes a different file while preserving
+// the byte count and modification time. Renaming the old target aside first
+// works on both POSIX and Windows, where renaming over an existing file is
+// not supported.
+func replaceTargetSameMetadata(target string, body []byte, modTime time.Time) error {
+	dir := filepath.Dir(target)
+	replacement := filepath.Join(dir, ".mistral-review.replacement")
+	backup := filepath.Join(dir, ".mistral-review.backup")
+	if err := os.WriteFile(replacement, body, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chtimes(replacement, modTime, modTime); err != nil {
+		return err
+	}
+	if err := os.Rename(target, backup); err != nil {
+		return err
+	}
+	if err := os.Rename(replacement, target); err != nil {
+		_ = os.Rename(backup, target)
+		return err
+	}
+	return os.Remove(backup)
 }
 
 func TestRunReplacesSymlinkTarget(t *testing.T) {
@@ -1339,12 +1441,23 @@ func TestRunLockedBinaryKeepsWorkingCopy(t *testing.T) {
 	// keep the old image aside for later removal instead of failing or
 	// elevating.
 	newBin := testHelperBinary(t)
+	oldSource := strings.Replace(helperSource, "helper: forced failure", "helper: forced failure from previous image", 1)
+	if oldSource == helperSource {
+		t.Fatal("failed to build a distinct previous helper source")
+	}
+	oldBin, err := buildHelperBinary(oldSource)
+	if err != nil {
+		t.Fatalf("build the previous helper binary: %v", err)
+	}
+	if bytes.Equal(oldBin, newBin) {
+		t.Fatal("previous and new helper binaries are identical")
+	}
 	dir := t.TempDir()
 	target := filepath.Join(dir, binaryName(runtime.GOOS))
-	if err := os.WriteFile(target, newBin, 0o755); err != nil {
+	if err := os.WriteFile(target, oldBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.Stat(target)
+	before, err := statStable(target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1385,7 +1498,7 @@ func TestRunLockedBinaryKeepsWorkingCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run against a locked binary: %v (stderr %q)", err, stderr.String())
 	}
-	after, err := os.Stat(target)
+	after, err := statStable(target)
 	if err != nil {
 		t.Fatalf("stat target: %v", err)
 	}
@@ -1396,7 +1509,10 @@ func TestRunLockedBinaryKeepsWorkingCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, newBin) {
+	switch {
+	case bytes.Equal(got, oldBin):
+		t.Error("the locked binary still contains the previous image")
+	case !bytes.Equal(got, newBin):
 		t.Error("the locked binary was not replaced with the new content")
 	}
 	// The previous image is either removed (POSIX) or kept aside with a
@@ -1443,7 +1559,7 @@ func TestStageFileExecutableOnWindows(t *testing.T) {
 	if err := os.WriteFile(newBin, testHelperBinary(t), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(target)
+	info, err := statStable(target)
 	if err != nil {
 		t.Fatal(err)
 	}

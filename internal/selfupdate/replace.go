@@ -74,7 +74,7 @@ func replaceExecutable(ctx context.Context, target, newBinary, wantVersion strin
 
 	// Refuse to replace a target that changed since the update started
 	// (another process updated it, or it was modified on disk).
-	targetAfter, err := os.Stat(target)
+	targetAfter, err := statStable(target)
 	if err != nil {
 		return fmt.Errorf("self-update: stat target %s before replacement: %w (the staged binary was verified but the target cannot be checked; nothing was changed)", target, err)
 	}
@@ -86,6 +86,26 @@ func replaceExecutable(ctx context.Context, target, newBinary, wantVersion strin
 		return replaceLockedWindows(target, staged, backup, stderr)
 	}
 	return replaceAtomicUnix(target, staged)
+}
+
+// statStable captures file identity eagerly through an open handle. On
+// Windows os.Stat loads the volume and file index lazily in os.SameFile,
+// which can then inspect a different file if the path was replaced. The
+// handle is closed before returning so the caller can rename the target.
+func statStable(name string) (os.FileInfo, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil {
+		return nil, statErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return info, nil
 }
 
 // sameFileVersion reports whether two FileInfo values describe the same

@@ -207,7 +207,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err != nil {
 		return fmt.Errorf("self-update: resolve executable path %s: %w", exePath, err)
 	}
-	targetInfo, err := os.Stat(resolved)
+	targetInfo, err := statStable(resolved)
 	if err != nil {
 		return fmt.Errorf("self-update: stat executable %s: %w", resolved, err)
 	}

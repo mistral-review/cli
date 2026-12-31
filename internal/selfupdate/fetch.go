@@ -187,6 +187,36 @@ func extractArchive(data []byte, asset, dest string) error {
 	return nil
 }
 
+// archiveTarget validates an archive entry with portable slash semantics
+// and maps it into dest. Backslashes and Windows volumes are refused on
+// every host, so an archive cannot become unsafe when extracted on Windows.
+// The boolean result reports a root entry that the caller should skip.
+func archiveTarget(dest, name string) (target string, skip bool, err error) {
+	if name == "" || strings.Contains(name, `\`) || path.IsAbs(name) || hasWindowsVolume(name) {
+		return "", false, fmt.Errorf("unsafe path %q", name)
+	}
+	clean := path.Clean(name)
+	if clean == "." {
+		return "", true, nil
+	}
+	if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") || hasWindowsVolume(clean) {
+		return "", false, fmt.Errorf("unsafe path %q", name)
+	}
+	target = filepath.Join(dest, filepath.FromSlash(clean))
+	rel, relErr := filepath.Rel(dest, target)
+	if relErr != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", false, fmt.Errorf("unsafe path %q", name)
+	}
+	return target, false, nil
+}
+
+// hasWindowsVolume reports drive-absolute and drive-relative paths such as
+// C:/evil and C:evil. UNC and device paths are rejected by archiveTarget's
+// absolute-path and backslash checks.
+func hasWindowsVolume(name string) bool {
+	return len(name) >= 2 && name[1] == ':'
+}
+
 // extractTarGz extracts a tar.gz archive into dest with path-traversal
 // protection: absolute paths, paths escaping the destination and any entry
 // that is not a regular file or directory (symlinks, hardlinks, devices)
@@ -207,14 +237,13 @@ func extractTarGz(data []byte, dest string) error {
 		if err != nil {
 			return fmt.Errorf("tar: %w", err)
 		}
-		clean := filepath.Clean(hdr.Name)
-		if clean == "." {
+		target, skip, err := archiveTarget(dest, hdr.Name)
+		if err != nil {
+			return fmt.Errorf("tar: %w", err)
+		}
+		if skip {
 			continue
 		}
-		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
-			return fmt.Errorf("tar: unsafe path %q", hdr.Name)
-		}
-		target := filepath.Join(dest, clean)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(target, 0o700); err != nil {
@@ -268,20 +297,12 @@ func extractZip(data []byte, dest string) error {
 	var total int64
 	for _, f := range zr.File {
 		name := f.Name
-		if strings.Contains(name, `\`) {
-			return fmt.Errorf("zip: unsafe path %q", name)
+		target, skip, err := archiveTarget(dest, name)
+		if err != nil {
+			return fmt.Errorf("zip: %w", err)
 		}
-		clean := path.Clean(name)
-		if clean == "." {
+		if skip {
 			continue
-		}
-		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") ||
-			(len(clean) >= 2 && clean[1] == ':') {
-			return fmt.Errorf("zip: unsafe path %q", name)
-		}
-		target := filepath.Join(dest, filepath.FromSlash(clean))
-		if target != dest && !strings.HasPrefix(target, dest+string(os.PathSeparator)) {
-			return fmt.Errorf("zip: unsafe path %q", name)
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o700); err != nil {
