@@ -98,6 +98,16 @@ create resources to work around a refusal.
    instead of retrying a billable or destructive action automatically, and
    never delete the state directory or recreate the GitHub App/deployment to
    work around a refusal.
+
+   **Transient DNS glitches** (`lookup api.mistral.ai: no such host`,
+   `lookup api.github.com: no such host`) are retried automatically: a DNS
+   failure happens before any byte is sent, so the installer retries it up to
+   3 times with a short cancellable backoff — safe even for writes. Any
+   other transport error (timeout, connection reset) is ambiguous and is
+   NEVER replayed. If DNS keeps failing, the run stops with a concise
+   network-specific error (never a credential blame or a manual-URL
+   detour); fix the connection and rerun the same command — completed steps
+   are skipped and the failed step retries safely.
 10. **Verify and report.** Run `mistral-review doctor` for read-only
     diagnostics. The end-to-end chain is proven only by checking that a real
     `@<bot> review` or `@<bot> security` mention produced a review comment on
@@ -264,6 +274,14 @@ directory. See [release-contract.md](release-contract.md).
 - The returned App ID, slug, client ID/secret, webhook secret and PEM are
   stored only in the protected local credentials file. The bot login and
   mention keyword are derived from the real slug and confirmed with the user.
+- **Optional branding (manual).** GitHub's manifest flow and REST API have no
+  supported logo upload, so the CLI only prints a concise pointer after App
+  creation: the App settings page for the actual slug and owner (user Apps
+  under `/settings/apps/<slug>`, organization Apps under
+  `/organizations/<org>/settings/apps/<slug>`) and the verified logo file
+  `https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png`.
+  Uploading the logo there is optional, manual, never auto-opened, and needs
+  no extra permission.
 - Abort, expiration and errors leave the step resumable. A rerun generates a
   fresh state. If a previous attempt may have created an App, the CLI warns
   about the duplicate risk before starting another flow.
@@ -408,8 +426,12 @@ ownership model, legacy migration and validation limits.
 
 ### 10. `install` - install the App **[manual]**
 
-- Opens `https://github.com/apps/<slug>/installations/new`; the user chooses
-  the account and only the selected repositories.
+- Opens `https://github.com/apps/<slug>/installations/new` in the browser
+  BEFORE waiting for the user (once; `--no-browser` skips the open and the
+  copyable link remains). At the terminal prompt, `o` + Enter re-opens the
+  page without confirming; Enter confirms, `abort` stops, and unrelated text
+  is rejected rather than silently confirmed.
+- The user chooses the account and only the selected repositories.
 - Verifies via `GET /app/installations` with the App JWT when possible. A
   query-string `installation_id` is never trusted as proof; if the API cannot
   verify it, the CLI provides a manual verification path.

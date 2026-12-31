@@ -40,6 +40,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/mistral-review/cli/internal/netutil"
 )
 
 // DefaultBaseURL is the Mistral API base URL.
@@ -51,14 +53,21 @@ type Client struct {
 	BaseURL string
 	APIKey  string
 	HTTP    *http.Client
+	// DNSRetry bounds retries of pre-send DNS failures (transient resolver
+	// glitches such as "lookup api.mistral.ai: no such host"). A DNS failure
+	// happens before any byte is sent, so retrying is safe for every method;
+	// ambiguous transport errors are never replayed. The zero value disables
+	// retries; NewClient enables the default policy.
+	DNSRetry netutil.RetryPolicy
 }
 
 // NewClient returns a Client with production defaults.
 func NewClient(apiKey string) *Client {
 	return &Client{
-		BaseURL: DefaultBaseURL,
-		APIKey:  apiKey,
-		HTTP:    &http.Client{Timeout: 60 * time.Second},
+		BaseURL:  DefaultBaseURL,
+		APIKey:   apiKey,
+		HTTP:     &http.Client{Timeout: 60 * time.Second},
+		DNSRetry: netutil.DefaultDNSRetry(),
 	}
 }
 
@@ -342,6 +351,9 @@ func (c *Client) TriggerEvents(ctx context.Context, triggerID string) ([]Trigger
 
 // do performs one authenticated JSON call. Errors carry the status code but
 // NEVER the response body: error bodies may echo secret values back.
+// Pre-send DNS failures are retried under the client's DNSRetry policy; a
+// fresh request is built per attempt so bodies are never replayed from a
+// consumed reader.
 func (c *Client) do(ctx context.Context, method, path string, payload, out any) error {
 	if c.APIKey == "" {
 		return fmt.Errorf("mistral: MISTRAL_API_KEY is not set")
@@ -354,24 +366,32 @@ func (c *Client) do(ctx context.Context, method, path string, payload, out any) 
 	if client == nil {
 		client = http.DefaultClient
 	}
-	var body io.Reader
+	var data []byte
 	if payload != nil {
-		data, err := json.Marshal(payload)
+		var err error
+		data, err = json.Marshal(payload)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, body)
-	if err != nil {
-		return err
+	url := strings.TrimRight(base, "/") + path
+	newRequest := func() (*http.Request, error) {
+		var body io.Reader
+		if payload != nil {
+			body = bytes.NewReader(data)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, url, body)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		req.Header.Set("Accept", "application/json")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, nil
 	}
-	req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	req.Header.Set("Accept", "application/json")
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := client.Do(req)
+	resp, err := c.DNSRetry.Do(ctx, client, newRequest)
 	if err != nil {
 		return fmt.Errorf("mistral: %s %s: %w", method, path, err)
 	}

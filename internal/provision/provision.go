@@ -25,6 +25,7 @@ import (
 	"github.com/mistral-review/cli/internal/config"
 	"github.com/mistral-review/cli/internal/github"
 	"github.com/mistral-review/cli/internal/mistralapi"
+	"github.com/mistral-review/cli/internal/netutil"
 	"github.com/mistral-review/cli/internal/preflight"
 	"github.com/mistral-review/cli/internal/release"
 	"github.com/mistral-review/cli/internal/state"
@@ -58,6 +59,10 @@ var secretsContinuationDownstreamSteps = []string{
 	StepWebhook, StepTrigger, StepHookURL, StepInstall, StepVerify,
 }
 
+// brandLogoURL is the verified Mistral Review logo asset offered for the
+// optional manual App-logo upload (GitHub has no logo-upload API).
+const brandLogoURL = "https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png"
+
 // DefaultReleaseVersion is the first planned worker release.
 const DefaultReleaseVersion = "0.1.0"
 
@@ -75,6 +80,13 @@ type ManualStep struct {
 	Links        []Link
 	ConfirmLabel string
 }
+
+// ErrManualReopen is returned by a UI's Manual implementation when the user
+// explicitly asks to re-open the step's link instead of confirming (terminal:
+// typing "o" + Enter). The engine re-opens the link and presents the step
+// again; the step is NOT marked done. UIs without a reopen gesture (the web
+// assistant) never return it.
+var ErrManualReopen = errors.New("manual step: user asked to reopen the link")
 
 // UI is the interaction surface of the engine. The embedded loopback web
 // assistant and the terminal fallback both implement it.
@@ -103,6 +115,22 @@ type selector interface {
 
 type multiSelector interface {
 	MultiSelect(ctx context.Context, title string, options []string, defaults []string) ([]string, error)
+}
+
+// routineConfirmer is an optional typed widget (not part of provision.UI):
+// ConfirmRoutine asks a ROUTINE yes/no question whose displayed default is
+// Yes, so Enter confirms it. It exists for the happy-path setup
+// confirmations (keep previous answers, confirm derived values, create the
+// webhook/trigger, point the hook URL) that otherwise force typing "y" at
+// every step.
+//
+// Safety gates must NEVER use it: destructive, billable, scope-expansion,
+// ownership and reconciliation decisions keep Confirm, whose default is No,
+// so Enter never accepts a permissive or cost-incurring choice implicitly.
+// When the active UI does not implement the widget, confirmRoutine falls
+// back to Confirm — the safe direction.
+type routineConfirmer interface {
+	ConfirmRoutine(ctx context.Context, message string) (bool, error)
 }
 
 // Browser abstracts the loopback web assistant features the GitHub manifest
@@ -319,12 +347,34 @@ func (e *Engine) runStep(ctx context.Context, id string, fn func(ctx context.Con
 	return fmt.Errorf("step %s: %s", id, e.redact(err.Error()))
 }
 
+// narrateDNSRetries installs a one-line narration on the API clients' DNS
+// retry policies, so a transient resolver glitch is visible while it is
+// retried instead of looking like a hang. Persistent failures still surface
+// as the concise network error after the bounded budget is exhausted.
+func (e *Engine) narrateDNSRetries(ctx context.Context) {
+	note := func(policyMax int) func(int, error) {
+		return func(attempt int, _ error) {
+			// Do not format the transport error here. In particular, a
+			// url.Error for manifest conversion contains the temporary code in
+			// its URL; retry narration must never echo request URLs or codes.
+			e.deps.UI.Show(ctx, fmt.Sprintf("Network: temporary DNS failure — retrying (attempt %d/%d)...", attempt+1, policyMax))
+		}
+	}
+	if e.deps.Mistral != nil && e.deps.Mistral.DNSRetry.MaxAttempts > 1 {
+		e.deps.Mistral.DNSRetry.OnRetry = note(e.deps.Mistral.DNSRetry.MaxAttempts)
+	}
+	if e.deps.GitHub != nil && e.deps.GitHub.DNSRetry.MaxAttempts > 1 {
+		e.deps.GitHub.DNSRetry.OnRetry = note(e.deps.GitHub.DNSRetry.MaxAttempts)
+	}
+}
+
 // Setup runs the full provisioning sequence, resuming from persisted state.
 func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 	if opts.ReleaseVersion == "" {
 		opts.ReleaseVersion = DefaultReleaseVersion
 	}
 	e.fromDisk = opts.FromDisk
+	e.narrateDNSRetries(ctx)
 	steps := map[string]func(ctx context.Context) error{
 		StepPreflight: e.stepPreflight,
 		StepConfig:    e.stepConfig,
@@ -389,6 +439,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) error {
 	}
 	e.updateRun = true
 	e.fromDisk = opts.FromDisk
+	e.narrateDNSRetries(ctx)
 	e.deps.UI.Show(ctx, "Update preserves the GitHub App, configuration, secrets, webhook and trigger. Only the worker release is replaced.")
 	steps := []struct {
 		id    string
@@ -526,6 +577,47 @@ func (e *Engine) stepPreflightLight(ctx context.Context) error {
 	return nil
 }
 
+// confirmRoutine asks a routine yes/no question through the optional
+// routineConfirmer widget when the active UI implements it (Enter confirms
+// the displayed Yes default), falling back to the base Confirm — whose
+// default is No — otherwise. Only happy-path confirmations may use it; see
+// routineConfirmer for the safety gates that must keep Confirm.
+func (e *Engine) confirmRoutine(ctx context.Context, message string) (bool, error) {
+	if rc, ok := e.deps.UI.(routineConfirmer); ok {
+		return rc.ConfirmRoutine(ctx, message)
+	}
+	return e.deps.UI.Confirm(ctx, message)
+}
+
+// openBrowser asks the assistant to open url in the user's browser. The
+// failure is logged, never fatal: with --no-browser no opener is registered
+// and Open is a no-op, so the copyable links in the manual step remain the
+// way in either way.
+func (e *Engine) openBrowser(url string) {
+	if err := e.deps.Browser.Open(url); err != nil {
+		e.log("could not open browser automatically: %v", err)
+	}
+}
+
+// manualWithReopen presents a manual step and re-opens its first link when
+// the UI reports an explicit reopen request (ErrManualReopen — terminal:
+// "o" + Enter), without marking the step done. Enter still confirms and
+// abort still stops; unrelated text is rejected by the UI, never silently
+// confirmed.
+func (e *Engine) manualWithReopen(ctx context.Context, step ManualStep) error {
+	for {
+		err := e.deps.UI.Manual(ctx, step)
+		if !errors.Is(err, ErrManualReopen) {
+			return err
+		}
+		if len(step.Links) == 0 {
+			// No link to reopen: the UI should never have offered it.
+			return err
+		}
+		e.openBrowser(step.Links[0].URL)
+	}
+}
+
 // askSelect asks one finite choice through the optional selector widget when
 // the active UI implements it, falling back to a free-text Ask with the same
 // safe default otherwise. The result is always validated against options:
@@ -593,7 +685,7 @@ func (e *Engine) askMultiSelect(ctx context.Context, title string, options []str
 func (e *Engine) stepConfig(ctx context.Context) error {
 	a := e.answers()
 	if a.OwnerLogin != "" && a.Organization != "" {
-		ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Previous answers found (owner %s, app %s, model %s). Keep them?", a.OwnerLogin, a.AppName, a.Model))
+		ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Previous answers found (owner %s, app %s, model %s). Keep them?", a.OwnerLogin, a.AppName, a.Model))
 		if err != nil {
 			return err
 		}
@@ -888,7 +980,7 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 	}
 	botLogin := config.BotLogin(creds.Slug)
 	keyword := config.TriggerKeyword(creds.Slug)
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("GitHub created the App with slug %q. The bot login will be %q and the mention keyword %q. Confirm these derived values (the real slug can differ from the requested name).", creds.Slug, botLogin, keyword))
 	if err != nil {
 		return err
 	}
@@ -904,6 +996,14 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 		return err
 	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with user-only permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	// Optional branding, mentioned once right after creation: GitHub's
+	// manifest flow and REST API have no supported logo upload, so this
+	// stays a concise manual pointer — no extra confirmation, no auto-open,
+	// no new permission. The settings URL uses the REAL slug and the
+	// confirmed owner (org Apps live under /organizations/<org>/...).
+	e.deps.UI.Show(ctx, "Optional branding: GitHub has no logo-upload API, so upload the logo manually in the App settings: "+
+		e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, creds.Slug)+
+		" — verified logo file: "+brandLogoURL)
 	return nil
 }
 
@@ -1247,7 +1347,7 @@ func (e *Engine) manualSecretsInWorkspace(ctx context.Context, workspaceID, depN
 		lines = append(lines, fmt.Sprintf("- %s = %s", b.EnvVar, b.Reference()))
 	}
 	lines = append(lines, "", "Confirm only after verifying the target deployment name in Studio. The CLI will then re-read the target, required references and worker registration; Enter alone is not verification.")
-	if err := e.deps.UI.Manual(ctx, ManualStep{
+	if err := e.manualWithReopen(ctx, ManualStep{
 		Title:        "Bind the workspace secrets manually in Mistral Studio",
 		Instructions: lines,
 		ConfirmLabel: "I verified the deployment target and bound the missing secrets manually in Studio",
@@ -1328,7 +1428,8 @@ func (e *Engine) stepWebhook(ctx context.Context) error {
 	}
 	// Duplicate guard on retry after an ambiguous attempt (failed, or
 	// interrupted/crashed after the creation POST may have succeeded).
-	if e.ambiguous(StepWebhook) {
+	ambiguousAttempt := e.ambiguous(StepWebhook)
+	if ambiguousAttempt {
 		existing, err := e.deps.UI.Ask(ctx, "A previous webhook creation attempt ended ambiguously. If Studio > Webhooks already shows a webhook with this name, paste its ID here to reuse it; leave empty to create a new one.", "")
 		if err != nil {
 			return err
@@ -1349,7 +1450,16 @@ func (e *Engine) stepWebhook(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName))
+	creationPrompt := fmt.Sprintf("Create the Mistral webhook %q with the GitHub-generated signing secret? The secret is sent directly to the Mistral API over HTTPS and is never displayed.", a.WebhookName)
+	confirmCreation := e.confirmRoutine
+	if ambiguousAttempt {
+		// A blank ID does not prove that the previous POST failed. Keep the
+		// creation gate at the safe default-No Confirm instead of allowing
+		// Enter on ConfirmRoutine to authorize a duplicate POST.
+		creationPrompt = "No existing webhook ID was supplied after an ambiguous creation attempt; creating a new webhook may duplicate the remote resource. Reconcile Studio > Webhooks first. " + creationPrompt
+		confirmCreation = e.deps.UI.Confirm
+	}
+	ok, err := confirmCreation(ctx, creationPrompt)
 	if err != nil {
 		return err
 	}
@@ -1392,7 +1502,8 @@ func (e *Engine) stepTrigger(ctx context.Context) error {
 	if e.st.Resources.WebhookID == "" {
 		return fmt.Errorf("no webhook id available; run the webhook step first")
 	}
-	if e.ambiguous(StepTrigger) {
+	ambiguousAttempt := e.ambiguous(StepTrigger)
+	if ambiguousAttempt {
 		existing, err := e.deps.UI.Ask(ctx, "A previous trigger creation attempt ended ambiguously. If Studio > Triggers already shows this trigger, paste its ID here to reuse it; leave empty to create a new one.", "")
 		if err != nil {
 			return err
@@ -1407,7 +1518,16 @@ func (e *Engine) stepTrigger(ctx context.Context) error {
 		}
 	}
 	a := e.answers()
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID))
+	creationPrompt := fmt.Sprintf("Create the trigger %q targeting workflow %q (not the deployment name) from webhook %s?", a.TriggerTitle, a.WorkflowName, e.st.Resources.WebhookID)
+	confirmCreation := e.confirmRoutine
+	if ambiguousAttempt {
+		// As with webhooks, a blank reuse ID is not proof that the previous
+		// POST failed. Enter must not turn that uncertainty into a duplicate
+		// trigger creation.
+		creationPrompt = "No existing trigger ID was supplied after an ambiguous creation attempt; creating a new trigger may duplicate the remote resource. Reconcile Studio > Triggers first. " + creationPrompt
+		confirmCreation = e.deps.UI.Confirm
+	}
+	ok, err := confirmCreation(ctx, creationPrompt)
 	if err != nil {
 		return err
 	}
@@ -1441,23 +1561,84 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
+	if previous, ok := e.prev[StepHookURL]; ok && (previous.remoteCalled || previous.status == state.StatusInProgress) {
+		// An in_progress record is also fail-closed: a crash can happen after
+		// MarkStep cleared the old marker but before reconciliation restored it.
+		return e.reconcileAmbiguousHookURL(ctx, jwt)
+	}
+	ok, err := e.confirmRoutine(ctx, fmt.Sprintf("Point the GitHub App webhook to %s (content type json, same signing secret) via PATCH /app/hook/config with the App JWT?", e.st.Resources.WebhookURL))
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return e.manualHookURL(ctx, "Webhook URL update refused; falling back to the manual path.")
 	}
+	return e.updateHookURL(ctx, jwt)
+}
+
+// reconcileAmbiguousHookURL resolves a previous PATCH whose outcome may have
+// reached GitHub. The read-back is read-only and the confirmation uses the
+// safe default-No Confirm gate: Enter never authorizes a replay. A matching
+// read-back can be recorded without a PATCH; otherwise the explicit confirmation
+// authorizes exactly one fresh PATCH.
+func (e *Engine) reconcileAmbiguousHookURL(ctx context.Context, jwt string) error {
+	// MarkStep cleared the current attempt's marker before this function.
+	// Restore it before any possible refusal or read-back error so a later
+	// resume cannot forget that the earlier PATCH was ambiguous.
 	if err := e.markRemoteCall(StepHookURL); err != nil {
 		return err
 	}
-	err = e.deps.GitHub.UpdateHookConfig(ctx, jwt, github.HookConfig{
+	current, err := e.deps.GitHub.GetHookConfig(ctx, jwt)
+	if err != nil {
+		return fmt.Errorf("hook_url: previous PATCH outcome is ambiguous and its current configuration could not be read back; no retry was sent. Restore read access and reconcile the GitHub App webhook settings before rerunning")
+	}
+	matches := current.URL == e.st.Resources.WebhookURL &&
+		current.ContentType == "json" &&
+		(current.InsecureSSL == "" || current.InsecureSSL == "0")
+	stateDescription := "the read-back DIFFERS from the desired URL, content type or SSL setting; one fresh PATCH will be required"
+	if matches {
+		stateDescription = "the read-back matches the desired URL, JSON content type and SSL setting; no new PATCH is needed"
+	}
+	ok, err := e.deps.UI.Confirm(ctx, fmt.Sprintf("Reconciliation required for the GitHub App webhook URL. A previous PATCH ended ambiguously. %s. Verify the URL, JSON content type and signing secret in GitHub App settings. Confirm only after reconciling and authorizing either recording the matching read-back or ONE fresh PATCH; Enter refuses and sends no PATCH.", stateDescription))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("hook_url: reconciliation refused; no PATCH was sent")
+	}
+	if matches {
+		e.deps.UI.Show(ctx, "GitHub App webhook configuration reconciled by read-back and explicit confirmation; no PATCH was replayed.")
+		return nil
+	}
+	return e.updateHookURL(ctx, jwt)
+}
+
+// updateHookURL performs the marked PATCH. A DNS error is provably pre-send,
+// so its remote-call marker is cleared before the existing failed-state save;
+// this preserves the safe DNS resume without weakening the ambiguous-write
+// guard for every other transport error.
+func (e *Engine) updateHookURL(ctx context.Context, jwt string) error {
+	if err := e.markRemoteCall(StepHookURL); err != nil {
+		return err
+	}
+	err := e.deps.GitHub.UpdateHookConfig(ctx, jwt, github.HookConfig{
 		URL:         e.st.Resources.WebhookURL,
 		ContentType: "json",
 		Secret:      e.creds.WebhookSecret,
 		InsecureSSL: "0",
 	})
 	if err != nil {
+		if netutil.IsDNSError(err) {
+			rec := e.deps.Store.Step(e.st, StepHookURL)
+			rec.RemoteCalled = false
+			if saveErr := e.deps.Store.Save(e.st); saveErr != nil {
+				return fmt.Errorf("hook_url: pre-send DNS failure could not be recorded safely: %v; reconcile before retrying", saveErr)
+			}
+			// Stop with the concise network error instead of blaming the API
+			// key or demanding a manual URL confirmation. The next run can
+			// retry because no byte reached GitHub.
+			return err
+		}
 		e.deps.UI.Show(ctx, "API update failed: "+e.redact(err.Error()))
 		return e.manualHookURL(ctx, "Falling back to the manual path.")
 	}
@@ -1467,7 +1648,8 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 
 func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
 	e.deps.UI.Show(ctx, reason)
-	return e.deps.UI.Manual(ctx, ManualStep{
+	a := e.answers()
+	return e.manualWithReopen(ctx, ManualStep{
 		Title: "Update the GitHub App webhook URL manually",
 		Instructions: []string{
 			"Open the GitHub App settings page linked below.",
@@ -1475,7 +1657,7 @@ func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
 			"Keep the content type JSON and exactly the same secret.",
 			"Warning: if this App previously sent its only webhook to another worker, that worker stops receiving events when the URL changes.",
 		},
-		Links:        []Link{{Label: "Open GitHub App settings", URL: e.deps.GitHub.AppSettingsURL(e.st.Resources.GitHubAppSlug)}},
+		Links:        []Link{{Label: "Open GitHub App settings", URL: e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, e.st.Resources.GitHubAppSlug)}},
 		ConfirmLabel: "I updated the webhook URL in the GitHub App settings",
 	})
 }
@@ -1487,10 +1669,16 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	}
 	slug := e.st.Resources.GitHubAppSlug
 	installURL := e.deps.GitHub.InstallURL(slug)
-	err := e.deps.UI.Manual(ctx, ManualStep{
+	// Open the installation page BEFORE waiting for the user, exactly once:
+	// the historic order opened it only after the confirmation, when the
+	// user had already finished installing. --no-browser registers no
+	// opener, so Open is a no-op and the copyable link below remains the
+	// way in; the terminal prompt also offers "o" + Enter to reopen.
+	e.openBrowser(installURL)
+	err := e.manualWithReopen(ctx, ManualStep{
 		Title: "Install the GitHub App on your repositories",
 		Instructions: []string{
-			"Open the installation page linked below (the installer also tried to open it).",
+			"Open the installation page with the link below — the installer also tried to open it in your browser.",
 			"Choose the account and select ONLY the repositories you want to review.",
 			"Confirm the installation in the browser — this cannot be automated.",
 			"The installer then verifies the installation via GET /app/installations with the App JWT; a query-string installation_id is never trusted as proof.",
@@ -1501,9 +1689,6 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := e.deps.Browser.Open(installURL); err != nil {
-		e.log("could not open browser automatically: %v", err)
-	}
 	jwt, err := github.SignAppJWT([]byte(e.creds.PEM), e.creds.GitHubAppID, e.deps.Now())
 	if err != nil {
 		return err
@@ -1511,7 +1696,7 @@ func (e *Engine) stepInstall(ctx context.Context) error {
 	installations, err := e.deps.GitHub.ListInstallations(ctx, jwt)
 	if err != nil {
 		e.deps.UI.Show(ctx, "Could not list installations automatically: "+e.redact(err.Error()))
-		return e.deps.UI.Manual(ctx, ManualStep{
+		return e.manualWithReopen(ctx, ManualStep{
 			Title:        "Verify the installation manually",
 			Instructions: []string{"Open GitHub > Settings > Applications > GitHub Apps and confirm the App is installed on the selected repositories."},
 			Links:        []Link{{Label: "Open GitHub installations", URL: e.deps.GitHub.InstallationsURL()}},
@@ -1554,7 +1739,8 @@ func (e *Engine) stepVerify(ctx context.Context) error {
 		b.WriteString(fmt.Sprintf("- %s: %s\n", id, rec.Status))
 	}
 	b.WriteString("\nLinks\n")
-	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(slug)))
+	a := e.answers()
+	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, slug)))
 	b.WriteString(fmt.Sprintf("- GitHub App installation: %s\n", e.deps.GitHub.InstallURL(slug)))
 	b.WriteString("- Mistral Studio: open the Webhooks, Triggers, Secrets Manager and deployment pages of your workspace (section names, not deep links).\n")
 	b.WriteString(fmt.Sprintf("- Worker release: mistral-review/workflow %s (SHA256 %s)\n", e.st.Resources.ReleaseVersion, e.st.Resources.ReleaseSHA256))

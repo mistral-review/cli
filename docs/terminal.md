@@ -30,11 +30,27 @@ The terminal UI selects its display mode automatically:
 | `accessible` | TTY and `MISTRAL_REVIEW_ACCESSIBLE` is set | Line-based, screen-reader-friendly prompts on the TTY. |
 | `interactive` | Otherwise on a TTY | Short Charm Huh forms, masked secret input and warm Lip Gloss styling; width is clamped to 20-120 columns. |
 
-`NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default;
-confirmation defaults to **No**, and permissive or cost-incurring choices are
-never implicit. Finite choices use selectors where the active UI supports
-them, with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
+`NO_COLOR` or `CLICOLOR=0` disables color. Enter accepts the displayed default.
+Routine happy-path confirmations (keep previous answers, confirm derived
+values, create the webhook/trigger, point the hook URL) display **Yes** as
+the default so Enter confirms them; safety gates — destructive, billable,
+scope-expansion, ownership or reconciliation decisions — keep **No** as the
+displayed default, and permissive or cost-incurring choices are never
+implicit. Finite choices use selectors where the active UI supports them,
+with validated fallback prompts otherwise. Ctrl-C or Escape cancels the
 current prompt through the setup context; rerun the same command to resume.
+
+### Color theme
+
+`--theme auto|light|dark` (default `auto`) selects the accent palette.
+Primary text is never painted: it always renders in the terminal's native
+foreground, so it stays readable on any background. Only accents carry
+color, with a darkened variant ramp for light terminals. `auto` probes the
+terminal background once with a bounded query (at most ~400 ms, skipped for
+screen/tmux/dumb terminals and background process groups), then falls back
+to the `COLORFGBG` convention and finally to a dark default — an
+unsupported terminal can never hang the CLI. `NO_COLOR`/`CLICOLOR=0` win
+over `--theme`.
 
 The default transcript is intentionally compact. It shows the original pixel
 Mistral Review mark (warm amber/orange in interactive color mode, ASCII in
@@ -63,7 +79,11 @@ when an unusually narrow terminal cannot fit the whole token on one line.
 Manual steps use a small `Manual` heading and compact lists, not a large framed
 wall. Blank separator instructions and duplicate lines/links are removed;
 every non-empty instruction, including PEM and safety notes, remains available.
-The confirmation label and abort path are always shown. Terminal mode does not
+The confirmation label and abort path are always shown. The line-based
+confirmation contract in every mode: **Enter** confirms done, **abort** stops,
+**o** + Enter re-opens the step's link (when it carries one) without marking
+the step done, and any other text is rejected with a hint and re-prompted —
+never silently treated as a confirmation. Terminal mode does not
 print the internal loopback listener unless `--verbose` is requested; browser
 mode still prints its loopback URL.
 

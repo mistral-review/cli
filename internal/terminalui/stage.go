@@ -170,7 +170,7 @@ func (t *stageTracker) report(id, status, detail string) {
 			fmt.Fprintf(t.u.out, "%s %s%s\n", t.renderErr("  ERROR"), name, elapsed())
 		}
 		if t.u.verbose && detail != "" {
-			t.u.writeText(detail, "  ", colorError, false)
+			t.u.writeText(detail, "  ", t.u.pal.err, false)
 		}
 	case StageInterrupted:
 		t.activeID = ""
@@ -221,9 +221,9 @@ func (t *stageTracker) flushSkippedLocked(upcoming string) {
 			names = append(names, name)
 		}
 		line += " (" + strings.Join(names, ", ") + ")"
-		t.u.writeText(line, "", colorMuted, false)
+		t.u.writeText(line, "", t.u.pal.muted, false)
 	} else {
-		fmt.Fprintln(t.u.out, t.u.paint(t.u.fitLine(line), colorMuted, false))
+		fmt.Fprintln(t.u.out, t.u.paint(t.u.fitLine(line), t.u.pal.muted, false))
 	}
 	t.skipped = nil
 	t.skippedSet = map[string]bool{}
@@ -233,19 +233,19 @@ func (t *stageTracker) flushSkippedLocked(upcoming string) {
 // mode must never emit ANSI sequences, whatever the process's global Lip Gloss
 // profile is.
 func (t *stageTracker) renderHeader(s string) string {
-	return t.u.paint(t.u.symbol("→ ", "> ")+s, colorAmber, true)
+	return t.u.paint(t.u.symbol("→ ", "> ")+s, t.u.pal.amber, true)
 }
 
 func (t *stageTracker) renderOK(s string) string {
-	return t.u.paint(s, colorOK, true)
+	return t.u.paint(s, t.u.pal.ok, true)
 }
 
 func (t *stageTracker) renderErr(s string) string {
-	return t.u.paint(s, colorError, true)
+	return t.u.paint(s, t.u.pal.err, true)
 }
 
 func (t *stageTracker) renderWarn(s string) string {
-	return t.u.paint(s, colorAmber, true)
+	return t.u.paint(s, t.u.pal.amber, true)
 }
 
 // logWriter returns an io.Writer that watches the engine's progress log and

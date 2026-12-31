@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -22,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mistral-review/cli/internal/netutil"
 )
 
 const (
@@ -45,14 +48,21 @@ type Client struct {
 	APIBase string
 	WebBase string
 	HTTP    *http.Client
+	// DNSRetry bounds retries of pre-send DNS failures (transient resolver
+	// glitches such as "lookup api.github.com: no such host"). A DNS failure
+	// happens before any byte is sent, so retrying is safe for every method;
+	// ambiguous transport errors are never replayed. The zero value disables
+	// retries; NewClient enables the default policy.
+	DNSRetry netutil.RetryPolicy
 }
 
 // NewClient returns a Client with production defaults.
 func NewClient() *Client {
 	return &Client{
-		APIBase: DefaultAPIBase,
-		WebBase: DefaultWebBase,
-		HTTP:    &http.Client{Timeout: 60 * time.Second},
+		APIBase:  DefaultAPIBase,
+		WebBase:  DefaultWebBase,
+		HTTP:     &http.Client{Timeout: 60 * time.Second},
+		DNSRetry: netutil.DefaultDNSRetry(),
 	}
 }
 
@@ -66,6 +76,21 @@ type AppCredentials struct {
 	PEM           string `json:"pem"`
 }
 
+// safeManifestConversionError keeps the typed, concise DNS error intact but
+// removes the url.Error layer from other transport failures. That layer
+// includes the request URL, whose path contains the single-use manifest code.
+func safeManifestConversionError(err error) error {
+	var dnsErr *netutil.DNSError
+	if errors.As(err, &dnsErr) {
+		return err
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
+}
+
 // ConvertManifestCode exchanges the temporary code received on the loopback
 // callback against the App credentials. The code must be exchanged within one
 // hour of the redirect (GitHub documented limit).
@@ -74,15 +99,18 @@ func (c *Client) ConvertManifestCode(ctx context.Context, code string) (*AppCred
 		return nil, fmt.Errorf("github: empty manifest code")
 	}
 	endpoint := fmt.Sprintf("%s/app-manifests/%s/conversions", strings.TrimRight(c.apiBase(), "/"), url.PathEscape(code))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return nil, err
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
+		return req, nil
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
-	resp, err := c.http().Do(req)
+	resp, err := c.DNSRetry.Do(ctx, c.http(), newRequest)
 	if err != nil {
-		return nil, fmt.Errorf("github: manifest conversion: %w", err)
+		return nil, fmt.Errorf("github: manifest conversion: %w", safeManifestConversionError(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -130,15 +158,18 @@ func (c *Client) UpdateHookConfig(ctx context.Context, jwt string, cfg HookConfi
 		return err
 	}
 	endpoint := strings.TrimRight(c.apiBase(), "/") + "/app/hook/config"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
-	req.Header.Set("Authorization", "Bearer "+jwt)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http().Do(req)
+	resp, err := c.DNSRetry.Do(ctx, c.http(), newRequest)
 	if err != nil {
 		return fmt.Errorf("github: update hook config: %w", err)
 	}
@@ -153,14 +184,17 @@ func (c *Client) UpdateHookConfig(ctx context.Context, jwt string, cfg HookConfi
 // secret is masked by GitHub; only URL and content type are meaningful.
 func (c *Client) GetHookConfig(ctx context.Context, jwt string) (*HookConfig, error) {
 	endpoint := strings.TrimRight(c.apiBase(), "/") + "/app/hook/config"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		return req, nil
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
-	req.Header.Set("Authorization", "Bearer "+jwt)
-	resp, err := c.http().Do(req)
+	resp, err := c.DNSRetry.Do(ctx, c.http(), newRequest)
 	if err != nil {
 		return nil, fmt.Errorf("github: get hook config: %w", err)
 	}
@@ -190,14 +224,17 @@ type Installation struct {
 // as proof of installation.
 func (c *Client) ListInstallations(ctx context.Context, jwt string) ([]Installation, error) {
 	endpoint := strings.TrimRight(c.apiBase(), "/") + "/app/installations"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
+	newRequest := func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
+		req.Header.Set("Authorization", "Bearer "+jwt)
+		return req, nil
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", APIVersionHeader)
-	req.Header.Set("Authorization", "Bearer "+jwt)
-	resp, err := c.http().Do(req)
+	resp, err := c.DNSRetry.Do(ctx, c.http(), newRequest)
 	if err != nil {
 		return nil, fmt.Errorf("github: list installations: %w", err)
 	}
@@ -273,9 +310,17 @@ func (c *Client) InstallURL(slug string) string {
 	return strings.TrimRight(c.webBase(), "/") + "/apps/" + url.PathEscape(slug) + "/installations/new"
 }
 
-// AppSettingsURL returns the browser URL of the App settings page.
-func (c *Client) AppSettingsURL(slug string) string {
-	return strings.TrimRight(c.webBase(), "/") + "/settings/apps/" + url.PathEscape(slug)
+// AppSettingsURL returns the browser URL of the App settings page for the
+// actual App slug and its owner: organization-owned Apps live under
+// /organizations/<org>/settings/apps/<slug>, user-owned Apps under
+// /settings/apps/<slug>. Any owner type other than "org" (including an
+// empty one from legacy state) falls back to the user form.
+func (c *Client) AppSettingsURL(ownerType, ownerLogin, slug string) string {
+	base := strings.TrimRight(c.webBase(), "/")
+	if ownerType == "org" && ownerLogin != "" {
+		return base + "/organizations/" + url.PathEscape(ownerLogin) + "/settings/apps/" + url.PathEscape(slug)
+	}
+	return base + "/settings/apps/" + url.PathEscape(slug)
 }
 
 // InstallationsURL returns the browser URL listing the user's installations.

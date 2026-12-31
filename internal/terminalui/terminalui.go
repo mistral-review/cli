@@ -14,6 +14,11 @@
 //   - ModeInteractive: a terminal. Charm Huh forms (arrow keys, masked
 //     input) and Lip Gloss styling; NO_COLOR and CLICOLOR=0 disable color.
 //
+// The color theme (--theme auto|light|dark) selects a palette whose accents
+// stay readable on the detected background; primary text always renders in
+// the terminal's native foreground. Auto detection is bounded and never
+// hangs on terminals that do not answer the background query.
+//
 // Beyond provision.UI, UI exposes optional typed widgets — Select,
 // MultiSelect, Hidden, Note and ReportStage — with primitive-only
 // signatures so the engine can type-assert them without importing this
@@ -147,6 +152,8 @@ type UI struct {
 	mode   Mode
 	color  bool
 	width  int
+	theme  Theme
+	pal    palette
 
 	// hiddenMu serializes hidden (no-echo) reads so two prompts can never
 	// disable echo or consume input concurrently on the same terminal.
@@ -177,8 +184,19 @@ type UI struct {
 }
 
 // New returns a terminal UI reading from in and writing to out, with the
-// interaction mode detected from the streams and the environment.
+// interaction mode detected from the streams and the environment, and the
+// color theme auto-detected.
 func New(in io.Reader, out io.Writer) *UI {
+	return NewWithTheme(in, out, ThemeAuto)
+}
+
+// NewWithTheme returns a terminal UI with the given theme preference. The
+// palette is resolved once here: an explicit light/dark preference wins,
+// auto detection probes the terminal background with a bounded query (then
+// COLORFGBG, then a dark default). When color is active the global Lip Gloss
+// renderer's background is pinned to the resolved value so no lazy
+// adaptive-color detection ever queries the terminal later.
+func NewWithTheme(in io.Reader, out io.Writer, theme Theme) *UI {
 	mode := DetectMode(in, out)
 	u := &UI{
 		rawIn:        in,
@@ -186,14 +204,25 @@ func New(in io.Reader, out io.Writer) *UI {
 		out:          newSyncWriter(out),
 		errOut:       os.Stderr,
 		mode:         mode,
+		theme:        theme,
 		now:          time.Now,
 		compactShown: map[string]bool{},
 	}
 	u.color = mode != ModePlain && colorsEnabled(out)
+	dark := true
+	if u.color {
+		dark = detectDarkBackground(theme, in, out)
+	}
+	u.pal = paletteFor(dark)
 	if mode != ModePlain && !u.color {
 		// Force a global no-color profile so Huh themes and Lip Gloss
 		// styles render plain text (NO_COLOR / CLICOLOR=0 / dumb term).
 		lipgloss.SetColorProfile(termenv.Ascii)
+	}
+	if u.color {
+		// Pin the shared renderer's background: adaptive colors resolve
+		// against the resolved theme instead of probing the terminal.
+		lipgloss.SetHasDarkBackground(dark)
 	}
 	u.width = 80
 	if f, ok := out.(*os.File); ok && term.IsTerminal(f.Fd()) {
@@ -259,6 +288,13 @@ func clamp(v, lo, hi int) int {
 // Mode returns the detected interaction mode.
 func (u *UI) Mode() Mode { return u.mode }
 
+// Theme returns the requested theme preference.
+func (u *UI) Theme() Theme { return u.theme }
+
+// DarkBackground reports whether the resolved palette targets a dark
+// terminal background.
+func (u *UI) DarkBackground() bool { return u.pal.dark }
+
 // SetOnCancel wires the abort hook called when an interactive prompt is
 // cancelled by the user (Ctrl-C / esc).
 func (u *UI) SetOnCancel(f func()) { u.onCancel = f }
@@ -291,13 +327,36 @@ func (u *UI) SetSteps(steps []string) { u.stages.setSteps(steps) }
 
 // Confirm implements provision.UI. Interactive mode uses a Huh confirm with
 // the safe default (No) accepted by Enter; other modes keep the historic
-// line-based "[y/N]" prompt.
+// line-based "[y/N]" prompt. This is the gate for every destructive,
+// billable, scope-expansion, ownership or reconciliation decision.
 func (u *UI) Confirm(ctx context.Context, message string) (bool, error) {
 	if u.mode == ModeInteractive {
-		return u.confirmInteractive(ctx, message)
+		return u.confirmInteractive(ctx, message, false)
+	}
+	return u.confirmLine(ctx, message, false)
+}
+
+// ConfirmRoutine implements the optional provision routineConfirmer widget:
+// a routine happy-path yes/no question whose displayed default is Yes, so
+// Enter confirms it. Interactive mode preselects the Yes button; line-based
+// modes show "[Y/n]" and accept an empty line as Yes. Safety gates keep
+// Confirm (default No) — see the provision package contract.
+func (u *UI) ConfirmRoutine(ctx context.Context, message string) (bool, error) {
+	if u.mode == ModeInteractive {
+		return u.confirmInteractive(ctx, message, true)
+	}
+	return u.confirmLine(ctx, message, true)
+}
+
+// confirmLine runs the line-based yes/no prompt shared by Confirm and
+// ConfirmRoutine; defaultYes selects the displayed and empty-line default.
+func (u *UI) confirmLine(ctx context.Context, message string, defaultYes bool) (bool, error) {
+	suffix := " [y/N] "
+	if defaultYes {
+		suffix = " [Y/n] "
 	}
 	for {
-		u.writePrompt(message, " [y/N] ")
+		u.writePrompt(message, suffix)
 		line, err := u.readLine(ctx)
 		if err != nil {
 			return false, err
@@ -305,8 +364,10 @@ func (u *UI) Confirm(ctx context.Context, message string) (bool, error) {
 		switch strings.ToLower(strings.TrimSpace(line)) {
 		case "y", "yes":
 			return true, nil
-		case "n", "no", "":
+		case "n", "no":
 			return false, nil
+		case "":
+			return defaultYes, nil
 		default:
 			fmt.Fprintln(u.out, "Please answer y or n.")
 		}
@@ -368,19 +429,44 @@ func (u *UI) Show(ctx context.Context, message string) {
 
 // Manual implements provision.UI. The block is rendered with Lip Gloss
 // styling when color is available; the confirmation stays line-based in
-// every mode (Enter = done, "abort" = stop) so scripted and accessible
-// flows keep working.
+// every mode so scripted and accessible flows keep working. The contract:
+//   - Enter (empty line) confirms done;
+//   - "abort" stops with an error;
+//   - "o" + Enter, when the step carries links, returns
+//     provision.ErrManualReopen so the engine re-opens the link and
+//     presents the step again — the step is NOT marked done;
+//   - any other text is rejected with a hint and re-prompted, never
+//     silently treated as a confirmation.
 func (u *UI) Manual(ctx context.Context, step provision.ManualStep) error {
 	u.renderManualBlock(step)
-	u.writePrompt(fmt.Sprintf("Press Enter once done (%s), or type 'abort' to stop.", step.ConfirmLabel), " ")
-	line, err := u.readLine(ctx)
-	if err != nil {
-		return err
+	hasLinks := len(step.Links) > 0
+	for {
+		var prompt, reject string
+		if hasLinks {
+			prompt = fmt.Sprintf("Press Enter once done (%s), type 'o' + Enter to reopen the page, or 'abort' to stop.", step.ConfirmLabel)
+			reject = "Please press Enter once done, type 'o' + Enter to reopen the page, or 'abort' to stop."
+		} else {
+			prompt = fmt.Sprintf("Press Enter once done (%s), or type 'abort' to stop.", step.ConfirmLabel)
+			reject = "Please press Enter once done or type 'abort' to stop."
+		}
+		u.writePrompt(prompt, " ")
+		line, err := u.readLine(ctx)
+		if err != nil {
+			return err
+		}
+		answer := strings.TrimSpace(line)
+		switch {
+		case answer == "":
+			return nil
+		case strings.EqualFold(answer, "abort"):
+			return fmt.Errorf("manual step %q aborted by user", step.Title)
+		case hasLinks && strings.EqualFold(answer, "o"):
+			return provision.ErrManualReopen
+		default:
+			// Unrelated text is never a confirmation: reject and ask again.
+			fmt.Fprintln(u.out, reject)
+		}
 	}
-	if strings.EqualFold(strings.TrimSpace(line), "abort") {
-		return fmt.Errorf("manual step %q aborted by user", step.Title)
-	}
-	return nil
 }
 
 // Fail implements provision.UI.
@@ -400,9 +486,9 @@ func (u *UI) Select(ctx context.Context, title string, options []string, default
 		return u.selectInteractive(ctx, title, options, defaultValue)
 	}
 	indent := u.stageIndent()
-	u.writeText(title, indent, colorAmber, true)
+	u.writeText(title, indent, u.pal.amber, true)
 	for i, o := range options {
-		u.writeText(fmt.Sprintf("%d. %s", i+1, o), indent+"  ", colorText, false)
+		u.writeText(fmt.Sprintf("%d. %s", i+1, o), indent+"  ", u.pal.text, false)
 	}
 	defIdx := indexOf(options, defaultValue)
 	for {
@@ -442,13 +528,13 @@ func (u *UI) MultiSelect(ctx context.Context, title string, options []string, de
 		return u.multiSelectInteractive(ctx, title, options, defaults)
 	}
 	indent := u.stageIndent()
-	u.writeText(title, indent, colorAmber, true)
+	u.writeText(title, indent, u.pal.amber, true)
 	for i, o := range options {
 		mark := " "
 		if indexOf(defaults, o) >= 0 {
 			mark = "x"
 		}
-		u.writeText(fmt.Sprintf("%d. [%s] %s", i+1, mark, o), indent+"  ", colorText, false)
+		u.writeText(fmt.Sprintf("%d. [%s] %s", i+1, mark, o), indent+"  ", u.pal.text, false)
 	}
 	for {
 		u.writePrompt("Enter numbers comma-separated (empty keeps the shown selection, 'none' clears):", " ")
@@ -533,14 +619,14 @@ func (u *UI) Note(ctx context.Context, kind, message string) {
 	if prefix == "" {
 		prefix = "INFO"
 	}
-	color := colorMuted
+	color := u.pal.muted
 	switch kind {
 	case NoteSuccess:
-		color = colorOK
+		color = u.pal.ok
 	case NoteWarning:
-		color = colorAmber
+		color = u.pal.amber
 	case NoteError:
-		color = colorError
+		color = u.pal.err
 	}
 	// Preserve the historic short plain form for scripts, but use the same
 	// wrapping path for color output and long messages.

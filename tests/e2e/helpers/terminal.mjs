@@ -10,7 +10,11 @@ export const cleanSetupAnswers = Object.freeze([
 ]);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const confirmRule = (name, marker, answer) => ({ name, marker, regex: /^[\s\S]*?\[y\/N\] $/, answer });
+// Confirm prompts end with the displayed default marker: "[y/N] " for safety
+// gates (default No) and "[Y/n] " for routine happy-path confirms (default
+// Yes, Enter confirms). Rules identify the prompt by its marker text, so the
+// suffix regex accepts both markers.
+const confirmRule = (name, marker, answer) => ({ name, marker, regex: /^[\s\S]*?\[[yY]\/[nN]\] $/, answer });
 const askRule = (name, marker, answer) => ({ name, marker, regex: /^[\s\S]*? $/, answer });
 const manualRule = { name: 'manual', marker: 'Press Enter once done (', regex: /^Press Enter once done[\s\S]*$/, answer: () => '' };
 
@@ -113,7 +117,7 @@ async function driveTerminalSession(session, stack, options = {}) {
       continue;
     }
     const remaining = output.slice(cursor);
-    if (/\[y\/N\] $|Press Enter once done \(|Enter a number \d|Enter numbers comma-separated/.test(remaining)) {
+    if (/\[[yY]\/[nN]\] $|Press Enter once done \(|Enter a number \d|Enter numbers comma-separated/.test(remaining)) {
       throw new Error(`unrecognized terminal prompt; refusing to guess an answer\n${session.safeOutput()}`);
     }
     await sleep(20);
