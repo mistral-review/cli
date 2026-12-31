@@ -1352,11 +1352,16 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	// means the vault backend was unavailable, entries are missing, or a
 	// legacy file couldn't be migrated — deploying without credentials
 	// would create a worker that can never authenticate to GitHub.
+	// Recovery: uninstall (wipes local state and attempts vault cleanup),
+	// manually remove old remote resources per the uninstall instructions,
+	// then fresh setup. Hand-editing individual step statuses is NOT
+	// sufficient: App-dependent steps (webhook, hook_url, install, secrets,
+	// deploy, trigger, verify) would remain marked done from the old App.
 	if e.creds == nil {
-		return fmt.Errorf("deploy: refusing to proceed without GitHub App credentials — the credential vault backend may be unavailable or entries may be missing. To recover: (1) resolve the vault backend issue (unlock keychain, start Secret Service, or use --credentials-backend file), then (2) if the github_app step shows as completed but credentials are missing, clear that step's status in state.json (set steps.github_app.status to \"pending\") and re-run `mistral-review setup` to recreate the GitHub App credentials")
+		return fmt.Errorf("deploy: refusing to proceed without GitHub App credentials — the credential vault backend may be unavailable or entries may be missing. To recover: (1) resolve the vault backend issue (unlock keychain, start Secret Service, or use --credentials-backend file); (2) run `mistral-review uninstall` to clean local state and vault entries; (3) manually remove old remote resources (GitHub App, Mistral webhook, deployment) per the uninstall instructions; (4) run `mistral-review setup` for a fresh installation. Do NOT hand-edit state.json step statuses — App-dependent steps would remain stale from the old App")
 	}
 	if e.creds.PEM == "" || e.creds.GitHubAppID == 0 {
-		return fmt.Errorf("deploy: refusing to proceed with incomplete GitHub App credentials (missing PEM or App ID) — the stored credentials are corrupted or incomplete. To recover: clear the github_app step status in state.json (set steps.github_app.status to \"pending\") and re-run `mistral-review setup` to recreate the GitHub App credentials")
+		return fmt.Errorf("deploy: refusing to proceed with incomplete GitHub App credentials (missing PEM or App ID) — the stored credentials are corrupted or incomplete. To recover: (1) run `mistral-review uninstall` to clean local state and vault entries; (2) manually remove old remote resources per the uninstall instructions; (3) run `mistral-review setup` for a fresh installation. Do NOT hand-edit state.json step statuses — App-dependent steps would remain stale from the old App")
 	}
 	a := e.answers()
 	if a.Organization == "" || a.Workspace == "" {

@@ -324,8 +324,21 @@ func newVaultBackendDefault(name, stateDir string, st *state.State) (vault.Store
 				if !canVerify {
 					return nil, fmt.Errorf("state: cannot verify whether recorded backend %q is empty (locked/unavailable) — refusing to switch to file backend; refusing to risk orphaning secrets. Resolve the backend issue first", recordedBackend)
 				}
-				// Native backend confirmed empty — honor explicit file opt-in.
+				// Native backend confirmed empty — honor the explicit file
+				// opt-in and persist the switch in state.json BEFORE the
+				// engine is built, so ProbeCredentials sees a consistent
+				// record. This is the ONLY path that switches a recorded
+				// native backend to file: remaining entries or an
+				// unverifiable (locked/unavailable) backend refuse above,
+				// and no other branch persists anything.
 				name = "file"
+				if st.Config == nil {
+					st.Config = map[string]any{}
+				}
+				st.Config[state.ConfigKeyCredentialsBackend] = vault.FileStoreName
+				if saveErr := state.NewStore(stateDir).Save(st); saveErr != nil {
+					return nil, fmt.Errorf("state: persist backend switch to file: %w", saveErr)
+				}
 			}
 		}
 	}

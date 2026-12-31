@@ -2,10 +2,12 @@ package cli
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/mistral-review/cli/internal/securefs"
 	"github.com/mistral-review/cli/internal/state"
 	"github.com/mistral-review/cli/internal/vault"
 	keyring "github.com/zalando/go-keyring"
@@ -166,18 +168,36 @@ func TestP2b_ExplicitFileFlagHonoredWhenNativeEmpty(t *testing.T) {
 	keyring.MockInit()
 	defer keyring.MockInit()
 
+	// The factory persists the confirmed-empty switch in state.json, so the
+	// state directory must exist with user-only permissions (protected DACL
+	// on Windows) — created here through the proper securefs helper.
+	dir := filepath.Join(t.TempDir(), "home")
+	if err := securefs.PrepareDir(dir); err != nil {
+		t.Fatal(err)
+	}
+
 	st := state.NewState(time.Now())
 	st.Config[state.ConfigKeyCredentialsBackend] = "keychain"
 	st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id"
 
 	// Explicit "file" flag with recorded "keychain" backend that is empty.
-	// Should honor the explicit file opt-in.
-	backend, err := newVaultBackendDefault("file", t.TempDir(), st)
+	// Should honor the explicit file opt-in and persist the switch.
+	backend, err := newVaultBackendDefault("file", dir, st)
 	if err != nil {
 		t.Fatalf("FAIL P2b: explicit file flag should be honored when native backend is empty: %v", err)
 	}
 	if backend.BackendName() != vault.FileStoreName {
 		t.Errorf("FAIL P2b: expected file backend, got %q", backend.BackendName())
+	}
+
+	// The switch must be persisted in state.json so ProbeCredentials sees a
+	// consistent record when the engine is built afterwards.
+	persisted, err := state.NewStore(dir).Load()
+	if err != nil {
+		t.Fatalf("FAIL P2b: load persisted state: %v", err)
+	}
+	if got := persisted.Config[state.ConfigKeyCredentialsBackend]; got != vault.FileStoreName {
+		t.Errorf("FAIL P2b: state.json records backend %v, want %q", got, vault.FileStoreName)
 	}
 }
 

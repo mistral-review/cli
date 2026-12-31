@@ -193,7 +193,8 @@ func TestProvisionNew_NoLegacyFile_NotFatal(t *testing.T) {
 
 // TestP2c_DeployRefusalMessageActionable verifies that the deploy refusal
 // error message provides accurate, actionable recovery instructions — not
-// a dead-end "rerun setup" that skips the completed github_app step.
+// a dead-end "rerun setup" that skips the completed github_app step, and
+// not hand-editing state.json (which leaves App-dependent steps stale).
 func TestP2c_DeployRefusalMessageActionable(t *testing.T) {
 	h := newHarness(t)
 
@@ -212,21 +213,23 @@ func TestP2c_DeployRefusalMessageActionable(t *testing.T) {
 
 	errMsg := err.Error()
 
-	// The message must NOT say just "re-run setup" (dead end — setup skips
-	// the completed github_app step).
-	if strings.Contains(errMsg, "re-run setup to recreate") && !strings.Contains(errMsg, "clear") && !strings.Contains(errMsg, "pending") {
-		t.Errorf("FAIL P2c: message is a dead end — says 're-run setup' without explaining how to reset the completed step: %s", errMsg)
+	// The message must NOT recommend hand-editing state.json step statuses
+	// (dead end — App-dependent steps would remain stale from the old App).
+	if strings.Contains(errMsg, "set steps.github_app.status") || strings.Contains(errMsg, "clear that step") {
+		t.Errorf("FAIL P2c: message recommends hand-editing state.json — leaves App-dependent steps stale: %s", errMsg)
 	}
 
-	// The message must provide actionable recovery: either mention clearing
-	// the step status, or mention resolving the vault backend issue.
-	hasActionableGuidance := strings.Contains(errMsg, "clear") ||
-		strings.Contains(errMsg, "pending") ||
-		strings.Contains(errMsg, "vault backend") ||
-		strings.Contains(errMsg, "--credentials-backend")
-	if !hasActionableGuidance {
-		t.Errorf("FAIL P2c: message lacks actionable recovery guidance: %s", errMsg)
+	// The message must recommend the uninstall + fresh setup recovery path.
+	hasUninstallGuidance := strings.Contains(errMsg, "uninstall")
+	hasFreshSetupGuidance := strings.Contains(errMsg, "setup") && strings.Contains(errMsg, "fresh")
+	if !hasUninstallGuidance || !hasFreshSetupGuidance {
+		t.Errorf("FAIL P2c: message lacks uninstall + fresh setup recovery guidance: %s", errMsg)
 	}
 
-	t.Logf("PASS P2c: deploy refusal message is actionable: %s", errMsg)
+	// The message must also mention resolving the vault backend issue.
+	if !strings.Contains(errMsg, "vault backend") && !strings.Contains(errMsg, "--credentials-backend") {
+		t.Errorf("FAIL P2c: message lacks vault backend resolution guidance: %s", errMsg)
+	}
+
+	t.Logf("PASS P2c: deploy refusal message recommends uninstall + fresh setup: %s", errMsg)
 }
