@@ -229,7 +229,20 @@ func TestInstallURLs(t *testing.T) {
 	if got := c.InstallURL("my-app"); got != "https://github.com/apps/my-app/installations/new" {
 		t.Errorf("install URL = %q", got)
 	}
-	if got := c.AppSettingsURL("my-app"); got != "https://github.com/settings/apps/my-app" {
-		t.Errorf("settings URL = %q", got)
+	if got := c.AppSettingsURL("user", "octocat", "my-app"); got != "https://github.com/settings/apps/my-app" {
+		t.Errorf("user settings URL = %q", got)
+	}
+	// Organization-owned Apps live under the organization settings path;
+	// the actual slug (which can differ from the requested name) and the
+	// org login are both escaped into the URL.
+	if got := c.AppSettingsURL("org", "my-org", "my-app"); got != "https://github.com/organizations/my-org/settings/apps/my-app" {
+		t.Errorf("org settings URL = %q", got)
+	}
+	// Legacy or empty owner state falls back to the user form.
+	if got := c.AppSettingsURL("", "", "my-app"); got != "https://github.com/settings/apps/my-app" {
+		t.Errorf("empty-owner settings URL = %q", got)
+	}
+	if got := c.AppSettingsURL("org", "", "my-app"); got != "https://github.com/settings/apps/my-app" {
+		t.Errorf("org without login settings URL = %q", got)
 	}
 }

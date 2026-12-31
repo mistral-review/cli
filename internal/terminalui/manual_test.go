@@ -98,3 +98,28 @@ func TestManualReopenSentinelNotReturnedForAbort(t *testing.T) {
 		t.Errorf("abort = %v, want abort error", err)
 	}
 }
+
+// TestBrandingNoteSurvivesDefaultTranscript proves the optional branding
+// pointer shown after App creation is not compacted away by the default
+// transcript filter, in plain and colored modes alike.
+func TestBrandingNoteSurvivesDefaultTranscript(t *testing.T) {
+	message := "Optional branding: GitHub has no logo-upload API, so upload the logo manually in the App settings: " +
+		"https://github.com/settings/apps/my-app — verified logo file: " +
+		"https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png"
+	for _, mode := range []Mode{ModePlain, ModeInteractive} {
+		var out bytes.Buffer
+		u := newPlainUI(strings.NewReader(""), &out)
+		u.mode = mode
+		u.Show(context.Background(), message)
+		got := out.String()
+		for _, want := range []string{"Optional branding", "https://github.com/settings/apps/my-app", "logo.png"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("mode %s: branding note lost %q:\n%s", mode, want, got)
+			}
+		}
+		// Copyable URLs must stay intact on one line each.
+		if !strings.Contains(got, "https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png") {
+			t.Errorf("mode %s: logo URL was split across lines:\n%s", mode, got)
+		}
+	}
+}

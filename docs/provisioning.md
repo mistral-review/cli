@@ -274,6 +274,14 @@ directory. See [release-contract.md](release-contract.md).
 - The returned App ID, slug, client ID/secret, webhook secret and PEM are
   stored only in the protected local credentials file. The bot login and
   mention keyword are derived from the real slug and confirmed with the user.
+- **Optional branding (manual).** GitHub's manifest flow and REST API have no
+  supported logo upload, so the CLI only prints a concise pointer after App
+  creation: the App settings page for the actual slug and owner (user Apps
+  under `/settings/apps/<slug>`, organization Apps under
+  `/organizations/<org>/settings/apps/<slug>`) and the verified logo file
+  `https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png`.
+  Uploading the logo there is optional, manual, never auto-opened, and needs
+  no extra permission.
 - Abort, expiration and errors leave the step resumable. A rerun generates a
   fresh state. If a previous attempt may have created an App, the CLI warns
   about the duplicate risk before starting another flow.

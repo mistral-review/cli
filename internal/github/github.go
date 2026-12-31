@@ -294,9 +294,17 @@ func (c *Client) InstallURL(slug string) string {
 	return strings.TrimRight(c.webBase(), "/") + "/apps/" + url.PathEscape(slug) + "/installations/new"
 }
 
-// AppSettingsURL returns the browser URL of the App settings page.
-func (c *Client) AppSettingsURL(slug string) string {
-	return strings.TrimRight(c.webBase(), "/") + "/settings/apps/" + url.PathEscape(slug)
+// AppSettingsURL returns the browser URL of the App settings page for the
+// actual App slug and its owner: organization-owned Apps live under
+// /organizations/<org>/settings/apps/<slug>, user-owned Apps under
+// /settings/apps/<slug>. Any owner type other than "org" (including an
+// empty one from legacy state) falls back to the user form.
+func (c *Client) AppSettingsURL(ownerType, ownerLogin, slug string) string {
+	base := strings.TrimRight(c.webBase(), "/")
+	if ownerType == "org" && ownerLogin != "" {
+		return base + "/organizations/" + url.PathEscape(ownerLogin) + "/settings/apps/" + url.PathEscape(slug)
+	}
+	return base + "/settings/apps/" + url.PathEscape(slug)
 }
 
 // InstallationsURL returns the browser URL listing the user's installations.

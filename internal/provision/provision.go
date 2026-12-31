@@ -59,6 +59,10 @@ var secretsContinuationDownstreamSteps = []string{
 	StepWebhook, StepTrigger, StepHookURL, StepInstall, StepVerify,
 }
 
+// brandLogoURL is the verified Mistral Review logo asset offered for the
+// optional manual App-logo upload (GitHub has no logo-upload API).
+const brandLogoURL = "https://raw.githubusercontent.com/mistral-review/.github/main/profile/assets/logo.png"
+
 // DefaultReleaseVersion is the first planned worker release.
 const DefaultReleaseVersion = "0.1.0"
 
@@ -989,6 +993,14 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 		return err
 	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("GitHub App %q created (id %d). Credentials are stored locally in %s with user-only permissions and never displayed.", creds.Slug, creds.ID, e.deps.Store.Dir()))
+	// Optional branding, mentioned once right after creation: GitHub's
+	// manifest flow and REST API have no supported logo upload, so this
+	// stays a concise manual pointer — no extra confirmation, no auto-open,
+	// no new permission. The settings URL uses the REAL slug and the
+	// confirmed owner (org Apps live under /organizations/<org>/...).
+	e.deps.UI.Show(ctx, "Optional branding: GitHub has no logo-upload API, so upload the logo manually in the App settings: "+
+		e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, creds.Slug)+
+		" — verified logo file: "+brandLogoURL)
 	return nil
 }
 
@@ -1560,6 +1572,7 @@ func (e *Engine) stepHookURL(ctx context.Context) error {
 
 func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
 	e.deps.UI.Show(ctx, reason)
+	a := e.answers()
 	return e.manualWithReopen(ctx, ManualStep{
 		Title: "Update the GitHub App webhook URL manually",
 		Instructions: []string{
@@ -1568,7 +1581,7 @@ func (e *Engine) manualHookURL(ctx context.Context, reason string) error {
 			"Keep the content type JSON and exactly the same secret.",
 			"Warning: if this App previously sent its only webhook to another worker, that worker stops receiving events when the URL changes.",
 		},
-		Links:        []Link{{Label: "Open GitHub App settings", URL: e.deps.GitHub.AppSettingsURL(e.st.Resources.GitHubAppSlug)}},
+		Links:        []Link{{Label: "Open GitHub App settings", URL: e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, e.st.Resources.GitHubAppSlug)}},
 		ConfirmLabel: "I updated the webhook URL in the GitHub App settings",
 	})
 }
@@ -1650,7 +1663,8 @@ func (e *Engine) stepVerify(ctx context.Context) error {
 		b.WriteString(fmt.Sprintf("- %s: %s\n", id, rec.Status))
 	}
 	b.WriteString("\nLinks\n")
-	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(slug)))
+	a := e.answers()
+	b.WriteString(fmt.Sprintf("- GitHub App settings: %s\n", e.deps.GitHub.AppSettingsURL(a.OwnerType, a.OwnerLogin, slug)))
 	b.WriteString(fmt.Sprintf("- GitHub App installation: %s\n", e.deps.GitHub.InstallURL(slug)))
 	b.WriteString("- Mistral Studio: open the Webhooks, Triggers, Secrets Manager and deployment pages of your workspace (section names, not deep links).\n")
 	b.WriteString(fmt.Sprintf("- Worker release: mistral-review/workflow %s (SHA256 %s)\n", e.st.Resources.ReleaseVersion, e.st.Resources.ReleaseSHA256))
