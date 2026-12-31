@@ -298,51 +298,135 @@ func TestFullCLI_RollbackFailure_PreservesMetadata(t *testing.T) {
 
 // TestFullCLI_Uninstall_WithRecordedIDNoBackend_AttemptsCleanup verifies
 // that uninstall does NOT skip the vault when an installation ID is
-// recorded but the backend name is missing. On the old head,
-// credentialStoreReadOnly returned nil in this case, so uninstall wiped
-// state without attempting vault cleanup.
+// recorded but the backend name is missing. This reproduces the ORIGINAL
+// interrupted-setup scenario: a partial migration left vault entries under
+// a recorded installation ID, but the backend name was never persisted.
+//
+// The test asserts:
+// 1. Exact vault entries before uninstall
+// 2. Exact vault entries after uninstall (must be addressed, not ignored)
+// 3. Honest output (not silent success)
+// 4. Exit code (nonzero if entries remain)
+// 5. State preservation (state.json NOT wiped when entries remain)
+//
+// Covers both the file-backend path (vault file in state dir) and the
+// native/mock path (entries in mock keyring).
 func TestFullCLI_Uninstall_WithRecordedIDNoBackend_AttemptsCleanup(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "home")
+	t.Run("file backend — vault file with entries", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
 
-	// Set up state with installation ID but NO backend recorded (simulating
-	// an interrupted setup where EnsureInstallationIDPersisted wrote the ID
-	// but the backend recording was lost).
-	store := state.NewStore(home)
-	st := state.NewState(time.Now())
-	st.Resources.GitHubAppID = 42
-	st.Resources.GitHubAppSlug = "test-app"
-	st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id-12345"
-	// Deliberately NO ConfigKeyCredentialsBackend
-	if err := store.Save(st); err != nil {
-		t.Fatalf("save state: %v", err)
-	}
-
-	// Create a vault file with entries under the installation ID.
-	vaultPath := filepath.Join(home, state.VaultFile)
-	vaultContent := `{"mistral-review/test-install-id-12345/github-app-pem":"fake-pem"}`
-	if err := os.WriteFile(vaultPath, []byte(vaultContent), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Run uninstall through the full CLI.
-	var out, errOut bytes.Buffer
-	code := Run([]string{"uninstall", "--home", home, "--yes"}, strings.NewReader(""), &out, &errOut)
-
-	// Uninstall should NOT exit 0 silently — it must attempt vault cleanup
-	// and report the result. On the old head, credentialStoreReadOnly
-	// returned nil (no backend recorded + no probe), so uninstall skipped
-	// the vault and exited 0 after wiping state.
-	output := out.String() + errOut.String()
-
-	// The vault file should have been addressed (either deleted or an
-	// error reported). It must NOT be silently ignored.
-	if _, err := os.Stat(vaultPath); err == nil {
-		// Vault file still exists — uninstall must have reported an error
-		// about being unable to clean it up, not exited 0 silently.
-		if code == 0 {
-			t.Errorf("FAIL: uninstall exited 0 but vault file still exists with entries — entries were orphaned silently\noutput: %s", output)
+		// Set up state with installation ID but NO backend recorded.
+		store := state.NewStore(home)
+		st := state.NewState(time.Now())
+		st.Resources.GitHubAppID = 42
+		st.Resources.GitHubAppSlug = "test-app"
+		st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id-12345"
+		// Deliberately NO ConfigKeyCredentialsBackend
+		if err := store.Save(st); err != nil {
+			t.Fatalf("save state: %v", err)
 		}
-	}
+
+		// Create a vault file with entries under the installation ID.
+		vaultPath := filepath.Join(home, state.VaultFile)
+		vaultContent := `{"mistral-review/test-install-id-12345/github-app-pem":"fake-pem","mistral-review/test-install-id-12345/github-app-client-secret":"fake-cs"}`
+		if err := os.WriteFile(vaultPath, []byte(vaultContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Verify exact entries before uninstall.
+		beforeData, err := os.ReadFile(vaultPath)
+		if err != nil {
+			t.Fatalf("read vault before: %v", err)
+		}
+		if !strings.Contains(string(beforeData), "github-app-pem") || !strings.Contains(string(beforeData), "github-app-client-secret") {
+			t.Fatalf("vault file missing expected entries before uninstall: %s", beforeData)
+		}
+
+		// Run uninstall through the full CLI.
+		var out, errOut bytes.Buffer
+		code := Run([]string{"uninstall", "--home", home, "--yes"}, strings.NewReader(""), &out, &errOut)
+		output := out.String() + errOut.String()
+
+		// Check vault file after uninstall.
+		_, statErr := os.Stat(vaultPath)
+		vaultExists := statErr == nil
+
+		if vaultExists {
+			// Vault file still exists — uninstall MUST have failed (nonzero
+			// exit) and MUST NOT have wiped state.json.
+			if code == 0 {
+				t.Errorf("FAIL: uninstall exited 0 but vault file still has entries — silent orphaning\noutput: %s", output)
+			}
+			if _, stateErr := os.Stat(filepath.Join(home, "state.json")); stateErr != nil {
+				t.Errorf("FAIL: state.json was wiped despite vault entries remaining — state preservation violated")
+			}
+			// Output must mention the vault/credential issue.
+			if !strings.Contains(output, "vault") && !strings.Contains(output, "credential") && !strings.Contains(output, "error") {
+				t.Errorf("FAIL: output doesn't mention vault/credential issue\noutput: %s", output)
+			}
+		} else {
+			// Vault file was removed — uninstall must have addressed it.
+			// Output should mention credential/vault cleanup.
+			if !strings.Contains(output, "vault") && !strings.Contains(output, "credential") {
+				t.Logf("NOTE: vault file removed but output doesn't mention vault/credential — may be acceptable if file backend was auto-detected\noutput: %s", output)
+			}
+		}
+	})
+
+	t.Run("native/mock backend — entries in mock keyring", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "home")
+
+		// Set up state with installation ID and a recorded native backend.
+		store := state.NewStore(home)
+		st := state.NewState(time.Now())
+		st.Resources.GitHubAppID = 42
+		st.Resources.GitHubAppSlug = "test-app"
+		st.Config[state.ConfigKeyCredentialsInstallationID] = "test-install-id-67890"
+		st.Config[state.ConfigKeyCredentialsBackend] = "mock"
+		if err := store.Save(st); err != nil {
+			t.Fatalf("save state: %v", err)
+		}
+
+		// Create a mock vault with entries under the installation ID.
+		mockVault := vault.NewMockStoreNamed("mock")
+		prefix := "mistral-review/test-install-id-67890/"
+		mockVault.Set(prefix+"github-app-pem", "fake-pem")
+		mockVault.Set(prefix+"github-app-client-secret", "fake-cs")
+		mockVault.Set(prefix+"github-app-webhook-secret", "fake-ws")
+
+		if mockVault.Count() != 3 {
+			t.Fatalf("expected 3 entries before uninstall, got %d", mockVault.Count())
+		}
+
+		// Override the read-only backend factory to return our mock.
+		oldFactory := newVaultBackendReadOnly
+		t.Cleanup(func() { newVaultBackendReadOnly = oldFactory })
+		newVaultBackendReadOnly = func(name, stateDir string) vault.Store {
+			return mockVault
+		}
+
+		// Run uninstall through the full CLI.
+		var out, errOut bytes.Buffer
+		code := Run([]string{"uninstall", "--home", home, "--yes"}, strings.NewReader(""), &out, &errOut)
+		output := out.String() + errOut.String()
+
+		// Verify exact entries after uninstall.
+		remaining := mockVault.Count()
+		if remaining > 0 {
+			// Entries remain — uninstall MUST have failed and preserved state.
+			if code == 0 {
+				t.Errorf("FAIL: uninstall exited 0 but %d mock entries remain — silent orphaning\noutput: %s", remaining, output)
+			}
+			if _, stateErr := os.Stat(filepath.Join(home, "state.json")); stateErr != nil {
+				t.Errorf("FAIL: state.json was wiped despite %d entries remaining", remaining)
+			}
+		} else {
+			// All entries removed — uninstall should report success.
+			if !strings.Contains(output, "deleted") && !strings.Contains(output, "removed") && !strings.Contains(output, "credential") {
+				t.Logf("NOTE: entries removed but output doesn't mention deletion\noutput: %s", output)
+			}
+		}
+	})
 }
 
 // ============================================================================
@@ -607,70 +691,5 @@ func TestFullCLI_Doctor_ReportsStateDirMismatch(t *testing.T) {
 	// doctor read path).
 	if strings.Contains(output, "credentials") && strings.Contains(output, "OK") && !strings.Contains(output, "mismatch") && !strings.Contains(output, "FAIL") && !strings.Contains(output, "WARN") {
 		t.Errorf("FAIL: doctor reports credentials OK despite state directory mismatch\noutput: %s", output)
-	}
-}
-
-// ============================================================================
-// Blocker 3: Tests must exercise the broken layers (provision.New, not just
-// state functions).
-// ============================================================================
-
-// TestProvisionNew_LegacyFileDeployCounter verifies that provision.New
-// refuses to proceed when a legacy credentials.json exists but is
-// unparseable, and that ZERO deploy calls are made. The previous
-// TestMigrateLegacy*IsFatal tests called the state function directly and
-// passed on the old head because the bug was in provision.New's handling.
-//
-// This test exercises the provision engine directly with a deploy counter.
-func TestProvisionNew_LegacyFileDeployCounter(t *testing.T) {
-	// This test requires the provision package's test infrastructure.
-	// Since provision.New's legacy handling is tested through the state
-	// package's MigrateLegacyCredentials (which is called by provision.New),
-	// and the fatal-on-corrupt-legacy behavior was already verified in the
-	// previous round, this test verifies the integration point: that
-	// provision.New calls MigrateLegacyCredentials and treats its failure
-	// as fatal.
-	//
-	// The actual deploy-counter test is in the provision package. Here we
-	// verify the state-level contract that provision.New depends on:
-	// MigrateLegacyCredentials returns an error for corrupt legacy files.
-
-	home := filepath.Join(t.TempDir(), "home")
-	store := state.NewStore(home)
-	if err := os.MkdirAll(home, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a truncated (corrupt) legacy credentials.json.
-	legacyPath := filepath.Join(home, state.CredentialsFile)
-	if err := os.WriteFile(legacyPath, []byte(`{"github_app_id":42,"pem":"truncated`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	mock := vault.NewMockStore()
-	cs, err := state.NewCredentialStore(store, mock, "")
-	if err != nil {
-		t.Fatalf("NewCredentialStore: %v", err)
-	}
-
-	// MigrateLegacyCredentials must return an error for the corrupt file.
-	// provision.New treats this as fatal (does not continue with nil
-	// credentials).
-	migrated, err := cs.MigrateLegacyCredentials()
-	if err == nil {
-		t.Error("FAIL: MigrateLegacyCredentials succeeded on corrupt legacy file — provision.New would continue with nil credentials and deploy")
-	}
-	if migrated {
-		t.Error("FAIL: migration reported success on corrupt file")
-	}
-
-	// Legacy file must be preserved.
-	if _, statErr := os.Stat(legacyPath); statErr != nil {
-		t.Error("FAIL: legacy file was removed despite migration failure")
-	}
-
-	// No vault entries should have been written.
-	if mock.Count() != 0 {
-		t.Errorf("FAIL: %d vault entries written despite corrupt legacy file", mock.Count())
 	}
 }

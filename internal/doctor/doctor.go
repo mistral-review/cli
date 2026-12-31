@@ -97,8 +97,12 @@ func Run(ctx context.Context, deps Deps) *Report {
 		case meta.Backend == "":
 			if meta.LegacyPresent {
 				add("credentials", StatusWarn, "legacy credentials.json present but not yet migrated to a vault backend", "rerun `mistral-review setup` to migrate credentials into the vault")
+			} else if meta.InstallationID != "" {
+				// Installation ID exists but no backend recorded — interrupted
+				// setup. Vault entries may exist under this ID.
+				add("credentials", StatusFail, fmt.Sprintf("interrupted setup: installation ID %s is recorded but no credential backend — vault entries may be orphaned", meta.InstallationID), "rerun `mistral-review setup` to complete credential storage, or run `mistral-review uninstall` to clean up")
 			} else {
-				add("credentials", StatusFail, "no credential backend recorded in state.json", "rerun setup to create the GitHub App credentials")
+				add("credentials", StatusFail, "no credentials configured — setup has not created a GitHub App yet", "run `mistral-review setup` to create the GitHub App and store its credentials")
 			}
 		default:
 			// Use ProbeCredentials for full failure-mode distinction.
@@ -149,7 +153,15 @@ func Run(ctx context.Context, deps Deps) *Report {
 		// Legacy path: read credentials.json directly.
 		loaded, err := deps.Store.LoadCredentials()
 		if err != nil {
-			add("credentials", StatusFail, "credentials file unreadable", "rerun setup to recreate the GitHub App credentials")
+			// Distinguish "no credentials ever created" (fresh install or
+			// incomplete setup) from "existing file is unreadable" (corrupt
+			// or permission-denied). The recovery guidance differs.
+			credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)
+			if _, statErr := os.Stat(credPath); os.IsNotExist(statErr) {
+				add("credentials", StatusFail, "no credentials found — setup has not created a GitHub App yet", "run `mistral-review setup` to create the GitHub App and store its credentials")
+			} else {
+				add("credentials", StatusFail, "existing credentials file is unreadable: "+firstLine(err.Error()), "fix the file permissions or remove the corrupted file, then rerun `mistral-review setup`")
+			}
 		} else {
 			creds = loaded
 			credPath := filepath.Join(deps.Store.Dir(), state.CredentialsFile)

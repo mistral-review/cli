@@ -1348,6 +1348,16 @@ func (e *Engine) stepGitHubApp(ctx context.Context) error {
 }
 
 func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
+	// Refuse to deploy without GitHub App credentials. A nil creds here
+	// means the vault backend was unavailable, entries are missing, or a
+	// legacy file couldn't be migrated — deploying without credentials
+	// would create a worker that can never authenticate to GitHub.
+	if e.creds == nil {
+		return fmt.Errorf("deploy: refusing to proceed without GitHub App credentials — resolve the credential vault backend issue or re-run setup to recreate the GitHub App credentials")
+	}
+	if e.creds.PEM == "" || e.creds.GitHubAppID == 0 {
+		return fmt.Errorf("deploy: refusing to proceed with incomplete GitHub App credentials (missing PEM or App ID) — re-run setup to recreate the GitHub App credentials")
+	}
 	a := e.answers()
 	if a.Organization == "" || a.Workspace == "" {
 		return fmt.Errorf("deployment target is not configured")
