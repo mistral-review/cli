@@ -198,6 +198,73 @@ The stable-identity and reconciliation mechanisms described above are useful
 for either deployment mechanism, but they do not remove these validation
 requirements.
 
+### Offline contract increment: implemented against fakes, not adopted
+
+`internal/directdeploy` is a hypothetical, deliberately **unwired** contract
+client for the documented flow above; no command imports it. All deployment
+paths still wrap the external Mistral CLI — the only mechanism — and
+`mistral login` is retained. **No live validation or adoption has occurred**;
+"implemented" below means proven only against loopback `httptest` fakes with
+fake, non-secret values.
+
+**Implemented against fakes:** one `Transport.RoundTrip` per request, never
+`http.Client.Do` (Client-level redirects, cookie jar, userinfo Basic auth and
+`Client.Timeout` bypassed by construction; 3xx never followed; guarantee
+scoped to the standard transport, not malicious custom `RoundTripper`s). The
+request context and its timeout are owned by each call site, so the deadline
+covers request construction, the RoundTrip AND the response-body read/close
+(delayed and large valid bodies succeed). Local validation refusals and an
+already-ended context (returned directly as a definite not-sent error) stay
+definite; any 2xx succeeds; 4xx except 408 is a definite `*StatusError`;
+transport/body-read failures, 3xx, 408, 5xx and every parse/echo failure
+after 2xx match `ErrOutcomeUnknown` via `errors.Is`, preserving context
+cancellation/deadline — transport failures may be unknown even when no bytes
+were sent, since a transport error cannot prove the request never arrived.
+Non-2xx bodies are closed without draining. No automatic retries. Initiation:
+exact POST path and `{"size":N}` body, 256 MiB documented max plus
+caller-stricter limits refused before any request, strict
+`upload_url`/`upload_headers`/`archive_id` parsing (present/null/absent/
+malformed; RFC 7230 name tokens; case-insensitive collisions, null/non-string
+values, credential-like and transport-reserved names, and URL userinfo all
+refused). Signed upload: only the returned headers (canonicalized; the package
+adds none and suppresses `User-Agent`; the transport still writes
+`Host`/`Content-Length` and may add `Accept-Encoding: gzip` — signature
+coverage of transport-written headers is a live unknown, no byte-identical set
+claimed); userinfo refused; plain HTTP loopback-only; https otherwise;
+ambiguity → `ErrOutcomeUnknown` + re-initiate. Create: `name`, explicit
+`hardened` (always serialized; the schema default contradicts the
+Studio-default doc), `spec.archive_id`,
+`dockerfile_path=deploy/docker/Dockerfile.worker`, `build_directory` unset,
+`requested_roles` omitted; the response parser requires the published `spec`
+object and validates `name`/`is_hardened`/`spec.archive_id` echoes against the
+request; `rollout_status` opaque (no enumeration, no polling); no deployment
+ID invented (create schema has `service_id`, no top-level `id`). Deployment
+block: construction validated against the existing `release`
+read/validate/reinject contract (idempotent; different block refused; missing
+block never guessed). Error hygiene: fixed messages only — no response bodies,
+URLs (signed URLs carry signatures), `Location` headers, raw status/header
+text or response values in errors.
+
+**Reused, not reimplemented:** secret bindings (`internal/mistralapi`),
+snapshot identity reconciliation (`internal/provision/deployidentity.go`),
+archive refusals (`internal/release`), exact overlay staging
+(`internal/prompts`).
+
+**Documented but not implemented here and not live-validated** (public
+OpenAPI, <https://docs.mistral.ai/openapi.yaml>, accessed 2027-01-01):
+`PATCH /v1/workflows/deployments/{name}` with `spec.archive_id`
+(`WorkflowsWorkerSpecUpdate`, 202 response).
+
+**Still UNKNOWN** — each requires an authorized live disposable target:
+bare-key permissions and `requested_roles` grantability; duplicate-name/
+idempotency; signed-URL expiry/host/signature guarantees (including
+transport-added headers); `archive_id` lifetime/retry binding; rollout phases
+and bounded polling; timeout reconciliation beyond the ambiguous
+classification; stable deployment ID on create; the `hardened` default
+contradiction; whether live creates always echo `spec.archive_id` (the parser
+refuses unconfirmed echoes fail-closed); live packer parity (gitignore/`.env`/
+`.dockerignore`/checksum equivalence **not** claimed; no packer implemented).
+
 ## Verified deployment response schema
 
 The deployment reads and binding writes were checked against the published
