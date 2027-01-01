@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -81,6 +82,26 @@ func TestCompareVersions(t *testing.T) {
 		{"0.2.0", "0.1.99", 1},
 		{"1.0.0", "0.99.99", 1},
 		{"0.10.0", "0.9.0", 1},
+		// Semver prerelease precedence (section 11).
+		{"0.3.0-rc.1", "0.3.0-rc.1", 0},
+		{"0.3.0-rc.1", "0.3.0", -1}, // a prerelease precedes its stable release
+		{"0.3.0", "0.3.0-rc.1", 1},
+		{"0.3.0-rc.1", "0.3.0-rc.2", -1},
+		{"0.3.0-rc.2", "0.3.0-rc.10", -1},    // numeric identifiers compare by value
+		{"0.3.0-rc.10", "0.3.0", -1},         // any prerelease precedes the final
+		{"0.3.0-rc.1", "0.3.0-beta", 1},      // alphanumeric identifiers compare lexically
+		{"0.3.0-alpha", "0.3.0-alpha.1", -1}, // a shorter identifier set ranks first
+		{"0.3.0-1", "0.3.0-alpha", -1},       // numeric identifiers rank below alphanumeric
+		{"0.3.0-rc.1", "0.2.9", 1},           // the numeric core dominates
+		{"0.3.0-rc.1", "0.3.1-rc.1", -1},
+		// Huge numeric identifiers compare by length then lexically: no
+		// integer overflow, no float64 precision loss.
+		{"1.2.3-9", "1.2.3-10", -1},
+		{"1.2.3-99999999999999999999999999", "1.2.3-100000000000000000000000000", -1},
+		{"1.2.3-100000000000000000000000000", "1.2.3-99999999999999999999999999", 1},
+		{"1.2.3-99999999999999999999999999", "1.2.3-99999999999999999999999999", 0},
+		{"1.2.3-99999999999999999999999999", "1.2.3-rc.1", -1},
+		{"1.2.3-99999999999999999999999999", "1.2.3", -1},
 	}
 	for _, c := range cases {
 		if got := CompareVersions(c.a, c.b); got != c.want {
@@ -102,6 +123,12 @@ func TestCompatibilityPolicyBaseline(t *testing.T) {
 	}
 	if CompatibilityPolicy.SupportsMetadata("not-a-version") {
 		t.Error("malformed version should NOT be supported")
+	}
+	// A prerelease version is not implicitly supported: it needs an explicit
+	// reviewed entry or a satisfiable marker, exactly like any unreviewed
+	// stable version.
+	if CompatibilityPolicy.SupportsMetadata("0.3.0-rc.1") {
+		t.Error("prerelease 0.3.0-rc.1 should NOT be supported by policy alone")
 	}
 }
 
@@ -173,6 +200,7 @@ func TestDiscoverNoBlanketCompatibility(t *testing.T) {
 func TestDiscoverSkipsDraftsAndPrereleases(t *testing.T) {
 	body := "[" +
 		releaseJSON("v0.2.0", false, true, "minimum-cli-version: 0.1.0", AssetName("0.2.0"), ChecksumsFile) + "," + // prerelease
+		releaseJSON("v0.3.0-rc.1", false, true, "minimum-cli-version: 0.1.0", AssetName("0.3.0-rc.1"), ChecksumsFile) + "," + // prerelease tag: never a discovery candidate
 		releaseJSON("v0.1.5", true, false, "minimum-cli-version: 0.1.0", AssetName("0.1.5"), ChecksumsFile) + "," + // draft
 		releaseJSON("v0.1.1", false, false, "minimum-cli-version: 0.1.0", AssetName("0.1.1"), ChecksumsFile) +
 		"]"
@@ -184,6 +212,27 @@ func TestDiscoverSkipsDraftsAndPrereleases(t *testing.T) {
 	}
 	if res.CandidateVersion != "0.1.1" {
 		t.Errorf("candidate = %q, want 0.1.1 (drafts and prereleases skipped)", res.CandidateVersion)
+	}
+}
+
+// TestDiscoverInstalledPrereleaseMovesToStable proves an installed
+// prerelease (0.3.0-rc.1) is offered the stable 0.3.0 through the intended
+// stable discovery path, while RCs are skipped by BOTH the prerelease flag
+// and the version suffix — an RC is never an automatic latest candidate.
+func TestDiscoverInstalledPrereleaseMovesToStable(t *testing.T) {
+	body := "[" +
+		releaseJSON("v0.3.0-rc.2", false, true, "minimum-cli-version: 0.3.0-rc.2", AssetName("0.3.0-rc.2"), ChecksumsFile) + "," + // newer RC, flag set: skipped
+		releaseJSON("v0.3.0-rc.3", false, false, "minimum-cli-version: 0.3.0-rc.3", AssetName("0.3.0-rc.3"), ChecksumsFile) + "," + // RC suffix without the flag: still skipped
+		releaseJSON("v0.3.0", false, false, "minimum-cli-version: 0.1.0", AssetName("0.3.0"), ChecksumsFile) + // stable: the intended path
+		"]"
+	srv := fakeGitHubReleases(t, http.StatusOK, body)
+	d := Discoverer{APIBase: srv.URL, HTTP: srv.Client()}
+	res, err := d.ResolveDiscovery(context.Background(), "0.3.0-rc.1", "0.3.0-rc.1")
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	if res.CandidateVersion != "0.3.0" {
+		t.Errorf("candidate = %q, want 0.3.0 (stable path from an installed RC; RCs never automatic)", res.CandidateVersion)
 	}
 }
 
@@ -593,6 +642,22 @@ func TestValidatePinnedVersion(t *testing.T) {
 		// Downgrade.
 		{"downgrade", "0.1.0", "0.1.1", "0.1.0", "", false, false, true},
 		{"downgrade allowed", "0.1.0", "0.1.1", "0.1.0", "", false, true, false},
+		// Prerelease pins: lockstep marker equal to the pin, semver precedence.
+		{"prerelease pin no marker", "0.3.0-rc.1", "0.1.0", "0.1.0", "", false, false, true},
+		{"prerelease pin marker different from pin", "0.3.0-rc.1", "0.1.0", "0.3.0-rc.1", "0.2.0", true, false, true},
+		{"prerelease pin lockstep marker satisfied", "0.3.0-rc.1", "0.1.0", "0.3.0-rc.1", "0.3.0-rc.1", true, false, false},
+		{"stable cli above satisfies lockstep marker", "0.3.0-rc.1", "0.1.0", "0.3.0", "0.3.0-rc.1", true, false, false},
+		{"prerelease pin cli below lockstep marker", "0.3.0-rc.1", "0.1.0", "0.2.0", "0.3.0-rc.1", true, false, true},
+		{"prerelease pin dev cli", "0.3.0-rc.1", "0.1.0", "dev", "0.3.0-rc.1", true, false, true},
+		// Worker rc.2 needs CLI >= rc.2: an rc.1 CLI cannot use it (lockstep).
+		{"prerelease cli unmet lockstep newer rc", "0.3.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.1", "0.3.0-rc.2", true, false, true},
+		{"prerelease pin downgrade vs installed stable", "0.3.0-rc.1", "0.3.0", "0.3.0", "0.3.0-rc.1", true, false, true},
+		{"prerelease pin downgrade allowed", "0.3.0-rc.1", "0.3.0", "0.3.0", "0.3.0-rc.1", true, true, false},
+		{"stable pin over installed prerelease is an upgrade", "0.3.0", "0.3.0-rc.1", "0.3.0", "0.1.0", true, false, false},
+		{"prerelease pin upgrade rc2 over rc1", "0.3.0-rc.2", "0.3.0-rc.1", "0.3.0-rc.2", "0.3.0-rc.2", true, false, false},
+		{"malformed prerelease pin", "0.3.0-rc..1", "0.1.0", "0.1.0", "", false, false, true},
+		{"prerelease pin leading-zero identifier", "0.3.0-rc.01", "0.1.0", "0.1.0", "", false, false, true},
+		{"prerelease pin leading-zero core", "03.3.0-rc.1", "0.1.0", "0.1.0", "", false, false, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -619,6 +684,8 @@ func TestGitHubReleaseMinimumCLIVersion(t *testing.T) {
 		{"valid multiline", "some notes\nminimum-cli-version: 0.2.0\nmore notes", "0.2.0", true, false},
 		{"malformed", "minimum-cli-version: latest", "", true, true},
 		{"malformed empty", "minimum-cli-version:", "", true, true},
+		{"prerelease marker accepted", "minimum-cli-version: 0.3.0-rc.1", "0.3.0-rc.1", true, false},
+		{"prerelease marker leading-zero core refused", "minimum-cli-version: 03.3.0-rc.1", "", true, true},
 		{"duplicate same", "minimum-cli-version: 0.2.0\nminimum-cli-version: 0.2.0", "", true, true},
 		{"duplicate different", "minimum-cli-version: 0.2.0\nminimum-cli-version: 0.3.0", "", true, true},
 	}
@@ -636,5 +703,27 @@ func TestGitHubReleaseMinimumCLIVersion(t *testing.T) {
 				t.Errorf("version = %q, want %q", ver, c.wantVer)
 			}
 		})
+	}
+}
+
+// TestHasWorkerAssetsForPrerelease proves the exact-pin asset check works
+// for a prerelease version while the discovery filter (HasWorkerAssets,
+// which requires a stable Version()) still refuses the same release.
+func TestHasWorkerAssetsForPrerelease(t *testing.T) {
+	var rel GitHubRelease
+	if err := json.Unmarshal([]byte(releaseJSON("v0.3.0-rc.1", false, true, "", AssetName("0.3.0-rc.1"), ChecksumsFile)), &rel); err != nil {
+		t.Fatalf("parse release JSON: %v", err)
+	}
+	if rel.Version() != "" {
+		t.Errorf("Version() = %q, want empty for a prerelease tag (discovery filter)", rel.Version())
+	}
+	if rel.HasWorkerAssets() {
+		t.Error("HasWorkerAssets() should be false for a prerelease tag (never a discovery candidate)")
+	}
+	if !rel.HasWorkerAssetsFor("0.3.0-rc.1") {
+		t.Error("HasWorkerAssetsFor(0.3.0-rc.1) should find the prerelease contract assets")
+	}
+	if rel.HasWorkerAssetsFor("0.3.0") {
+		t.Error("HasWorkerAssetsFor(0.3.0) should not match the prerelease asset names")
 	}
 }

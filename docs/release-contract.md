@@ -9,8 +9,8 @@ landing page to evolve independently without silently breaking installations.
 | Element | Contract |
 | --- | --- |
 | Repository | `github.com/mistral-review/workflow` |
-| Git tag | `vX.Y.Z` (semver, for example `v0.1.0`) |
-| Archive asset | `mistral-review-workflow_X.Y.Z.tar.gz` |
+| Git tag | `vX.Y.Z` (semver, for example `v0.1.0`); an exact prerelease pin uses `vX.Y.Z-suffix` (for example `v0.3.0-rc.1`) with the suffix embedded verbatim in the asset names — discovery stays stable-only |
+| Archive asset | `mistral-review-workflow_X.Y.Z.tar.gz` (`mistral-review-workflow_X.Y.Z-suffix.tar.gz` for an exact prerelease pin) |
 | Checksum asset | `checksums.txt` (SHA256, `sha256sum` format: `<hex>  <filename>`) |
 | First version | `0.1.0` |
 
@@ -65,11 +65,11 @@ Distribution (see `.goreleaser.yaml`, `.github/workflows/release.yaml` and
 | Element | Contract |
 | --- | --- |
 | Repository | `github.com/mistral-review/cli` |
-| Git tag | `vX.Y.Z` (stable semver only; must be contained in `main`) |
-| Assets | `mistral-review_X.Y.Z_<os>_<arch>.tar.gz` (darwin/linux) and `mistral-review_X.Y.Z_windows_<arch>.zip` (windows), binary at archive root, plus `checksums.txt`. Archives also carry `README.md`, `docs/`, `skill/SKILL.md`, the Apache-2.0 `LICENSE` and `NOTICE*` when present. |
+| Git tag | `vX.Y.Z` (stable) or `vX.Y.Z-suffix` (an exact strict semver prerelease such as `v0.3.0-rc.1`; must be contained in `main`). Prereleases are published only through an explicit manual dispatch and are never automatic update candidates. |
+| Assets | `mistral-review_X.Y.Z_<os>_<arch>.tar.gz` (darwin/linux) and `mistral-review_X.Y.Z_windows_<arch>.zip` (windows) — for a prerelease the suffix is embedded verbatim (`mistral-review_0.3.0-rc.1_darwin_arm64.tar.gz`) — binary at archive root, plus `checksums.txt`. Archives also carry `README.md`, `docs/`, `skill/SKILL.md`, the Apache-2.0 `LICENSE` and `NOTICE*` when present. |
 | Platforms | darwin/amd64, darwin/arm64, linux/amd64, linux/arm64, windows/amd64, windows/arm64 |
-| OCI mirror | `ghcr.io/mistral-review/mistral-review:X.Y.Z` - the same archive files and `checksums.txt` pushed with ORAS, artifact type `application/vnd.mistral-review.dist.v1`, annotated with the source repository. |
-| Publication gate | Manual `workflow_dispatch` from `main` with version double entry, validation, a read-only build/test job, a six-leg native-artifact verify matrix (with an explicit matrix-target/Node-runtime match) and Ubuntu webui checks, then an isolated publish job. The `release` GitHub Environment applies whatever protection rules are configured; it is not assumed to be an approval gate. |
+| OCI mirror | `ghcr.io/mistral-review/mistral-review:X.Y.Z` (or `:X.Y.Z-suffix` for a prerelease — the exact version string) - the same archive files and `checksums.txt` pushed with ORAS, artifact type `application/vnd.mistral-review.dist.v1`, annotated with the source repository. |
+| Publication gate | Manual `workflow_dispatch` from `main` with version double entry, validation, a read-only build/test job, a six-leg native-artifact verify matrix (with an explicit matrix-target/Node-runtime match) and Ubuntu webui checks, then an isolated publish job that marks the GitHub release as a prerelease exactly when the version carries a suffix. The `release` GitHub Environment applies whatever protection rules are configured; it is not assumed to be an approval gate. |
 
 Download URLs (GitHub Releases):
 
@@ -79,6 +79,9 @@ https://github.com/mistral-review/cli/releases/download/vX.Y.Z/mistral-review_X.
 https://github.com/mistral-review/cli/releases/download/vX.Y.Z/checksums.txt
 ```
 
+For an exact prerelease the same URLs carry the suffix verbatim, for example
+`.../download/v0.3.0-rc.1/mistral-review_0.3.0-rc.1_darwin_arm64.tar.gz`.
+
 Install (user install, no sudo/admin, SHA256 verified before extraction, no
 replacement of an existing install on failure):
 
@@ -87,7 +90,17 @@ replacement of an existing install on failure):
 curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | sh
 # Windows PowerShell
 irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
+# exact pins (stable X.Y.Z or strict semver prerelease X.Y.Z-suffix):
+MISTRAL_REVIEW_VERSION=0.3.0-rc.1 sh install.sh        # macOS / Linux
+$env:MISTRAL_REVIEW_VERSION = "0.3.0-rc.1"; irm .../install.ps1 | iex   # Windows
 ```
+
+Every explicit pin is verified against the official release metadata before
+anything is downloaded: the exact tag must exist and match, drafts are
+always refused, and the release's `prerelease` flag must be consistent with
+the requested suffix — a stable pin can never consume a prerelease release,
+and a prerelease pin requires metadata marked prerelease. Automatic `stable`
+resolution refuses draft and prerelease responses.
 
 See [distribution.md](distribution.md) for pinned versions, the ghcr.io mirror
 and public-visibility activation.
@@ -100,21 +113,26 @@ and public-visibility activation.
 
 ```bash
 mistral-review self-update                  # latest stable CLI
-mistral-review self-update --version X.Y.Z  # exact official tag vX.Y.Z (bare version, no leading v)
+mistral-review self-update --version X.Y.Z  # exact official stable tag vX.Y.Z (bare version, no leading v)
+mistral-review self-update --version X.Y.Z-suffix  # exact official prerelease tag (pin only, e.g. 0.3.0-rc.1)
 ```
 
 Latest resolution uses the official GitHub `releases/latest` metadata and
 refuses drafts, prereleases and malformed tags; a pin downloads that exact
-official tag. Sources are hardcoded to `mistral-review/cli` over HTTPS, with
-redirects restricted to GitHub/CDN hosts: there is no alternate-source flag
-and no credential is attached. The replacement contract:
+official tag after verifying its release metadata (exact tag match, drafts
+refused, prerelease flag consistent with the requested suffix). Prereleases
+are exact pins only — never automatic candidates. Sources are hardcoded to
+`mistral-review/cli` over HTTPS, with redirects restricted to GitHub/CDN
+hosts: there is no alternate-source flag and no credential is attached. The
+replacement contract:
 
 ```text
 select exact darwin/linux/windows amd64/arm64 asset
   -> verify SHA256 against checksums.txt before extraction
   -> reject traversal, links and non-regular entries; require root binary
   -> stage next to the running executable
-  -> staged `<binary> version` first line == "mistral-review X.Y.Z" exactly
+  -> staged `<binary> version` first line == "mistral-review <version>" exactly
+     (the version string, prerelease suffix included)
   -> only then replace the intended executable
 ```
 
@@ -128,9 +146,12 @@ deployment or worker release is read or mutated.
 
 Latest resolution never downgrades and refuses to pick a target for a
 development build (use a pin or the installer); an explicit older `--version`
-pin prints a downgrade warning and proceeds as explicit intent. This CLI pin
-is separate from the worker `--release-version` / `--allow-downgrade` policy
-below.
+pin prints a downgrade warning and proceeds as explicit intent. Comparisons
+use semver precedence: a prerelease ranks below its own stable release, so a
+running `0.3.0-rc.1` is offered the stable `0.3.0` once published, and
+pinning `0.3.0-rc.1` over a running `0.3.0` is an explicit downgrade. This
+CLI pin is separate from the worker `--release-version` / `--allow-downgrade`
+policy below.
 
 ## Worker environment variables and bindings
 
@@ -169,10 +190,17 @@ on both sides.
 
 ### CLI and worker versions are independent
 
-- CLI and worker versions use strict `X.Y.Z` forms but are released and
-  installed independently. Setup still defaults to worker `0.1.0`; installing
-  or upgrading a CLI binary does not install or upgrade a worker. Verify CLI
-  and worker assets independently before a new installation.
+- CLI and worker versions use strict `X.Y.Z` forms, plus strict semver
+  prerelease forms `X.Y.Z-suffix` (for example `0.3.0-rc.1`) on exact-pin
+  paths only, but are released and installed independently. The same strict
+  grammar applies on every path that accepts a version — install.sh,
+  install.ps1, setup/update `--release-version`, self-update `--version` and
+  the release fetcher: leading zeros in core or numeric prerelease
+  identifiers and `+` build metadata are refused everywhere. Setup defaults
+  to the recorded worker version — or `0.1.0` on a fresh install — so a
+  plain rerun resumes the pinned installation; installing or upgrading a CLI
+  binary does not install or upgrade a worker. Verify CLI and worker assets
+  independently before a new installation.
 - **Published v0.1.0:** `update` requires an explicit `--release-version X.Y.Z`
   and the CLI binary is upgraded by rerunning the installer; it has no
   `self-update`, discovery, `--allow-downgrade` or `version --worker`.
@@ -204,6 +232,29 @@ updates under the same compatibility policy and archive verification; a pin
 never bypasses a minimum CLI requirement, malformed metadata, missing assets
 or checksum verification.
 
+An explicit pin may also name a strict semver prerelease `X.Y.Z-suffix` (for
+example `0.3.0-rc.1`), subject to all of the following — prereleases are
+exact pins only, never discovery candidates:
+
+- the release metadata for the exact tag `vX.Y.Z-suffix` must exist, match
+  the pin exactly, not be a draft, and be **marked prerelease**; a stable pin
+  can never consume a prerelease-flagged release, and a prerelease pin is
+  refused when the metadata is not marked prerelease;
+- the contract assets must match the prerelease version verbatim
+  (`mistral-review-workflow_X.Y.Z-suffix.tar.gz` plus `checksums.txt`);
+- the release notes must carry **exactly one `minimum-cli-version` marker
+  equal to the pinned prerelease version** (the lockstep rule below), and
+  the running CLI must satisfy it under semver precedence — the CLI
+  prerelease is released first or alongside the worker prerelease;
+- `setup --release-version` accepts the same exact prerelease pins and
+  performs the **same full metadata, channel, asset, marker and policy
+  validation** through the shared pin validator before any credential or
+  deployment interaction. Without the flag, setup resolves the recorded
+  version (or `0.1.0` on a fresh install), so a plain rerun resumes the
+  pinned installation; an explicit pin older than the recorded version is
+  refused, and an interrupted setup prints a resume command that carries
+  the explicit pin verbatim in both the terminal and web assistant paths.
+
 ### Baseline, reviewed versions and metadata marker
 
 The CLI v0.2.0+ compatibility policy fails closed:
@@ -213,13 +264,29 @@ The CLI v0.2.0+ compatibility policy fails closed:
    build explicitly reviews it; do not infer that every `0.1.x` release is
    reviewed.
 3. **Metadata marker:** any other version needs exactly one valid
-   release-notes line `minimum-cli-version: X.Y.Z` that the running CLI
-   satisfies (a known semantic version greater than or equal to the minimum).
-   For an unreviewed version a missing marker means compatibility is unknown
-   and the release is refused; malformed or duplicate markers are also
-   refused — no minimum is guessed. A `dev`/unknown CLI version cannot verify
-   a declared minimum and cannot bypass it. A declared marker is enforced even
-   for baseline or reviewed versions.
+   release-notes line `minimum-cli-version: X.Y.Z` (or a strict semver
+   prerelease `X.Y.Z-suffix`) that the running CLI satisfies (a known
+   semantic version greater than or equal to the minimum, compared under
+   semver precedence). For an unreviewed version a missing marker means
+   compatibility is unknown and the release is refused; malformed or
+   duplicate markers are also refused. A `dev`/unknown CLI version cannot
+   verify a declared minimum and cannot bypass it. A declared marker is
+   enforced even for baseline or reviewed versions.
+
+**Prerelease versions under this policy — the lockstep rule.** A prerelease
+worker pin is authorized **only** by a single `minimum-cli-version` marker
+**equal to the pinned version**: the marker is never read from the
+compatibility policy's reviewed list (which stays stable-only) and never
+used for stable selection. The running CLI must then satisfy that marker
+under semver precedence, so worker `0.3.0-rc.2` requires a CLI at or above
+`0.3.0-rc.2` — a CLI still on `0.3.0-rc.1` cannot use it, and the CLI
+prerelease must be released first or alongside the worker prerelease. A
+missing marker, a marker naming a different version, or an unmet CLI
+requirement is refused fail-closed; no compatibility is guessed. The running
+CLI may itself be a prerelease: it counts as a known version, and the
+comparison uses semver precedence, so `0.3.0-rc.1` satisfies a minimum of
+`0.2.0` but **not** a minimum of `0.3.0` (a prerelease precedes its own
+stable release).
 
 These rules apply to discovery and explicit pins alike. Discovery skips
 incompatible candidates and explains why; if the newest published worker
@@ -234,6 +301,10 @@ marker is a compatibility declaration, not evidence of a live deployment.
   older than the recorded worker is refused unless `--allow-downgrade` is
   also present; that flag applies only to an explicit pin, shows the
   downgrade in the plan and never bypasses compatibility or integrity checks.
+  Comparisons use semver precedence, so pinning `0.3.0-rc.1` over an
+  installed `0.3.0` is a downgrade (a prerelease ranks below its own stable
+  release) while pinning `0.3.0` over an installed `0.3.0-rc.1` is an
+  upgrade.
 - **CLI self-update:** a separate rule — latest resolution never downgrades,
   while an explicit older `--version` pin warns and proceeds.
 - **Interrupted updates:** an interrupted worker update records its target

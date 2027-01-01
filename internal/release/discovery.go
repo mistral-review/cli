@@ -37,7 +37,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -110,7 +109,11 @@ func (p WorkerCompatibilityPolicy) IsReviewed(version string) bool {
 // SupportsMetadata reports whether a worker version is supported solely by
 // the policy (baseline or explicitly reviewed), independent of any
 // release-notes metadata. Versions beyond the baseline that are not
-// explicitly reviewed require a valid minimum-cli-version marker.
+// explicitly reviewed require a valid minimum-cli-version marker. The
+// policy lists stable versions only: a prerelease version is never supported
+// through CompatibilityPolicy — an exact prerelease pin is authorized
+// exclusively by its lockstep minimum-cli-version marker (see
+// ValidatePinnedVersion), never by a policy entry.
 func (p WorkerCompatibilityPolicy) SupportsMetadata(version string) bool {
 	if !VersionPattern.MatchString(version) {
 		return false
@@ -154,14 +157,24 @@ func (r GitHubRelease) Version() string {
 	return v
 }
 
-// HasWorkerAssets reports whether the release carries both contract assets:
-// the versioned archive and checksums.txt.
+// HasWorkerAssets reports whether the release carries both contract assets
+// for its own stable version: the versioned archive and checksums.txt. It
+// is the discovery filter: a prerelease tag has no stable Version() and is
+// never a discovery candidate.
 func (r GitHubRelease) HasWorkerAssets() bool {
 	v := r.Version()
 	if v == "" {
 		return false
 	}
-	wantArchive := AssetName(v)
+	return r.HasWorkerAssetsFor(v)
+}
+
+// HasWorkerAssetsFor reports whether the release carries both contract
+// assets for the given exact version (stable or prerelease): the versioned
+// archive and checksums.txt. Exact-pin paths use it with the pinned version
+// so a prerelease pin checks its own asset names.
+func (r GitHubRelease) HasWorkerAssetsFor(version string) bool {
+	wantArchive := AssetName(version)
 	hasArchive, hasChecksums := false, false
 	for _, a := range r.Assets {
 		switch a.Name {
@@ -175,7 +188,11 @@ func (r GitHubRelease) HasWorkerAssets() bool {
 }
 
 // MinimumCLIVersion parses the "minimum-cli-version: X.Y.Z" marker from the
-// release notes body. It returns:
+// release notes body. The marker accepts the same strict grammar as pins: a
+// stable X.Y.Z or a strict semver prerelease X.Y.Z-suffix. For an exact
+// prerelease pin the marker must equal the pinned version exactly (the
+// lockstep rule enforced by ValidatePinnedVersion); for stable pins the
+// existing policy rules apply. It returns:
 //
 //   - ("", false, nil) when the marker is absent: no constraint declared.
 //   - (version, true, nil) when exactly one marker is present and valid.
@@ -192,8 +209,8 @@ func (r GitHubRelease) MinimumCLIVersion() (string, bool, error) {
 		rest := strings.TrimSpace(strings.TrimPrefix(line, minCLIVersionMarker))
 		rest = strings.TrimPrefix(rest, ":")
 		rest = strings.TrimSpace(rest)
-		if !VersionPattern.MatchString(rest) {
-			return "", true, fmt.Errorf("release %s: malformed %q marker %q (expected X.Y.Z); compatibility unknown, refusing to guess", r.TagName, minCLIVersionMarker, rest)
+		if !ValidReleaseVersion(rest) {
+			return "", true, fmt.Errorf("release %s: malformed %q marker %q (expected strict X.Y.Z or prerelease X.Y.Z-suffix); compatibility unknown, refusing to guess", r.TagName, minCLIVersionMarker, rest)
 		}
 		found = append(found, rest)
 	}
@@ -357,9 +374,10 @@ type DiscoveryResult struct {
 	MinimumCLI string
 	// CurrentCLI is the running CLI version used for the compatibility check.
 	CurrentCLI string
-	// CLIVersionKnown reports whether CurrentCLI is a valid semver version.
-	// When false, declared minimum-CLI requirements cannot be verified and
-	// are enforced fail-closed (treated as unmet).
+	// CLIVersionKnown reports whether CurrentCLI is a valid release version
+	// (stable X.Y.Z or strict semver prerelease). When false, declared
+	// minimum-CLI requirements cannot be verified and are enforced
+	// fail-closed (treated as unmet).
 	CLIVersionKnown bool
 	// Skipped lists releases that were published and stable but not selected,
 	// with the reason each was skipped. It powers honest diagnostics.
@@ -374,14 +392,17 @@ type SkippedRelease struct {
 
 // cliVersionSatisfies reports whether the running CLI version satisfies a
 // declared minimum. It returns (satisfied, known):
-//   - known=false when the running CLI version is not a valid semver
-//     (e.g. "dev"): the requirement cannot be verified and is treated as
-//     UNMET (fail-closed) — a dev/unknown CLI never bypasses a declared
-//     minimum.
-//   - known=true, satisfied=true when currentCLI >= minimum.
-//   - known=true, satisfied=false when currentCLI < minimum.
+//   - known=false when the running CLI version is not a valid release
+//     version (e.g. "dev"): the requirement cannot be verified and is
+//     treated as UNMET (fail-closed) — a dev/unknown CLI never bypasses a
+//     declared minimum.
+//   - known=true when the running CLI is a stable X.Y.Z or a strict semver
+//     prerelease; the comparison uses semver precedence, so a prerelease
+//     running CLI satisfies a stable minimum only when it ranks at or above
+//     it (0.3.0-rc.1 satisfies 0.2.0 but NOT 0.3.0 — a prerelease precedes
+//     its own stable release).
 func cliVersionSatisfies(currentCLI, minimum string) (satisfied, known bool) {
-	if !VersionPattern.MatchString(currentCLI) {
+	if !ValidReleaseVersion(currentCLI) {
 		return false, false
 	}
 	return CompareVersions(currentCLI, minimum) >= 0, true
@@ -402,7 +423,7 @@ func (d Discoverer) ResolveDiscovery(ctx context.Context, installedVersion, curr
 	result := &DiscoveryResult{
 		InstalledVersion: installedVersion,
 		CurrentCLI:       currentCLIVersion,
-		CLIVersionKnown:  VersionPattern.MatchString(currentCLIVersion),
+		CLIVersionKnown:  ValidReleaseVersion(currentCLIVersion),
 	}
 	var best *GitHubRelease
 	var bestVersion string
@@ -515,19 +536,40 @@ func (d Discoverer) ResolveDiscovery(ctx context.Context, installedVersion, curr
 
 // ValidatePinnedVersion checks an explicit --release-version against the
 // centralized compatibility policy and the running CLI version. It returns
-// an error when the version is malformed, is not supported by the policy
-// (not the baseline, not reviewed, and no satisfiable minimum-cli-version
-// marker), requires a newer CLI than the running one, or would downgrade
-// the installed worker. A dev/unknown running CLI version never bypasses a
+// an error when the version is malformed (neither a strict stable X.Y.Z nor
+// a strict semver prerelease), is not supported by the policy, requires a
+// newer CLI than the running one, or would downgrade the installed worker
+// under semver precedence (a prerelease ranks below its own stable release,
+// so pinning 0.3.0-rc.1 over an installed 0.3.0 is a downgrade that needs
+// --allow-downgrade). A dev/unknown running CLI version never bypasses a
 // declared minimum-CLI requirement.
 //
+// Prerelease pins follow the lockstep rule: the release notes must carry
+// exactly one minimum-cli-version marker EQUAL to the pinned prerelease
+// version (duplicate markers are already refused by MinimumCLIVersion), and
+// the running CLI must satisfy it under semver precedence — worker
+// X-rc.N needs a CLI at or above X-rc.N, so worker rc.2 cannot be pinned
+// with CLI rc.1. A prerelease version is never authorized through
+// CompatibilityPolicy (SupportsMetadata lists stable versions only); the
+// lockstep marker is the only compatibility path for a prerelease pin.
+//
 // The caller still verifies the release exists and matches checksums through
-// the normal Fetcher.Fetch path. minimumCLI and minimumCLIDeclared come from
-// the release's notes (GitHubRelease.MinimumCLIVersion); pass declared=false
+// the normal Fetcher.Fetch path, and verifies the release metadata (exact
+// tag, not a draft, prerelease flag consistent with the requested suffix)
+// before calling this. minimumCLI and minimumCLIDeclared come from the
+// release's notes (GitHubRelease.MinimumCLIVersion); pass declared=false
 // when the release notes carry no marker.
 func ValidatePinnedVersion(pinned, installedVersion, currentCLIVersion, minimumCLI string, minimumCLIDeclared bool, allowDowngrade bool) error {
-	if !VersionPattern.MatchString(pinned) {
-		return fmt.Errorf("release: invalid version %q (expected X.Y.Z)", pinned)
+	if !ValidReleaseVersion(pinned) {
+		return fmt.Errorf("release: invalid version %q (expected strict X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", pinned)
+	}
+
+	if IsPrerelease(pinned) {
+		// Lockstep rule: an exact prerelease pin is authorized only by a
+		// single minimum-cli-version marker equal to the pinned version.
+		if !minimumCLIDeclared || minimumCLI != pinned {
+			return fmt.Errorf("release: prerelease pin %s requires exactly one minimum-cli-version marker equal to the pinned version (got %q); refusing an unverified prerelease compatibility — the CLI prerelease must be released first or alongside", pinned, minimumCLI)
+		}
 	}
 
 	policyOK := CompatibilityPolicy.SupportsMetadata(pinned)
@@ -550,40 +592,27 @@ func ValidatePinnedVersion(pinned, installedVersion, currentCLIVersion, minimumC
 	return nil
 }
 
-// CompareVersions compares two X.Y.Z versions numerically. It returns -1 when
-// a < b, 0 when equal, +1 when a > b. Non-matching versions compare as
-// strings after numeric parsing fails; callers must validate with
-// VersionPattern first.
+// CompareVersions compares two release versions under semver precedence.
+// It returns -1 when a < b, 0 when equal, +1 when a > b: the numeric core
+// first; a prerelease ranks below the same core's stable release; two
+// prereleases compare identifier by identifier (numeric by value, numeric
+// before alphanumeric, alphanumeric lexically, shorter set first on an
+// equal prefix). Inputs that are not valid release versions compare as
+// plain strings; callers must validate with ValidReleaseVersion (or
+// VersionPattern on stable-only paths) first.
 func CompareVersions(a, b string) int {
-	pa, errA := parseVersion(a)
-	pb, errB := parseVersion(b)
+	pa, errA := parseReleaseVersion(a)
+	pb, errB := parseReleaseVersion(b)
 	if errA != nil || errB != nil {
 		return strings.Compare(a, b)
 	}
 	for i := 0; i < 3; i++ {
-		if pa[i] != pb[i] {
-			if pa[i] < pb[i] {
+		if pa.core[i] != pb.core[i] {
+			if pa.core[i] < pb.core[i] {
 				return -1
 			}
 			return 1
 		}
 	}
-	return 0
-}
-
-// parseVersion splits X.Y.Z into its three numeric components.
-func parseVersion(v string) ([3]int, error) {
-	var out [3]int
-	parts := strings.Split(v, ".")
-	if len(parts) != 3 {
-		return out, fmt.Errorf("invalid version %q", v)
-	}
-	for i, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return out, fmt.Errorf("invalid version component %q", p)
-		}
-		out[i] = n
-	}
-	return out, nil
+	return comparePrerelease(pa.pre, pb.pre)
 }

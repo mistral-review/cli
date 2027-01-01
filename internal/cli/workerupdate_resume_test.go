@@ -98,6 +98,65 @@ func TestResolveInterruptedTargetResumesWithoutDiscovery(t *testing.T) {
 	}
 }
 
+// TestResolveInterruptedPrereleaseTargetResumesFullVersion proves an
+// interrupted update to a prerelease target resumes with the FULL RC string
+// preserved: the by-tag metadata is re-validated (prerelease flag, contract
+// assets, lockstep marker equal to the pending version), no discovery list
+// call happens, a different pin is refused, and the recorded pending string
+// is left untouched.
+func TestResolveInterruptedPrereleaseTargetResumesFullVersion(t *testing.T) {
+	store := setupWorkerUpdateStateWithSteps(t, "0.1.0", map[string]*state.StepRecord{
+		provision.StepDeploy: {
+			Status:       state.StatusFailed,
+			RemoteCalled: true,
+			UpdatedAt:    time.Now(),
+		},
+	})
+	setPendingWorkerVersion(t, store, "0.3.0-rc.1")
+
+	var listCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/mistral-review/workflow/releases/tags/v0.3.0-rc.1", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, workerPrereleaseJSON("v0.3.0-rc.1", true, "minimum-cli-version: 0.3.0-rc.1", release.AssetName("0.3.0-rc.1"), release.ChecksumsFile))
+	})
+	mux.HandleFunc("/repos/mistral-review/workflow/releases", func(w http.ResponseWriter, r *http.Request) {
+		listCalls.Add(1)
+		fmt.Fprint(w, "[]")
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	deps := WorkerUpdateDeps{
+		Store:      store,
+		Discoverer: release.Discoverer{APIBase: srv.URL, HTTP: srv.Client()},
+		CLIVersion: "0.3.0-rc.1",
+	}
+
+	resolution, err := ResolveWorkerVersion(context.Background(), deps, WorkerUpdateOptions{})
+	if err != nil {
+		t.Fatalf("prerelease resume was blocked: %v", err)
+	}
+	if resolution.Status != "pinned" || resolution.Version != "0.3.0-rc.1" {
+		t.Errorf("resume resolution = %+v, want pinned 0.3.0-rc.1", resolution)
+	}
+	if !strings.Contains(resolution.Message, "Resuming interrupted worker update v0.3.0-rc.1") {
+		t.Errorf("resume message = %q, want the full RC string", resolution.Message)
+	}
+	if got := listCalls.Load(); got != 0 {
+		t.Errorf("resume performed discovery list calls = %d, want zero", got)
+	}
+
+	if _, err := ResolveWorkerVersion(context.Background(), deps, WorkerUpdateOptions{PinnedVersion: "0.1.0"}); err == nil || !strings.Contains(err.Error(), "refusing to switch") {
+		t.Errorf("different pin was not refused: %v", err)
+	}
+	st, err := store.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st.Resources.PendingReleaseVersion != "0.3.0-rc.1" {
+		t.Errorf("PendingReleaseVersion = %q, want the full 0.3.0-rc.1 preserved", st.Resources.PendingReleaseVersion)
+	}
+}
+
 func TestRunWorkerUpdateOutcomeDistinguishesUpToDate(t *testing.T) {
 	store := setupWorkerUpdateState(t, "0.1.0")
 	body := "[" + workerReleaseJSON("v0.1.0", "", release.AssetName("0.1.0"), release.ChecksumsFile) + "]"

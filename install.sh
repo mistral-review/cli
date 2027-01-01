@@ -8,7 +8,16 @@
 #
 # Guarantees:
 #   - no root, no sudo: installs into $HOME/.local/bin by default;
-#   - "stable" (latest GitHub release) or a pinned X.Y.Z version;
+#   - "stable" (latest GitHub release) or a pinned version: a stable X.Y.Z or
+#     an exact strict semver prerelease (X.Y.Z-suffix, for example
+#     0.3.0-rc.1) — prereleases are EXACT PINS ONLY, never automatic
+#     candidates;
+#   - every explicit pin is verified against the official release metadata
+#     before anything is downloaded: the exact tag must exist and match,
+#     drafts are always refused, and the release's prerelease flag must be
+#     consistent with the requested suffix (a stable pin can never consume a
+#     prerelease release, and a prerelease pin requires metadata marked
+#     prerelease);
 #   - macOS (darwin) and Linux, amd64 and arm64, detected automatically;
 #   - SHA256 is verified against the release's checksums.txt BEFORE
 #     extraction; any failure (download, missing entry, mismatch, corrupt
@@ -19,7 +28,8 @@
 #
 # Environment overrides (also used by tests/install/run.sh with local
 # fixtures — no network):
-#   MISTRAL_REVIEW_VERSION      pinned version X.Y.Z (default: stable)
+#   MISTRAL_REVIEW_VERSION      pinned version X.Y.Z or exact prerelease
+#                               X.Y.Z-suffix (default: stable)
 #   MISTRAL_REVIEW_INSTALL_DIR  install directory (default: $HOME/.local/bin)
 #   MISTRAL_REVIEW_BASE_URL     release download base
 #                               (default: https://github.com/mistral-review/cli/releases/download)
@@ -51,13 +61,16 @@ info() {
 
 usage() {
   cat <<'EOF'
-usage: sh install.sh [--version X.Y.Z] [--help]
+usage: sh install.sh [--version VERSION] [--help]
 
 Installs the mistral-review CLI binary for this platform into
 $HOME/.local/bin (override with MISTRAL_REVIEW_INSTALL_DIR), without sudo.
 
-  --version X.Y.Z   install a pinned release instead of the latest stable
-  --help            show this help
+  --version VERSION   install a pinned release instead of the latest stable:
+                      a stable X.Y.Z or an exact strict semver prerelease
+                      (X.Y.Z-suffix, for example 0.3.0-rc.1). Prereleases
+                      are exact pins only, never automatic candidates.
+  --help              show this help
 
 Environment: MISTRAL_REVIEW_VERSION, MISTRAL_REVIEW_INSTALL_DIR,
 MISTRAL_REVIEW_BASE_URL, MISTRAL_REVIEW_API_URL (see the header comments).
@@ -137,19 +150,112 @@ OS=$(detect_os)
 ARCH=$(detect_arch)
 
 # ---- version ----------------------------------------------------------------
+# json_field <json> <field> prints the value of a flat top-level JSON field
+# (string values unquoted, booleans as true/false). Two portable BRE
+# expressions: the first matches quoted string values, the second unquoted
+# ones; the first matching output line wins. The release metadata responses
+# parsed here are flat objects whose values never contain commas or quotes.
+json_field() {
+  printf '%s' "$1" | sed -n \
+    -e "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" \
+    -e "s/.*\"$2\"[[:space:]]*:[[:space:]]*\([^,}\"]*\).*/\1/p" \
+    | head -n 1
+}
+
+# Automatic resolution is STABLE-ONLY: /releases/latest excludes drafts and
+# prereleases server-side, and the flags plus the tag shape are re-checked
+# here (defense in depth). An explicit pin may additionally carry a strict
+# semver prerelease suffix and is verified against the official release
+# metadata below before anything is downloaded.
+PINNED=0
 case "$VERSION" in
   stable|"")
     info "resolving the latest stable release via $API_URL/releases/latest"
-    tag=$(curl -fsSL "$API_URL/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-      | head -n 1)
+    latest_json=$(curl -fsSL "$API_URL/releases/latest") \
+      || fail "could not resolve the latest release; pin a version with MISTRAL_REVIEW_VERSION=X.Y.Z"
+    tag=$(json_field "$latest_json" tag_name)
     [ -n "$tag" ] || fail "could not resolve the latest release; pin a version with MISTRAL_REVIEW_VERSION=X.Y.Z"
+    if [ "$(json_field "$latest_json" draft)" = "true" ] || [ "$(json_field "$latest_json" prerelease)" = "true" ]; then
+      fail "the latest release $tag is a draft or prerelease; automatic resolution installs stable releases only — pin an exact version explicitly"
+    fi
     VERSION=${tag#v}
+    case "$VERSION" in
+      *-*) fail "the latest release tag '$tag' carries a prerelease suffix; automatic resolution installs stable releases only — pin an exact version explicitly" ;;
+    esac
     info "latest stable release is $VERSION"
     ;;
+  *)
+    PINNED=1
+    ;;
 esac
-printf '%s\n' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
-  || fail "invalid version '$VERSION' (expected X.Y.Z)"
+
+# Strict version shape: a strict stable X.Y.Z (no leading zeros in any core
+# component), or a strict semver prerelease X.Y.Z-suffix — dot-separated
+# non-empty [0-9A-Za-z-] identifiers, no leading zeros on purely numeric
+# identifiers, no build metadata. The same grammar is enforced by every pin
+# acceptance point (installer, self-update, setup/update --release-version,
+# Fetch).
+case "$VERSION" in
+  *+*) fail "invalid version '$VERSION' (build metadata is not allowed)" ;;
+esac
+if printf '%s\n' "$VERSION" | grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+  :
+elif printf '%s\n' "$VERSION" | grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'; then
+  # Semver 2.0.0 section 9: purely numeric prerelease identifiers must not
+  # carry leading zeros. The shape regex above already restricted the
+  # suffix to [0-9A-Za-z.-], so word splitting here cannot glob.
+  suffix=${VERSION#*-}
+  old_ifs=$IFS
+  IFS=.
+  for ident in $suffix; do
+    case "$ident" in
+      ''|*[!0-9A-Za-z-]*)
+        IFS=$old_ifs
+        fail "invalid version '$VERSION' (malformed prerelease identifier '$ident')"
+        ;;
+      0*)
+        case "$ident" in
+          *[!0-9]*) : ;; # alphanumeric identifier: leading zero is fine
+          *)
+            if [ "$ident" != "0" ]; then
+              IFS=$old_ifs
+              fail "invalid version '$VERSION' (numeric prerelease identifier '$ident' has a leading zero)"
+            fi
+            ;;
+        esac
+        ;;
+    esac
+  done
+  IFS=$old_ifs
+else
+  fail "invalid version '$VERSION' (expected strict X.Y.Z or a strict prerelease X.Y.Z-suffix)"
+fi
+
+# An explicit pin is verified against the official release metadata before
+# anything is downloaded: the exact tag must exist and match, drafts are
+# always refused, and the release's prerelease flag must be consistent with
+# the requested version suffix.
+if [ "$PINNED" = "1" ]; then
+  info "verifying release metadata for v$VERSION via $API_URL/releases/tags/v$VERSION"
+  meta_json=$(curl -fsSL "$API_URL/releases/tags/v$VERSION") \
+    || fail "could not verify release v$VERSION via the API (does the release exist? check the version and MISTRAL_REVIEW_API_URL)"
+  meta_tag=$(json_field "$meta_json" tag_name)
+  [ "$meta_tag" = "v$VERSION" ] \
+    || fail "release metadata tag mismatch for v$VERSION (the API returned '$meta_tag'); refusing unverifiable metadata"
+  [ "$(json_field "$meta_json" draft)" != "true" ] \
+    || fail "release v$VERSION is a draft; drafts are never installed"
+  meta_prerelease=$(json_field "$meta_json" prerelease)
+  case "$VERSION" in
+    *-*)
+      [ "$meta_prerelease" = "true" ] \
+        || fail "release v$VERSION is not marked as a prerelease; a prerelease pin requires release metadata marked prerelease — refusing mismatched metadata"
+      ;;
+    *)
+      [ "$meta_prerelease" != "true" ] \
+        || fail "release v$VERSION is marked as a prerelease; a stable pin cannot consume a prerelease release — pin the exact prerelease version explicitly instead"
+      ;;
+  esac
+fi
 
 ASSET="mistral-review_${VERSION}_${OS}_${ARCH}.tar.gz"
 

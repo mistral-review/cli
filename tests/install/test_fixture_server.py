@@ -69,7 +69,10 @@ class FixtureServerBindTest(unittest.TestCase):
             body = self.fetch_latest(server.server_address[1])
         finally:
             socket.getfqdn = original
-        self.assertEqual(body, {"tag_name": "v1.2.4"})
+        self.assertEqual(
+            body,
+            {"tag_name": "v1.2.4", "draft": False, "prerelease": False},
+        )
         self.assertEqual(server.server_name, "127.0.0.1")
         self.assertEqual(server.server_port, server.server_address[1])
 
@@ -89,7 +92,10 @@ class FixtureServerBindTest(unittest.TestCase):
             elapsed = time.monotonic() - started
         finally:
             socket.getfqdn = original
-        self.assertEqual(body, {"tag_name": "v1.2.4"})
+        self.assertEqual(
+            body,
+            {"tag_name": "v1.2.4", "draft": False, "prerelease": False},
+        )
         self.assertLess(
             elapsed,
             STARTUP_BUDGET_SECONDS,
@@ -154,11 +160,89 @@ class FixtureServerBindTest(unittest.TestCase):
                     os.path.exists(marker),
                     "sitecustomize shim was not loaded: the stall was never injected",
                 )
-                self.assertEqual(self.fetch_latest(port), {"tag_name": "v1.2.4"})
+                self.assertEqual(
+                    self.fetch_latest(port),
+                    {"tag_name": "v1.2.4", "draft": False, "prerelease": False},
+                )
             finally:
                 proc.kill()
                 proc.wait()
                 proc.stdout.close()
+
+
+class FixtureServerRoutesTest(unittest.TestCase):
+    """Route tests for the release-metadata endpoints the installers use:
+    the default latest response, the latest.json override, and exact-tag
+    metadata with 404 when absent."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        with open(os.path.join(self.root, "latest.txt"), "w", encoding="utf-8") as handle:
+            handle.write("1.2.4\n")
+        os.makedirs(os.path.join(self.root, "meta"))
+        with open(os.path.join(self.root, "meta", "v1.2.3.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"tag_name": "v1.2.3", "draft": false, "prerelease": false}')
+        with open(os.path.join(self.root, "meta", "v1.3.0-rc.1.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"tag_name": "v1.3.0-rc.1", "draft": false, "prerelease": true}')
+        fixture_server.FixtureHandler.root = self.root
+        fixture_server.FixtureHandler.latest = "1.2.4"
+
+    def start_server(self):
+        server = fixture_server.FixtureHTTPServer(("127.0.0.1", 0), fixture_server.FixtureHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def fetch(self, port, path):
+        url = "http://127.0.0.1:%d%s" % (port, path)
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                return response.status, response.read().decode("utf-8")
+        except urllib.error.HTTPError as error:
+            return error.code, error.read().decode("utf-8")
+
+    def test_latest_default_includes_stable_flags(self):
+        server = self.start_server()
+        status, body = self.fetch(server.server_address[1], fixture_server.API_LATEST_PATH)
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            json.loads(body),
+            {"tag_name": "v1.2.4", "draft": False, "prerelease": False},
+        )
+
+    def test_latest_override_served_verbatim(self):
+        with open(os.path.join(self.root, "latest.json"), "w", encoding="utf-8") as handle:
+            handle.write('{"tag_name": "v9.9.9-rc.1", "draft": false, "prerelease": true}')
+        server = self.start_server()
+        status, body = self.fetch(server.server_address[1], fixture_server.API_LATEST_PATH)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["prerelease"], True)
+        self.assertEqual(json.loads(body)["tag_name"], "v9.9.9-rc.1")
+
+    def test_tag_metadata_served_and_absent_tag_404(self):
+        server = self.start_server()
+        port = server.server_address[1]
+        status, body = self.fetch(port, fixture_server.API_TAGS_PREFIX + "v1.2.3")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["tag_name"], "v1.2.3")
+        self.assertEqual(json.loads(body)["prerelease"], False)
+        status, body = self.fetch(port, fixture_server.API_TAGS_PREFIX + "v1.3.0-rc.1")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["prerelease"], True)
+        status, _ = self.fetch(port, fixture_server.API_TAGS_PREFIX + "v9.9.9")
+        self.assertEqual(status, 404)
+
+    def test_tag_metadata_refuses_root_escape(self):
+        server = self.start_server()
+        port = server.server_address[1]
+        status, _ = self.fetch(port, fixture_server.API_TAGS_PREFIX + "..%2F..%2Fetc%2Fpasswd")
+        self.assertEqual(status, 404)
+        status, _ = self.fetch(port, fixture_server.API_TAGS_PREFIX + "../latest")
+        self.assertEqual(status, 404)
 
 
 if __name__ == "__main__":

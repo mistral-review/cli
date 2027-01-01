@@ -2,9 +2,13 @@
 #
 # Publication happens only through the manual workflow in
 # .github/workflows/release.yaml (workflow_dispatch from main + double-entry
-# confirmation), from a stable tag vX.Y.Z contained in main.
-# See docs/distribution.md for the full process and docs/release-contract.md
-# for the artifact contract.
+# confirmation), from a tag vX.Y.Z (stable) or vX.Y.Z-suffix (an exact strict
+# semver prerelease such as v0.3.0-rc.1) contained in main. Asset names and
+# the injected CLI version embed the full version verbatim, so a prerelease
+# tag builds mistral-review_0.3.0-rc.1_<os>_<arch> archives whose binary
+# reports 0.3.0-rc.1; the publish job marks the GitHub release as a
+# prerelease honestly. See docs/distribution.md for the full process and
+# docs/release-contract.md for the artifact contract.
 #
 # GoReleaser only BUILDS here: the release workflow's read-only build job runs
 # `goreleaser release --skip=publish`, and the release pipe is disabled below

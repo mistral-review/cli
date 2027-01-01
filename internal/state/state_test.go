@@ -36,6 +36,39 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStateRoundTripPreservesPrereleaseVersions proves the full RC version
+// string survives a save/load round trip in every version-bearing field:
+// active release, pending update target, work directory and archive path.
+// Pending, resume and rollback logic keys off these exact strings.
+func TestStateRoundTripPreservesPrereleaseVersions(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(filepath.Join(dir, "home"))
+	st := NewState(time.Now())
+	st.Resources.ReleaseVersion = "0.3.0-rc.1"
+	st.Resources.PendingReleaseVersion = "0.3.0-rc.2"
+	st.Resources.WorkDir = filepath.Join(dir, "releases", "work", "0.3.0-rc.1")
+	st.Resources.ArchivePath = filepath.Join(dir, "releases", "archives", "mistral-review_0.3.0-rc.1_darwin_arm64.tar.gz")
+	if err := store.Save(st); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if loaded.Resources.ReleaseVersion != "0.3.0-rc.1" {
+		t.Errorf("ReleaseVersion = %q, want the full 0.3.0-rc.1", loaded.Resources.ReleaseVersion)
+	}
+	if loaded.Resources.PendingReleaseVersion != "0.3.0-rc.2" {
+		t.Errorf("PendingReleaseVersion = %q, want the full 0.3.0-rc.2", loaded.Resources.PendingReleaseVersion)
+	}
+	if loaded.Resources.WorkDir != st.Resources.WorkDir {
+		t.Errorf("WorkDir = %q, want %q", loaded.Resources.WorkDir, st.Resources.WorkDir)
+	}
+	if loaded.Resources.ArchivePath != st.Resources.ArchivePath {
+		t.Errorf("ArchivePath = %q, want %q", loaded.Resources.ArchivePath, st.Resources.ArchivePath)
+	}
+}
+
 func TestFilePermissions(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStore(filepath.Join(dir, "home"))
@@ -536,5 +569,44 @@ func unwrap(err error) error {
 			return err
 		}
 		err = u.Unwrap()
+	}
+}
+
+// TestWipeRemovesPrereleaseReleaseFiles proves Wipe removes the extraction
+// directories and archives of an exact prerelease worker pin (version-shaped
+// names carry the suffix verbatim) while still preserving third-party
+// entries.
+func TestWipeRemovesPrereleaseReleaseFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	store := NewStore(dir)
+	if err := store.Save(NewState(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite(filepath.Join(dir, "releases", "archives", "mistral-review-workflow_0.3.0-rc.1.tar.gz"), "archive")
+	mustWrite(filepath.Join(dir, "releases", "work", "0.3.0-rc.1", "mistral.json"), "{}")
+	mustWrite(filepath.Join(dir, "releases", "work", "not-a-version", "keep.txt"), "keep")
+
+	if err := store.Wipe(); err != nil {
+		t.Fatalf("wipe: %v", err)
+	}
+	for _, gone := range []string{
+		filepath.Join(dir, "releases", "archives", "mistral-review-workflow_0.3.0-rc.1.tar.gz"),
+		filepath.Join(dir, "releases", "work", "0.3.0-rc.1"),
+	} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("prerelease release file %s should be removed", gone)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "releases", "work", "not-a-version", "keep.txt")); err != nil {
+		t.Errorf("third-party file should be preserved: %v", err)
 	}
 }

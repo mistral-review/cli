@@ -534,8 +534,32 @@ func (e *Engine) narrateDNSRetries(ctx context.Context) {
 
 // Setup runs the full provisioning sequence, resuming from persisted state.
 func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
+	// An empty requested version means no explicit pin: resume the recorded
+	// installation when one exists, otherwise install the default release.
+	// A plain `mistral-review setup` rerun therefore resumes the exact
+	// recorded version — stable or prerelease, full string preserved —
+	// instead of requesting the default and either tripping the downgrade
+	// guard below or silently redeploying an older worker. The guard still
+	// refuses an EXPLICIT pin older than the recorded version: an absent
+	// pin always resolves to the recorded version, never below it.
 	if opts.ReleaseVersion == "" {
-		opts.ReleaseVersion = DefaultReleaseVersion
+		opts.ReleaseVersion = e.st.Resources.ReleaseVersion
+		if opts.ReleaseVersion == "" {
+			opts.ReleaseVersion = DefaultReleaseVersion
+		}
+	}
+	// The grammar gate accepts strict stable and prerelease versions. An
+	// explicit setup --release-version pin is validated against the official
+	// release metadata and the compatibility policy by the CLI before the
+	// engine runs (internal/cli validateSetupPin, sharing
+	// validatePinnedWorkerRelease with the update pin path). This backstop
+	// refuses an explicit downgrade below the recorded version, stable or
+	// prerelease, with full version strings preserved.
+	if !release.ValidReleaseVersion(opts.ReleaseVersion) {
+		return fmt.Errorf("setup: invalid worker release version %q (expected strict X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", opts.ReleaseVersion)
+	}
+	if recorded := e.st.Resources.ReleaseVersion; recorded != "" && release.CompareVersions(opts.ReleaseVersion, recorded) < 0 {
+		return fmt.Errorf("setup: requested worker v%s is older than the recorded v%s; refusing to downgrade through setup — use `mistral-review update --release-version %s --allow-downgrade` to change versions deliberately", opts.ReleaseVersion, recorded, opts.ReleaseVersion)
 	}
 	e.fromDisk = opts.FromDisk
 	e.narrateDNSRetries(ctx)
@@ -704,8 +728,8 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 	if opts.ReleaseVersion == "" {
 		return fmt.Errorf("update: a target release version is required (e.g. --release-version 0.1.1)")
 	}
-	if !release.VersionPattern.MatchString(opts.ReleaseVersion) {
-		return fmt.Errorf("update: invalid target release version %q (expected X.Y.Z)", opts.ReleaseVersion)
+	if !release.ValidReleaseVersion(opts.ReleaseVersion) {
+		return fmt.Errorf("update: invalid target release version %q (expected X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", opts.ReleaseVersion)
 	}
 
 	e.updateRun = true

@@ -9,12 +9,15 @@
 # dispatch ref other than refs/heads/main, loudly.
 #
 # Publication requires ALL of the following (see docs/distribution.md):
-#   1. dispatch from refs/heads/main only, with `version` (X.Y.Z) and
+#   1. dispatch from refs/heads/main only, with `version` (a stable X.Y.Z or
+#      an exact strict semver prerelease X.Y.Z-suffix such as 0.3.0-rc.1) and
 #      `confirm` (the same version re-typed) — the manual double entry;
 #   2. the validate job (contents: read) proves confirm == version, that the
-#      version is a strict stable X.Y.Z, that the tag vX.Y.Z exists, resolves
-#      it to an exact commit SHA (annotated tags peeled) and proves that
-#      commit is contained in origin/main;
+#      version is a strict semver version (stable X.Y.Z or prerelease
+#      X.Y.Z-suffix: dot-separated [0-9A-Za-z-] identifiers, no leading zeros
+#      on numeric identifiers, no build metadata), that the tag v<version>
+#      exists, resolves it to an exact commit SHA (annotated tags peeled) and
+#      proves that commit is contained in origin/main;
 #   3. the build job (contents: read — read-only) checks out that exact SHA
 #      (never a tag or branch name, which could be ambiguous), runs build,
 #      vet and the race-enabled tests, then runs GoReleaser ONCE with
@@ -41,7 +44,11 @@
 #      included) and the commit's containment in main, refuses to replace an
 #      existing GitHub Release or OCI tag, re-verifies the checksums, then
 #      publishes the exact same bytes via `gh release create --verify-tag`
-#      and ORAS to ghcr.io/mistral-review/mistral-review:X.Y.Z.
+#      (marked --prerelease exactly when the version carries a prerelease
+#      suffix — a prerelease line is never published as a stable release and
+#      no stable tag is created for it) and ORAS to
+#      ghcr.io/mistral-review/mistral-review:<version> (the exact version
+#      string, suffix included).
 #
 # The `release` environment applies whatever protection rules the repository
 # configures. As of writing NONE are configured (no required reviewers), so
@@ -59,7 +66,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Stable version to publish, X.Y.Z (tag vX.Y.Z must already exist on main)"
+        description: "Version to publish: stable X.Y.Z or an exact strict semver prerelease X.Y.Z-suffix (tag v<version> must already exist on main)"
         required: true
         type: string
       confirm:
@@ -117,11 +124,31 @@ jobs:
             exit 1
           fi
 
-          # 2. Strict stable semver only: X.Y.Z, no leading zeros, no
-          #    prerelease or build suffix.
-          if [[ ! "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::Version '$INPUT_VERSION' is not a strict stable X.Y.Z version."
+          # 2. Strict semver only: a stable X.Y.Z or an exact prerelease
+          #    X.Y.Z-suffix — dot-separated non-empty [0-9A-Za-z-]
+          #    identifiers, no leading zeros on purely numeric identifiers,
+          #    no build metadata. Automatic discovery elsewhere in the CLI
+          #    stays stable-only; a prerelease is published only through
+          #    this explicit dispatch.
+          if [[ ! "$INPUT_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Version '$INPUT_VERSION' is not a strict semver version (stable X.Y.Z or prerelease X.Y.Z-suffix)."
             exit 1
+          fi
+          if [[ "$INPUT_VERSION" == *+* ]]; then
+            echo "::error::Version '$INPUT_VERSION' carries build metadata, which release tags never do."
+            exit 1
+          fi
+          # Semver 2.0.0 section 9: purely numeric prerelease identifiers
+          # must not carry leading zeros.
+          if [[ "$INPUT_VERSION" == *-* ]]; then
+            suffix="${INPUT_VERSION#*-}"
+            IFS='.' read -ra identifiers <<< "$suffix"
+            for ident in "${identifiers[@]}"; do
+              if [[ "$ident" =~ ^[0-9]+$ && "$ident" != "0" && "$ident" == 0* ]]; then
+                echo "::error::Version '$INPUT_VERSION' has a numeric prerelease identifier '$ident' with a leading zero."
+                exit 1
+              fi
+            done
           fi
 
           # 3. The tag must exist...
@@ -410,6 +437,25 @@ jobs:
         with:
           name: mistral-review-dist
           path: dist
+      - name: Refuse latest aliases (exact-version publication only)
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Publication is exact-version only: neither the GitHub Release
+          # nor the OCI artifact may ever be pushed under an alias such as
+          # "latest" or "stable". GitHub's releases/latest therefore keeps
+          # resolving to stable releases only (a prerelease is marked
+          # --prerelease and never becomes the latest release), and no
+          # "latest" container tag is ever created or updated — a
+          # prerelease line is reachable exclusively through its exact
+          # version tag, on the registry as on GitHub.
+          case "$VERSION" in
+            ""|latest|stable|edge)
+              echo "::error::Refusing to publish the alias '$VERSION'. Releases are published under their exact version only."
+              exit 1
+              ;;
+          esac
       - name: Revalidate tag -> SHA (annotated tags included) via the API
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -538,12 +584,20 @@ jobs:
           cd dist
           # --verify-tag: gh aborts if the tag does not exist on the remote.
           # The files are the exact bytes built by the read-only build job —
-          # nothing is rebuilt or re-packaged here.
-          gh release create "v$VERSION" ./*.tar.gz ./*.zip ./checksums.txt \
-            --repo "$REPO" \
-            --verify-tag \
-            --title "mistral-review v$VERSION" \
-            --notes "mistral-review CLI v$VERSION. Verify downloads against checksums.txt before use (see docs/distribution.md)."
+          # nothing is rebuilt or re-packaged here. A prerelease version
+          # (X.Y.Z-suffix, already shape-validated by the validate job) is
+          # published honestly marked as a prerelease; a stable version is
+          # published as a stable release. No stable tag or release is
+          # created for a prerelease line.
+          args=(release create "v$VERSION" ./*.tar.gz ./*.zip ./checksums.txt
+            --repo "$REPO"
+            --verify-tag
+            --title "mistral-review v$VERSION"
+            --notes "mistral-review CLI v$VERSION. Verify downloads against checksums.txt before use (see docs/distribution.md).")
+          case "$VERSION" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh "${args[@]}"
       - name: Push the SAME dist files to ghcr.io as an OCI artifact (no rebuild)
         env:
           VERSION: ${{ needs.validate.outputs.version }}
@@ -551,6 +605,11 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          # The OCI tag is the exact version string, prerelease suffix
+          # included (for example 0.3.0-rc.1) — never a stable lookalike
+          # and never the alias "latest": no latest container tag is
+          # created or updated by this workflow, so container consumers
+          # pinning a prerelease do so by exact version only.
           oras push "ghcr.io/mistral-review/mistral-review:${VERSION}" \
             --artifact-type "application/vnd.mistral-review.dist.v1" \
             --annotation "org.opencontainers.image.title=mistral-review" \

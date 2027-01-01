@@ -430,9 +430,9 @@ func newFakeServices(t *testing.T) *fakeServices {
 	fs.mistralSrv = httptest.NewServer(iMux)
 	t.Cleanup(fs.mistralSrv.Close)
 
-	// --- Fake release server (v0.1.0 and v0.1.1) ---
+	// --- Fake release server (v0.1.0, v0.1.1 and the v0.3.0-rc.1 prerelease) ---
 	rMux := http.NewServeMux()
-	for _, version := range []string{"0.1.0", "0.1.1"} {
+	for _, version := range []string{"0.1.0", "0.1.1", "0.3.0-rc.1"} {
 		version := version
 		archive := buildArchive(t, map[string]string{"mistral.json": testManifest, "apps/worker/main.py": "print('v" + version + "')"})
 		sum := sha256.Sum256(archive)
@@ -1454,6 +1454,36 @@ func TestUpdateFailedDeployKeepsActiveState(t *testing.T) {
 	}
 }
 
+// TestUpdateFailedDeployKeepsActiveStatePrerelease mirrors the stable
+// failed-deploy guarantee for a prerelease target: the active installation
+// stays untouched and the pending target preserves the FULL RC string for a
+// later resume.
+func TestUpdateFailedDeployKeepsActiveStatePrerelease(t *testing.T) {
+	h := newHarness(t)
+	engine := h.newEngine(t)
+	if err := h.runSetup(t, engine); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	st, _ := h.store.Load()
+	oldVersion, oldWorkDir, oldSHA := st.Resources.ReleaseVersion, st.Resources.WorkDir, st.Resources.ReleaseSHA256
+
+	h.deps.Deploy = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
+		return "", fmt.Errorf("deploy boom")
+	}
+	engine2 := h.newEngine(t)
+	if err := engine2.Update(context.Background(), UpdateOptions{ReleaseVersion: "0.3.0-rc.1", FromDisk: true}); err == nil {
+		t.Fatal("expected update failure")
+	}
+	st2, _ := h.store.Load()
+	if st2.Resources.ReleaseVersion != oldVersion || st2.Resources.WorkDir != oldWorkDir || st2.Resources.ReleaseSHA256 != oldSHA {
+		t.Errorf("active state changed despite the failed prerelease update: version=%q workdir=%q",
+			st2.Resources.ReleaseVersion, st2.Resources.WorkDir)
+	}
+	if st2.Resources.PendingReleaseVersion != "0.3.0-rc.1" {
+		t.Errorf("PendingReleaseVersion = %q, want the full 0.3.0-rc.1 preserved for resume", st2.Resources.PendingReleaseVersion)
+	}
+}
+
 func TestUpdateRefusesAbsentOrIncoherentTarget(t *testing.T) {
 	for name, mutate := range map[string]func(*state.State){
 		"absent block": func(st *state.State) { st.Resources.DeploymentBlock = nil },
@@ -1913,4 +1943,207 @@ func seedConfigTarget(t *testing.T, engine *Engine, org, workspace string) {
 	a := engine.answers()
 	a.Organization = org
 	a.Workspace = workspace
+}
+
+// TestSetupPrereleaseRecordsFullVersionString proves the engine setup path
+// accepts a strict prerelease version (validated upstream by the CLI pin
+// path) and records the FULL version string verbatim in the release version,
+// work directory and archive path — no truncation of the RC suffix.
+func TestSetupPrereleaseRecordsFullVersionString(t *testing.T) {
+	h := newHarness(t)
+	engine := h.newEngine(t)
+	if err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: "0.3.0-rc.1", FromDisk: true}); err != nil {
+		t.Fatalf("prerelease setup refused: %v", err)
+	}
+	st, err := h.store.Load()
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st.Resources.ReleaseVersion != "0.3.0-rc.1" {
+		t.Errorf("ReleaseVersion = %q, want the full 0.3.0-rc.1", st.Resources.ReleaseVersion)
+	}
+	if !strings.Contains(st.Resources.WorkDir, "0.3.0-rc.1") {
+		t.Errorf("WorkDir = %q, want it to contain the full RC version", st.Resources.WorkDir)
+	}
+	if !strings.Contains(st.Resources.ArchivePath, "0.3.0-rc.1") {
+		t.Errorf("ArchivePath = %q, want it to contain the full RC version", st.Resources.ArchivePath)
+	}
+	if len(h.fs.deployCalls) == 0 {
+		t.Error("the prerelease setup should have deployed")
+	}
+}
+
+// TestSetupRefusesDowngradeBelowRecorded proves the setup backstop: a setup
+// never silently downgrades the recorded worker, stable or prerelease, and
+// the recorded state is preserved. Deliberate version changes go through
+// update --release-version --allow-downgrade.
+func TestSetupRefusesDowngradeBelowRecorded(t *testing.T) {
+	t.Run("recorded prerelease vs requested stable", func(t *testing.T) {
+		h := newHarness(t)
+		engine := h.newEngine(t)
+		if err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: "0.3.0-rc.1", FromDisk: true}); err != nil {
+			t.Fatalf("prerelease setup: %v", err)
+		}
+		deploysBefore := len(h.fs.deployCalls)
+		engine2 := h.newEngine(t)
+		err := engine2.Setup(context.Background(), SetupOptions{ReleaseVersion: "0.1.0", FromDisk: true})
+		if err == nil || !strings.Contains(err.Error(), "refusing to downgrade through setup") {
+			t.Fatalf("expected a downgrade refusal, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "mistral-review update --release-version 0.1.0 --allow-downgrade") {
+			t.Errorf("refusal should point at the deliberate update path: %v", err)
+		}
+		if len(h.fs.deployCalls) != deploysBefore {
+			t.Error("no deploy may happen for a refused setup downgrade")
+		}
+		st, loadErr := h.store.Load()
+		if loadErr != nil {
+			t.Fatalf("load state: %v", loadErr)
+		}
+		if st.Resources.ReleaseVersion != "0.3.0-rc.1" {
+			t.Errorf("recorded version changed despite the refusal: %q", st.Resources.ReleaseVersion)
+		}
+	})
+	t.Run("recorded stable vs requested older stable", func(t *testing.T) {
+		h := newHarness(t)
+		engine := h.newEngine(t)
+		if err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: "0.1.1", FromDisk: true}); err != nil {
+			t.Fatalf("setup 0.1.1: %v", err)
+		}
+		engine2 := h.newEngine(t)
+		err := engine2.Setup(context.Background(), SetupOptions{ReleaseVersion: "0.1.0", FromDisk: true})
+		if err == nil || !strings.Contains(err.Error(), "refusing to downgrade through setup") {
+			t.Fatalf("expected a downgrade refusal, got %v", err)
+		}
+		st, loadErr := h.store.Load()
+		if loadErr != nil {
+			t.Fatalf("load state: %v", loadErr)
+		}
+		if st.Resources.ReleaseVersion != "0.1.1" {
+			t.Errorf("recorded version changed despite the refusal: %q", st.Resources.ReleaseVersion)
+		}
+	})
+}
+
+// TestSetupPlainRerunResumesAfterFailedDeploy proves the plain-rerun resume
+// contract at the engine level: an explicit pin (stable or prerelease) whose
+// deploy step failed is resumed by a PLAIN rerun (empty requested version)
+// at the recorded version — the rerun performs exactly one deploy, of the
+// same pinned work directory, the full version string is preserved, and no
+// erroneous downgrade refusal fires. The explicit-pin downgrade guard is
+// untouched (covered by TestSetupRefusesDowngradeBelowRecorded).
+func TestSetupPlainRerunResumesAfterFailedDeploy(t *testing.T) {
+	for _, pin := range []string{"0.1.1", "0.3.0-rc.1"} {
+		t.Run(pin, func(t *testing.T) {
+			h := newHarness(t)
+			realDeploy := h.deps.Deploy
+			h.deps.Deploy = func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
+				return "", fmt.Errorf("deploy boom")
+			}
+			engine := h.newEngine(t)
+			if err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: pin, FromDisk: true}); err == nil {
+				t.Fatal("expected the pinned setup to fail at the deploy step")
+			}
+			// The release step recorded the pin before the deploy failed.
+			st, err := h.store.Load()
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if st.Resources.ReleaseVersion != pin {
+				t.Fatalf("recorded version = %q, want the full pin %q", st.Resources.ReleaseVersion, pin)
+			}
+
+			// Plain rerun: no version requested. It must resolve to the
+			// recorded pin, not refuse and not fall back to the default.
+			h.deps.Deploy = realDeploy
+			engine2 := h.newEngine(t)
+			if err := engine2.Setup(context.Background(), SetupOptions{FromDisk: true}); err != nil {
+				t.Fatalf("plain rerun refused or failed: %v", err)
+			}
+			if len(h.fs.deployCalls) != 1 {
+				t.Fatalf("deploy calls after the rerun = %d, want exactly 1 (the retry)", len(h.fs.deployCalls))
+			}
+			if !strings.Contains(h.fs.deployCalls[0].workDir, pin) {
+				t.Errorf("rerun deployed workDir %q, want it to carry the pinned version %q (no fallback to the default worker)", h.fs.deployCalls[0].workDir, pin)
+			}
+			st2, err := h.store.Load()
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if st2.Resources.ReleaseVersion != pin {
+				t.Errorf("recorded version after the rerun = %q, want the full pin %q preserved", st2.Resources.ReleaseVersion, pin)
+			}
+		})
+	}
+}
+
+// TestSetupPlainRerunOnCompletedInstall proves a plain rerun (empty requested
+// version) on a COMPLETED pinned install — stable or prerelease — resumes
+// without any erroneous downgrade refusal: every completed stage skips, no
+// new deploy happens (the total stays at the initial setup's single deploy),
+// and the recorded full version string is preserved.
+func TestSetupPlainRerunOnCompletedInstall(t *testing.T) {
+	for _, pin := range []string{"0.1.1", "0.3.0-rc.1"} {
+		t.Run(pin, func(t *testing.T) {
+			h := newHarness(t)
+			engine := h.newEngine(t)
+			if err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: pin, FromDisk: true}); err != nil {
+				t.Fatalf("pinned setup: %v", err)
+			}
+			if len(h.fs.deployCalls) != 1 {
+				t.Fatalf("initial setup deploy calls = %d, want 1", len(h.fs.deployCalls))
+			}
+
+			engine2 := h.newEngine(t)
+			if err := engine2.Setup(context.Background(), SetupOptions{FromDisk: true}); err != nil {
+				t.Fatalf("plain rerun on a completed install refused or failed: %v", err)
+			}
+			if len(h.fs.deployCalls) != 1 {
+				t.Errorf("plain rerun deployed again: total deploy calls = %d, want 1 (completed stages skip, no redeploy)", len(h.fs.deployCalls))
+			}
+			st, err := h.store.Load()
+			if err != nil {
+				t.Fatalf("load state: %v", err)
+			}
+			if st.Resources.ReleaseVersion != pin {
+				t.Errorf("recorded version after the rerun = %q, want the full pin %q preserved", st.Resources.ReleaseVersion, pin)
+			}
+		})
+	}
+}
+
+// TestSetupRefusesMalformedWorkerPin proves the setup version gate refuses
+// malformed versions (including malformed prerelease shapes and non-strict
+// cores with leading zeros) up front.
+func TestSetupRefusesMalformedWorkerPin(t *testing.T) {
+	for _, v := range []string{"0.3.0-rc..1", "0.3.0-01", "latest", "v0.3.0", "01.2.3", "1.2.03", "0.3.0-rc.1+build"} {
+		h := newHarness(t)
+		engine := h.newEngine(t)
+		err := engine.Setup(context.Background(), SetupOptions{ReleaseVersion: v, FromDisk: true})
+		if err == nil || !strings.Contains(err.Error(), "invalid worker release version") {
+			t.Errorf("version %q: expected an invalid-version refusal, got %v", v, err)
+		}
+	}
+}
+
+// TestUpdateAcceptsPrereleaseTargetShape proves the engine update gate
+// accepts a strict semver prerelease target (the pin itself is validated
+// upstream by the CLI resolution layer): the run gets past version
+// validation and fails later at the release fetch, never at the gate.
+func TestUpdateAcceptsPrereleaseTargetShape(t *testing.T) {
+	h := newHarness(t)
+	engine := h.newEngine(t)
+	if err := h.runSetup(t, engine); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	engine2 := h.newEngine(t)
+	// 0.3.0-rc.9 is a valid prerelease shape the fixture server does not
+	// serve, so the run must fail at the fetch, not at the gate.
+	err := engine2.Update(context.Background(), UpdateOptions{ReleaseVersion: "0.3.0-rc.9", FromDisk: true})
+	if err == nil {
+		t.Fatal("expected the update to fail at the release fetch (no such fixture), not to succeed")
+	}
+	if strings.Contains(err.Error(), "invalid target release version") {
+		t.Fatalf("the engine gate refused a valid prerelease target shape: %v", err)
+	}
 }

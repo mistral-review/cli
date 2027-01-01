@@ -6,8 +6,11 @@ install scripts.
 
 ## Artifacts
 
-Produced by [`.goreleaser.yaml`](../.goreleaser.yaml) from a stable tag
-`vX.Y.Z` (contract details in [release-contract.md](release-contract.md)):
+Produced by [`.goreleaser.yaml`](../.goreleaser.yaml) from a tag `vX.Y.Z`
+(stable) or `vX.Y.Z-suffix` (an exact strict semver prerelease such as
+`v0.3.0-rc.1`) contained in `main` — the version, suffix included, is
+embedded verbatim in every asset name and in the binary's reported version
+(contract details in [release-contract.md](release-contract.md)):
 
 | Platform | Asset | Format |
 | --- | --- | --- |
@@ -25,7 +28,10 @@ Apache-2.0 `LICENSE` (an exact-name entry: the release fails if it is
 missing) and `NOTICE*` when such a file exists (glob entry, ignored
 otherwise — Apache-2.0 §4(d) attribution notices).
 `checksums.txt` lists the SHA256 of every archive; installers refuse to
-install anything whose hash does not match.
+install anything whose hash does not match. For a prerelease tag the same
+rules apply with the suffix verbatim, for example
+`mistral-review_0.3.0-rc.1_darwin_arm64.tar.gz` whose binary reports
+`mistral-review 0.3.0-rc.1`.
 
 ## One build, two targets — never a rebuild
 
@@ -72,19 +78,23 @@ six independent gates:
    runs is the one carried by the dispatched ref — it does **not** implicitly
    come from `main`. The `validate` job therefore refuses any dispatch ref
    other than `refs/heads/main`, loudly, before anything else runs. The
-   maintainer must also enter `version` = `X.Y.Z` and `confirm` = the same
-   version re-typed; a mismatch aborts.
+   maintainer must also enter `version` = `X.Y.Z` (stable) or an exact strict
+   semver prerelease `X.Y.Z-suffix` such as `0.3.0-rc.1`, and `confirm` = the
+   same version re-typed; a mismatch aborts. A prerelease line is published
+   only through this explicit dispatch — never automatically.
    *Residual limit, stated honestly:* a dispatch from a side branch runs that
    branch's copy of the workflow file, which could omit the ref check. The
    check protects against accidental mis-dispatch; deliberate bypass requires
    write access and a modified workflow on a side branch, which code review
    and branch protection on `main` are meant to prevent.
 2. **Automated validation job (read-only, `contents: read`).** It proves that
-   `confirm == version`, that the version is a strict stable `X.Y.Z` (no
-   leading zeros, no prerelease/build suffix), that the tag `vX.Y.Z` exists,
-   resolves it to an **exact commit SHA** (annotated tag objects are peeled
-   with `^{commit}`), and that this commit is **contained in `origin/main`**
-   (a stable tag validated on main, not on a side branch).
+   `confirm == version`, that the version is a strict semver version — a
+   stable `X.Y.Z` (no leading zeros) or an exact prerelease `X.Y.Z-suffix`
+   (dot-separated non-empty `[0-9A-Za-z-]` identifiers, no leading zeros on
+   purely numeric identifiers, no build metadata) — that the tag
+   `v<version>` exists, resolves it to an **exact commit SHA** (annotated tag
+   objects are peeled with `^{commit}`), and that this commit is **contained
+   in `origin/main`** (a tag validated on main, not on a side branch).
 3. **Build job (read-only, `contents: read`).** It checks out the exact SHA
    resolved above — never a tag or branch name, which could be ambiguous (a
    branch and a tag can share the name `vX.Y.Z`) — runs `go build`,
@@ -119,11 +129,14 @@ six independent gates:
    and executes **no repository code**. It re-validates tag → SHA through the
    GitHub API (lightweight *and* annotated tags), re-checks the commit's
    containment in `main` via the compare API, **refuses to replace an
-   existing version** (aborts if the GitHub Release `vX.Y.Z` or the OCI tag
-   `X.Y.Z` already exists), re-verifies the downloaded `checksums.txt` hash
-   and every archive checksum, then publishes the exact same bytes via
-   `gh release create --verify-tag` and ORAS to
-   `ghcr.io/mistral-review/mistral-review:X.Y.Z`.
+   existing version** (aborts if the GitHub Release `v<version>` or the OCI
+   tag `<version>` already exists), re-verifies the downloaded
+   `checksums.txt` hash and every archive checksum, then publishes the exact
+   same bytes via `gh release create --verify-tag` — marked `--prerelease`
+   exactly when the version carries a prerelease suffix, so a prerelease
+   line is never published as a stable release and no stable tag is created
+   for it — and ORAS to `ghcr.io/mistral-review/mistral-review:<version>`
+   (the exact version string, suffix included).
 
 ### About the `release` environment — honest status
 
@@ -142,17 +155,20 @@ around the dispatcher approving their own run.
 ```text
 1. Merge the release commit to main.
 2. Tag it:  git tag vX.Y.Z <merge-commit> && git push origin vX.Y.Z
-   (an annotated tag `git tag -a` works too — both are supported)
+   (an annotated tag `git tag -a` works too — both are supported).
+   For an exact prerelease line, tag vX.Y.Z-suffix instead (for example
+   v0.3.0-rc.1); no stable vX.Y.Z tag is created for it.
 3. Actions -> "release" -> Run workflow, with the branch selector set to
    **main**:
-     version: X.Y.Z
-     confirm: X.Y.Z
+     version: X.Y.Z            (or the exact prerelease X.Y.Z-suffix)
+     confirm: X.Y.Z            (the same version re-typed)
 4. If (and only if) required reviewers were configured on the "release"
    environment, a second maintainer approves the deployment when GitHub asks.
 5. The workflow validates, builds once, executes all six artifacts on their
    native runners (plus the Ubuntu webui browser checks), and only then
-   publishes the GitHub Release and the ghcr.io OCI mirror. It aborts rather
-   than replace an existing version.
+   publishes the GitHub Release — marked as a prerelease exactly when the
+   version carries a suffix — and the ghcr.io OCI mirror under the exact
+   version tag. It aborts rather than replace an existing version.
 ```
 
 ### Repository setup
@@ -170,14 +186,19 @@ around the dispatcher approving their own run.
 
 ## GitHub Packages (ghcr.io) — OCI mirror
 
-The same archives and `checksums.txt` are pushed as a single OCI artifact:
+The same archives and `checksums.txt` are pushed as a single OCI artifact
+under the exact version tag only — the publish job refuses alias names
+(`latest`, `stable`, `edge`), so no `latest` container tag is ever created
+or updated and a prerelease line is reachable exclusively by its exact
+version:
 
 ```text
-ghcr.io/mistral-review/mistral-review:X.Y.Z
+ghcr.io/mistral-review/mistral-review:X.Y.Z        (stable)
+ghcr.io/mistral-review/mistral-review:X.Y.Z-suffix (exact prerelease, e.g. 0.3.0-rc.1)
 artifact type: application/vnd.mistral-review.dist.v1
 annotations:
   org.opencontainers.image.source   = https://github.com/mistral-review/cli
-  org.opencontainers.image.version  = X.Y.Z
+  org.opencontainers.image.version  = X.Y.Z (the exact version string, suffix included)
   org.opencontainers.image.revision = <tagged commit SHA>
   org.opencontainers.image.title    = mistral-review
 ```
@@ -221,10 +242,13 @@ bundle, not a container image — `docker pull` does not apply.
 # latest stable release
 curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | sh
 
-# pinned version
+# pinned stable version
 curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | MISTRAL_REVIEW_VERSION=1.2.3 sh
 # or, from a local copy of the repo:
 sh install.sh --version 1.2.3
+
+# pinned exact prerelease (exact pins only — never an automatic candidate)
+curl -fsSL https://raw.githubusercontent.com/mistral-review/cli/main/install.sh | MISTRAL_REVIEW_VERSION=0.3.0-rc.1 sh
 ```
 
 ### Windows — `install.ps1`
@@ -233,20 +257,34 @@ sh install.sh --version 1.2.3
 # latest stable release
 irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
 
-# pinned version
+# pinned stable version
 $env:MISTRAL_REVIEW_VERSION = "1.2.3"
 irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
 # or, from a local copy of the repo:
 pwsh -NoProfile -File install.ps1 -Version 1.2.3
+
+# pinned exact prerelease
+$env:MISTRAL_REVIEW_VERSION = "0.3.0-rc.1"
+irm https://raw.githubusercontent.com/mistral-review/cli/main/install.ps1 | iex
 ```
 
 ### What the installers guarantee
 
 - **No root / no admin.** `install.sh` installs into `~/.local/bin`;
   `install.ps1` into `%LOCALAPPDATA%\Programs\mistral-review`.
-- **Stable or pinned.** `stable` resolves the latest GitHub release through
-  the API; a pinned `X.Y.Z` is validated strictly (prerelease suffixes are
-  refused).
+- **Stable or exact pin.** `stable` resolves the latest GitHub release
+  through the API and refuses draft or prerelease responses (automatic
+  resolution is stable-only). A pin is a stable `X.Y.Z` or an exact strict
+  semver prerelease `X.Y.Z-suffix` (for example `0.3.0-rc.1`): dot-separated
+  non-empty `[0-9A-Za-z-]` identifiers, no leading zeros on purely numeric
+  identifiers, no build metadata. Prereleases are **exact pins only** —
+  never automatic candidates.
+- **Every pin is verified against the official release metadata before
+  anything is downloaded**: the exact tag `v<version>` must exist and match,
+  drafts are always refused, and the release's `prerelease` flag must be
+  consistent with the requested suffix — a stable pin can never consume a
+  prerelease release, and a prerelease pin requires metadata marked
+  prerelease.
 - **Architecture detected automatically** (amd64 / arm64); unsupported
   platforms are refused with a clear message.
 - **SHA256 is mandatory and verified before extraction.** The installer
@@ -269,18 +307,26 @@ installers above to bootstrap or upgrade them. In an CLI v0.2.0+:
 
 ```bash
 mistral-review self-update                  # latest stable CLI
-mistral-review self-update --version 1.2.3 # exact official release
+mistral-review self-update --version 1.2.3 # exact official stable release
+mistral-review self-update --version 0.3.0-rc.1 # exact official prerelease (pin only)
 mistral-review version                      # confirm the running binary
 ```
 
-The example version is illustrative, not evidence of publication. Latest
+The example versions are illustrative, not evidence of publication. Latest
 resolution and pinned downloads use only official `mistral-review/cli` GitHub
 releases over HTTPS — no credentials, no alternate-source flag, no silent
-elevation. The command reads no installation state and changes no remote
-deployment or GitHub App; it verifies the exact platform archive against
-`checksums.txt` before extraction and the staged binary's version before
-replacement, so failures before replacement retain the working binary. Latest
-resolution never downgrades; an explicit older pin warns and proceeds. On
+elevation. Latest resolution is stable-only (drafts and prereleases are
+refused); an exact pin — stable `X.Y.Z` or strict semver prerelease
+`X.Y.Z-suffix` — is verified against the official release metadata first
+(exact tag match, drafts refused, prerelease flag consistent with the
+requested suffix) and then downloads that exact official tag. The command
+reads no installation state and changes no remote deployment or GitHub App;
+it verifies the exact platform archive against `checksums.txt` before
+extraction and the staged binary's version before replacement, so failures
+before replacement retain the working binary. Comparisons use semver
+precedence: a prerelease ranks below its own stable release, so a running
+`0.3.0-rc.1` is offered the stable `0.3.0` once published, latest resolution
+never downgrades, and an explicit older pin warns and proceeds. On
 Windows a reported `.mistral-review.old.*` file can remain after success —
 remove it manually. Only the CLI executable is replaced, not the worker, state,
 credentials or `PATH`. Full contract:
@@ -409,10 +455,32 @@ test run and no hosted-runner execution was performed for this change; the
 bullets above describe the unchanged validate/build-verify/publish machinery
 verified earlier.
 
+Update — exact-pin prerelease support: the prerelease changes were validated
+locally against fakes and disposable copies only — `actionlint` reports zero
+errors on the edited workflow; the validate job's version-check script,
+extracted verbatim from `release.yaml`, passes 20/20 scenarios (stable and
+prerelease acceptances; malformed shapes, leading-zero cores and numeric
+identifiers, build metadata, empty identifiers and confirm-mismatch
+refusals); the publish job's release-creation script, extracted verbatim,
+passes 3/3 scenarios with a stub `gh` (a prerelease version is published
+with `--prerelease`, a stable version without, asset globs and
+`--verify-tag` preserved); the OCI tag guard suite still passes 16/16;
+GoReleaser 2.20.7 built all six archives plus `checksums.txt` from a
+disposable local clone tagged `v9.9.9-rc.1`, producing
+`mistral-review_9.9.9-rc.1_<os>_<arch>` assets whose binary reports
+`mistral-review 9.9.9-rc.1`; the installer suites (`tests/install/run.sh`
+14/14 on macOS, fixture-server bind tests 7/7) cover exact prerelease pins,
+pin metadata refusals (draft, prerelease-flag mismatch both directions, tag
+mismatch, missing release) and the prerelease-latest refusal; the e2e
+prepare harness installed a locally packaged release through the real
+installer with loopback metadata. No real tag, dispatch, publication or
+hosted-runner execution was performed for this change.
+
 **Not verified (needs the live repository):** a real `workflow_dispatch`
-run, the GitHub API revalidation leg of the publish job (`gh api` tag → SHA
-peeling and compare status), a real `gh release create --verify-tag` and
-`oras push`, the artifact upload/download leg (same-run transfer uses the
+run (stable or prerelease), the GitHub API revalidation leg of the publish
+job (`gh api` tag → SHA peeling and compare status), a real
+`gh release create --verify-tag` (including the `--prerelease` marking of a
+prerelease version) and `oras push` with an exact prerelease OCI tag, the artifact upload/download leg (same-run transfer uses the
 Actions runtime token rather than `GITHUB_TOKEN` scopes — see
 `actions/upload-artifact` issue #197; the upload paths rely on the
 documented least-common-ancestor layout, and any layout surprise fails

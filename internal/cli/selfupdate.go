@@ -45,7 +45,7 @@ var (
 func runSelfUpdate(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	version := fs.String("version", "", "install a pinned release X.Y.Z instead of the latest stable")
+	version := fs.String("version", "", "install a pinned release X.Y.Z (or an exact prerelease X.Y.Z-suffix) instead of the latest stable")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

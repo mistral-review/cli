@@ -16,6 +16,11 @@
 // centralized release.CompatibilityPolicy:
 //   - CLI and worker versions are independent.
 //   - Only published, stable, official GitHub releases are discovered.
+//   - An explicit pin may name a strict semver prerelease (X.Y.Z-suffix,
+//     for example 0.3.0-rc.1) only when the release metadata is marked
+//     prerelease and the compatibility policy supports the version;
+//     discovery never selects a prerelease, and a stable pin can never
+//     consume a prerelease release.
 //   - Baseline and reviewed versions may omit the minimum-CLI marker; every
 //     other version needs a valid marker that the running CLI satisfies.
 //     Every declared marker is enforced for discovery and pins, including
@@ -195,40 +200,68 @@ func ResolveWorkerVersion(ctx context.Context, deps WorkerUpdateDeps, opts Worke
 	return resolveDiscovered(ctx, deps, installed)
 }
 
-// resolvePinned validates an explicit --release-version against the
-// centralized compatibility policy. Every pin fetches and validates the
-// exact published tag, including baseline and reviewed versions: tag
-// equality, stable status, contract assets, and release-notes metadata are
-// all required. Only baseline/reviewed versions may omit the minimum-CLI
-// marker; any declared marker is enforced fail-closed.
-func resolvePinned(ctx context.Context, deps WorkerUpdateDeps, installed string, opts WorkerUpdateOptions) (*WorkerVersionResolution, error) {
-	pinned := opts.PinnedVersion
-	if !release.VersionPattern.MatchString(pinned) {
-		return nil, fmt.Errorf("update: invalid version %q (expected X.Y.Z)", pinned)
+// validatePinnedWorkerRelease performs the full official validation of an
+// explicit worker pin against the published release metadata and the
+// centralized compatibility policy: strict grammar, exact tag existence and
+// match, draft refusal, prerelease-channel consistency in both directions,
+// contract assets, release-notes marker and policy (including the
+// prerelease lockstep marker rule). It is shared by the update pin path
+// (resolvePinned) and the setup pin path (runSetup via validateSetupPin) so
+// a fresh install performs the same official tag, draft, channel, asset,
+// marker and policy validation as an update pin — an RC can never be
+// installed without checking its marker and prerelease flag. It returns the
+// declared minimum CLI version ("" when the release notes carry no marker).
+// Errors are returned unprefixed; callers add their command prefix.
+func validatePinnedWorkerRelease(ctx context.Context, d release.Discoverer, pinned, installed, cliVersion string, allowDowngrade bool) (string, error) {
+	if !release.ValidReleaseVersion(pinned) {
+		return "", fmt.Errorf("invalid version %q (expected strict X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", pinned)
 	}
 
-	rel, err := deps.Discoverer.GetReleaseByTag(ctx, release.Tag(pinned))
+	rel, err := d.GetReleaseByTag(ctx, release.Tag(pinned))
 	if err != nil {
-		return nil, fmt.Errorf("update: cannot verify worker release v%s against the compatibility policy: %w", pinned, err)
+		return "", fmt.Errorf("cannot verify worker release v%s against the compatibility policy: %w", pinned, err)
 	}
 	if rel == nil {
-		return nil, fmt.Errorf("update: worker release v%s does not exist on %s; refusing to pin an unverifiable version", pinned, release.DefaultWorkerRepo)
+		return "", fmt.Errorf("worker release v%s does not exist on %s; refusing to pin an unverifiable version", pinned, release.DefaultWorkerRepo)
 	}
 	if rel.TagName != release.Tag(pinned) {
-		return nil, fmt.Errorf("update: worker release tag mismatch for pin v%s: exact tag %s returned metadata for %q; refusing to pin unverifiable release metadata", pinned, release.Tag(pinned), rel.TagName)
+		return "", fmt.Errorf("worker release tag mismatch for pin v%s: exact tag %s returned metadata for %q; refusing to pin unverifiable release metadata", pinned, release.Tag(pinned), rel.TagName)
 	}
-	if rel.Draft || rel.Prerelease {
-		return nil, fmt.Errorf("update: worker release v%s is a draft or prerelease; only published stable releases can be pinned", pinned)
+	if rel.Draft {
+		return "", fmt.Errorf("worker release v%s is a draft; drafts can never be pinned", pinned)
 	}
-	if !rel.HasWorkerAssets() {
-		return nil, fmt.Errorf("update: worker release v%s is missing required contract assets (expected %s and %s); refusing to pin an unverifiable release", pinned, release.AssetName(pinned), release.ChecksumsFile)
+	if rel.Prerelease != release.IsPrerelease(pinned) {
+		if release.IsPrerelease(pinned) {
+			return "", fmt.Errorf("worker release v%s is not marked as a prerelease; a prerelease pin requires release metadata marked prerelease — refusing mismatched metadata", pinned)
+		}
+		return "", fmt.Errorf("worker release v%s is marked as a prerelease; a stable pin cannot consume a prerelease release — pin the exact prerelease version explicitly instead", pinned)
+	}
+	if !rel.HasWorkerAssetsFor(pinned) {
+		return "", fmt.Errorf("worker release v%s is missing required contract assets (expected %s and %s); refusing to pin an unverifiable release", pinned, release.AssetName(pinned), release.ChecksumsFile)
 	}
 
 	minCLI, minCLIDeclared, mErr := rel.MinimumCLIVersion()
 	if mErr != nil {
-		return nil, fmt.Errorf("update: %w", mErr)
+		return "", mErr
 	}
-	if err := release.ValidatePinnedVersion(pinned, installed, deps.CLIVersion, minCLI, minCLIDeclared, opts.AllowDowngrade); err != nil {
+	if err := release.ValidatePinnedVersion(pinned, installed, cliVersion, minCLI, minCLIDeclared, allowDowngrade); err != nil {
+		return "", err
+	}
+	return minCLI, nil
+}
+
+// resolvePinned validates an explicit --release-version through
+// validatePinnedWorkerRelease and builds the pinned resolution. Every pin
+// fetches and validates the exact published tag: tag equality, draft
+// refusal, prerelease-channel consistency, contract assets, and
+// release-notes metadata are all required. Only baseline/reviewed stable
+// versions may omit the minimum-CLI marker; any declared marker is enforced
+// fail-closed, and a prerelease pin requires the lockstep marker equal to
+// the pinned version.
+func resolvePinned(ctx context.Context, deps WorkerUpdateDeps, installed string, opts WorkerUpdateOptions) (*WorkerVersionResolution, error) {
+	pinned := opts.PinnedVersion
+	minCLI, err := validatePinnedWorkerRelease(ctx, deps.Discoverer, pinned, installed, deps.CLIVersion, opts.AllowDowngrade)
+	if err != nil {
 		return nil, fmt.Errorf("update: %w", err)
 	}
 
@@ -236,7 +269,7 @@ func resolvePinned(ctx context.Context, deps WorkerUpdateDeps, installed string,
 	if installed != "" && release.CompareVersions(pinned, installed) < 0 {
 		msg = fmt.Sprintf("Pinned worker release v%s (installed: %s) — explicit downgrade allowed by --allow-downgrade.", pinned, displayVersion(installed))
 	}
-	if minCLIDeclared {
+	if minCLI != "" {
 		msg += fmt.Sprintf(" Requires CLI >= v%s (running: %s).", minCLI, displayVersion(deps.CLIVersion))
 	}
 	return &WorkerVersionResolution{
