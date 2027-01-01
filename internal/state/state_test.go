@@ -256,6 +256,70 @@ func TestConcurrentSaveLoad(t *testing.T) {
 	}
 }
 
+// TestConcurrentSaveLoadAcrossInstances mirrors the production race shape:
+// runSetup builds separate Store instances for the engine, the credential
+// store and the status page over the same directory, so the per-instance
+// mutex does not coordinate them. Reads must always observe a complete state
+// file and writes must never fail. On Windows this exercises
+// securefs.ReadFile's delete-sharing open against AtomicRename; with Go's
+// default os.ReadFile share mode the renames fail with "Access is denied"
+// while a reader holds the file open.
+func TestConcurrentSaveLoadAcrossInstances(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "home")
+	writer := NewStore(dir)
+	reader := NewStore(dir) // a distinct instance over the same directory
+	if err := writer.Save(NewState(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	stop := make(chan struct{})
+	errCh := make(chan error, 5)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 50; i++ {
+			st := NewState(time.Now())
+			st.Config["iteration"] = i
+			if err := writer.Save(st); err != nil {
+				errCh <- fmt.Errorf("save: %w", err)
+				return
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			<-start
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, err := reader.Load(); err != nil {
+					errCh <- fmt.Errorf("load: %w", err)
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(stop)
+	readers.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+}
+
 func TestLoadMissing(t *testing.T) {
 	store := NewStore(t.TempDir())
 	if _, err := store.Load(); err == nil {

@@ -134,7 +134,9 @@ func (f *FileStore) load() (map[string]string, error) {
 }
 
 func (f *FileStore) loadUnlocked() (map[string]string, error) {
-	data, err := os.ReadFile(f.path)
+	// securefs.ReadFile shares delete access on Windows so a concurrent
+	// atomic rename over the vault file does not fail with "Access is denied".
+	data, err := securefs.ReadFile(f.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]string{}, nil
