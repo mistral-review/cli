@@ -309,3 +309,55 @@ func TestCarrierCarryFailsBeforeDeployOnInvalidOverlay(t *testing.T) {
 		t.Errorf("active record modified by failed carry: %+v", records[ModeGeneral].Active)
 	}
 }
+
+// Review follow-up A: with no active overlay recorded, Carry must remove
+// stale overlay files left in a reused work directory (a failed apply may
+// have left an unconfirmed draft there) WITHOUT requiring the release's
+// prompt manifest — older releases may not carry prompts/manifest.json at
+// all, and the no-active branch must not newly depend on one.
+func TestCarrierCarryNoActiveCleansStaleOverlaysWithoutManifest(t *testing.T) {
+	dir := newStateDir(t)
+	store := state.NewStore(dir)
+	st := state.NewState(time.Now())
+	if err := store.Save(st); err != nil {
+		t.Fatal(err)
+	}
+	carrier := NewCarrier(NewStore(store))
+
+	// Work dir of an OLDER release: mistral.json only, NO prompts/manifest.json.
+	workDir := filepath.Join(dir, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "mistral.json"), []byte(`{"schemaVersion":4}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Stale unconfirmed overlay files at both exact contract paths.
+	for _, mode := range Modes {
+		path := filepath.Join(workDir, OverridePaths[mode])
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("# Unconfirmed draft\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := carrier.Carry(st, workDir, "0.1.0"); err != nil {
+		t.Fatalf("carry with no active overlays must not require a prompt manifest: %v", err)
+	}
+	for _, mode := range Modes {
+		if _, err := os.Lstat(filepath.Join(workDir, OverridePaths[mode])); !os.IsNotExist(err) {
+			t.Errorf("stale overlay %s not removed by carry: %v", OverridePaths[mode], err)
+		}
+	}
+
+	// A work dir without any prompts directory at all is also fine.
+	emptyDir := filepath.Join(dir, "empty-work")
+	if err := os.MkdirAll(emptyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := carrier.Carry(st, emptyDir, "0.1.0"); err != nil {
+		t.Errorf("carry into a manifest-less, overlay-less work dir: %v", err)
+	}
+}

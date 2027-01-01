@@ -254,13 +254,31 @@ func (c *Carrier) hasActiveOverlays(st *state.State) (bool, error) {
 // after the deploy consent and immediately before the deploy operation. A
 // validation, read, hash or metadata failure aborts the deploy BEFORE any
 // remote call; the last confirmed active set and all drafts are preserved.
-// When no active overlay is recorded it is a no-op.
+// When no active overlay is recorded it removes any stale overlay file at
+// the exact contract paths (a reused work directory may still carry an
+// unconfirmed draft from a failed apply) without loading the release
+// manifest, then returns.
 func (c *Carrier) Carry(st *state.State, workDir, version string) error {
 	active, err := c.hasActiveOverlays(st)
 	if err != nil {
 		return fmt.Errorf("active prompt overlay metadata cannot be read: %w — the deploy is refused before any remote call", err)
 	}
 	if !active {
+		// Review follow-up A: setup can reuse a work directory when the
+		// release step is already done (runStep skips it), and a failed
+		// prompts apply may have left an unconfirmed draft overlay there.
+		// Remove both exact override paths so a resumed setup can never
+		// deploy an unconfirmed draft. Do NOT call StageOverlays here: it
+		// loads the release's prompt manifest, which older releases may not
+		// carry — the no-active branch must not newly require one.
+		if workDir == "" {
+			return nil
+		}
+		for _, mode := range Modes {
+			if err := removeOverlayFile(workDir, OverridePaths[mode]); err != nil {
+				return fmt.Errorf("prompt overlay cleanup before deploy failed: %w — the deploy is refused before any remote call", err)
+			}
+		}
 		return nil
 	}
 	if _, err := StageOverlays(st, c.Store, workDir, OverlayPlan{}); err != nil {

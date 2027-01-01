@@ -1229,6 +1229,18 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		if err != nil {
 			return err
 		}
+		// Review follow-up B: the fresh extraction wipes the deployment
+		// block from mistral.json. Reinject the recorded block so the
+		// redeploy updates the SAME deployment instead of creating a new
+		// one — matching the update path's reinjection in stepDeploy. When
+		// no block is recorded there is nothing to reinject; never
+		// fabricate one.
+		if len(e.st.Resources.DeploymentBlock) > 0 {
+			if err := release.ReinjectDeploymentBlock(artifact.WorkDir, e.st.Resources.DeploymentBlock); err != nil {
+				return fmt.Errorf("release: refusing to redeploy: %w", err)
+			}
+			e.deps.UI.Show(ctx, "The recorded deployment target block was reinjected into the fresh extraction; the redeploy updates the same deployment.")
+		}
 		e.st.Resources.ReleaseVersion = artifact.Version
 		e.st.Resources.ReleaseSHA256 = artifact.SHA256
 		e.st.Resources.ArchivePath = artifact.ArchivePath

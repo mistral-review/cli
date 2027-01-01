@@ -45,6 +45,7 @@ type reviewDeployCall struct {
 	workspace       string
 	generalOverlay  string // prompts/custom/review.md content; "" when absent
 	securityOverlay string // prompts/custom/security.md content; "" when absent
+	blockAtDeploy   string // raw "deployment" value in mistral.json WHEN the deploy was called; "" when absent
 }
 
 // reviewDeployFake is a configurable fake deploy target.
@@ -66,6 +67,16 @@ func (f *reviewDeployFake) install(t *testing.T) {
 		}
 		if data, err := os.ReadFile(filepath.Join(workDir, "prompts", "custom", "security.md")); err == nil {
 			call.securityOverlay = string(data)
+		}
+		// Capture the deployment block the deploy tool is ABOUT to receive
+		// (before this fake writes its own write-back).
+		if data, err := os.ReadFile(filepath.Join(workDir, release.ManifestFile)); err == nil {
+			var raw map[string]json.RawMessage
+			if json.Unmarshal(data, &raw) == nil {
+				if block, ok := raw["deployment"]; ok {
+					call.blockAtDeploy = string(block)
+				}
+			}
 		}
 		f.calls = append(f.calls, call)
 		if f.err != nil {
