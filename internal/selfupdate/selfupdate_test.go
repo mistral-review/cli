@@ -258,6 +258,8 @@ type fakeRelease struct {
 	checksumsBody   string
 	archives        map[string][]byte
 	archiveStatus   map[string]int
+	tagStatus       map[string]int
+	tagBodies       map[string]string
 }
 
 func newFakeRelease(t *testing.T) *fakeRelease {
@@ -267,6 +269,8 @@ func newFakeRelease(t *testing.T) *fakeRelease {
 		checksumsStatus: http.StatusOK,
 		archives:        map[string][]byte{},
 		archiveStatus:   map[string]int{},
+		tagStatus:       map[string]int{},
+		tagBodies:       map[string]string{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.server.Close)
@@ -281,6 +285,15 @@ func (f *fakeRelease) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/releases/latest":
 		w.WriteHeader(f.latestStatus)
 		io.WriteString(w, f.latestBody)
+	case strings.HasPrefix(r.URL.Path, "/api/releases/tags/"):
+		tag := strings.TrimPrefix(r.URL.Path, "/api/releases/tags/")
+		status, ok := f.tagStatus[tag]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(status)
+		io.WriteString(w, f.tagBodies[tag])
 	case strings.HasSuffix(r.URL.Path, "/"+ChecksumsFile):
 		w.WriteHeader(f.checksumsStatus)
 		io.WriteString(w, f.checksumsBody)
@@ -324,6 +337,20 @@ func (f *fakeRelease) setLatest(version string) {
 	f.latestBody = fmt.Sprintf(`{"tag_name":"v%s","draft":false,"prerelease":false}`, version)
 }
 
+// setTag configures the release metadata served for an exact tag at
+// /api/releases/tags/<tag>.
+func (f *fakeRelease) setTag(tag string, status int, body string) {
+	f.tagStatus[tag] = status
+	f.tagBodies[tag] = body
+}
+
+// serveTagMetadata configures consistent official metadata for an exact
+// pin: the exact tag, not a draft, and a prerelease flag matching the
+// version suffix.
+func (f *fakeRelease) serveTagMetadata(version string) {
+	f.setTag("v"+version, http.StatusOK, fmt.Sprintf(`{"tag_name":"v%s","draft":false,"prerelease":%t}`, version, IsPrerelease(version)))
+}
+
 // serveVersion configures the fake to serve a complete, consistent release
 // for version whose archive is the given bytes.
 func (f *fakeRelease) serveVersion(version string, archive []byte) {
@@ -332,6 +359,7 @@ func (f *fakeRelease) serveVersion(version string, archive []byte) {
 	f.checksumsStatus = http.StatusOK
 	f.checksumsBody = checksumsFor(map[string][]byte{asset: archive})
 	f.setLatest(version)
+	f.serveTagMetadata(version)
 }
 
 func checksumsFor(archives map[string][]byte) string {
@@ -429,6 +457,25 @@ func TestCompareVersions(t *testing.T) {
 		{"2.0.0", "1.99.99", 1},
 		{"0.1.0", "0.1.0", 0},
 		{"0.1.0", "0.2.0", -1},
+		// Semver prerelease precedence (section 11).
+		{"0.3.0-rc.1", "0.3.0-rc.1", 0},
+		{"0.3.0-rc.1", "0.3.0", -1},
+		{"0.3.0", "0.3.0-rc.1", 1},
+		{"0.3.0-rc.1", "0.3.0-rc.2", -1},
+		{"0.3.0-rc.2", "0.3.0-rc.10", -1},
+		{"0.3.0-rc.10", "0.3.0", -1}, // any prerelease precedes the final
+		{"0.3.0-rc.1", "0.3.0-beta", 1},
+		{"0.3.0-alpha", "0.3.0-alpha.1", -1},
+		{"0.3.0-1", "0.3.0-alpha", -1},
+		{"0.3.0-rc.1", "0.2.9", 1},
+		// Huge numeric identifiers compare by length then lexically: no
+		// integer overflow, no float64 precision loss.
+		{"1.2.3-9", "1.2.3-10", -1},
+		{"1.2.3-99999999999999999999999999", "1.2.3-100000000000000000000000000", -1},
+		{"1.2.3-100000000000000000000000000", "1.2.3-99999999999999999999999999", 1},
+		{"1.2.3-99999999999999999999999999", "1.2.3-99999999999999999999999999", 0},
+		{"1.2.3-99999999999999999999999999", "1.2.3-rc.1", -1},
+		{"1.2.3-99999999999999999999999999", "1.2.3", -1},
 	}
 	for _, c := range cases {
 		got, err := compareVersions(c.a, c.b)
@@ -445,14 +492,21 @@ func TestCompareVersions(t *testing.T) {
 	}
 }
 
-func TestParseVersionRejectsMalformed(t *testing.T) {
-	for _, v := range []string{"", "1", "1.2", "1.2.3.4", "v1.2.3", "1.2.3-beta", "1.2.x", " 1.2.3", "1.2.3 "} {
-		if _, err := parseVersion(v); err == nil {
-			t.Errorf("parseVersion(%q) succeeded, want error", v)
+func TestParseReleaseVersionRejectsMalformed(t *testing.T) {
+	for _, v := range []string{
+		"", "1", "1.2", "1.2.3.4", "v1.2.3", "1.2.x", " 1.2.3", "1.2.3 ",
+		"1.2.3-", "1.2.3-rc..1", "1.2.3-01", "1.2.3-rc.01", "1.2.3-rc.1+build", "1.2.3+build",
+		// Strict semver core: leading zeros are refused on every pin path.
+		"01.2.3", "1.02.3", "1.2.03", "01.2.3-rc.1",
+	} {
+		if _, err := parseReleaseVersion(v); err == nil {
+			t.Errorf("parseReleaseVersion(%q) succeeded, want error", v)
 		}
 	}
-	if _, err := parseVersion("1.2.3"); err != nil {
-		t.Errorf("parseVersion(1.2.3): %v", err)
+	for _, v := range []string{"1.2.3", "1.2.3-beta", "0.3.0-rc.1", "1.2.3-0", "1.2.3-alpha.beta.1"} {
+		if _, err := parseReleaseVersion(v); err != nil {
+			t.Errorf("parseReleaseVersion(%q): %v", v, err)
+		}
 	}
 }
 
@@ -945,13 +999,17 @@ func TestRunPinnedVersionSkipsLatestResolution(t *testing.T) {
 	e := newE2ERun(t, old, "9.9.9")
 	e.fake.serveVersion("9.9.9", nativeArchive(t, newBin))
 	// The latest endpoint is broken on purpose: a pinned run must not
-	// need it.
+	// need it. The pin is instead verified against the exact-tag release
+	// metadata endpoint before downloading.
 	e.fake.latestStatus = http.StatusInternalServerError
 	if err := Run(context.Background(), e.options("1.0.0", "9.9.9")); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if n := e.fake.countHits("/api/"); n != 0 {
-		t.Errorf("pinned run hit the API: %v", e.fake.hitPaths())
+	if n := e.fake.countHits("/releases/latest"); n != 0 {
+		t.Errorf("pinned run hit the latest-resolution endpoint: %v", e.fake.hitPaths())
+	}
+	if n := e.fake.countHits("/releases/tags/v9.9.9"); n != 1 {
+		t.Errorf("pinned run should verify the exact-tag metadata exactly once, got %d: %v", n, e.fake.hitPaths())
 	}
 	if got := e.targetBytes(t); !bytes.Equal(got, newBin) {
 		t.Error("target not replaced")
@@ -1037,7 +1095,7 @@ func TestRunDevBuildWithPinProceeds(t *testing.T) {
 
 func TestRunInvalidPin(t *testing.T) {
 	e := newE2ERun(t, []byte("old"), "9.9.9")
-	for _, pin := range []string{"1.2", "v1.2.3", "latest", "1.2.3-beta"} {
+	for _, pin := range []string{"1.2", "v1.2.3", "latest", "1.2.3-", "1.2.3-rc..1", "1.2.3-01", "1.2.3-rc.1+build", "01.2.3", "1.2.03"} {
 		if err := Run(context.Background(), e.options("1.0.0", pin)); err == nil {
 			t.Errorf("pin %q accepted", pin)
 		}
@@ -1601,5 +1659,178 @@ func TestCopyFileExclusiveRefusesExisting(t *testing.T) {
 	got, _ := os.ReadFile(dst)
 	if string(got) != "pre-existing" {
 		t.Errorf("dst was modified: %q", got)
+	}
+}
+
+// TestRunPinnedPrereleaseInstalls proves an explicit exact prerelease pin
+// (0.3.0-rc.1) flows through the unchanged guarantees: exact-tag metadata
+// verification, checksum verification, extraction, staged-version check and
+// atomic replacement — with the version embedded verbatim in the tag, asset
+// name and reported version.
+func TestRunPinnedPrereleaseInstalls(t *testing.T) {
+	old := []byte("old-binary-0.2.0")
+	newBin := testHelperBinary(t)
+	e := newE2ERun(t, old, "0.3.0-rc.1")
+	e.fake.serveVersion("0.3.0-rc.1", nativeArchive(t, newBin))
+	if err := Run(context.Background(), e.options("0.2.0", "0.3.0-rc.1")); err != nil {
+		t.Fatalf("Run: %v (stderr %q)", err, e.stderr.String())
+	}
+	if got := e.targetBytes(t); !bytes.Equal(got, newBin) {
+		t.Error("target was not replaced with the prerelease binary")
+	}
+	if !strings.Contains(e.stdout.String(), "Successfully updated mistral-review from 0.2.0 to 0.3.0-rc.1") {
+		t.Errorf("stdout missing the success message: %q", e.stdout.String())
+	}
+	wantAsset := assetName("0.3.0-rc.1", runtime.GOOS, runtime.GOARCH)
+	if !strings.Contains(e.stdout.String(), wantAsset) {
+		t.Errorf("stdout missing the prerelease asset name %q: %q", wantAsset, e.stdout.String())
+	}
+	if n := e.fake.countHits("/releases/tags/v0.3.0-rc.1"); n != 1 {
+		t.Errorf("exact-tag metadata should be verified once, got %d: %v", n, e.fake.hitPaths())
+	}
+	if n := e.fake.countHits("/releases/latest"); n != 0 {
+		t.Errorf("pinned run hit the latest-resolution endpoint: %v", e.fake.hitPaths())
+	}
+}
+
+// TestRunPinnedPrereleaseMetadataRefusals proves every inconsistent or
+// unverifiable exact-pin metadata situation is refused BEFORE any download,
+// leaving the installed binary untouched.
+func TestRunPinnedPrereleaseMetadataRefusals(t *testing.T) {
+	cases := []struct {
+		name    string
+		pin     string
+		tag     string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"draft refused", "0.3.0-rc.1", "v0.3.0-rc.1", http.StatusOK, `{"tag_name":"v0.3.0-rc.1","draft":true,"prerelease":true}`, "draft"},
+		{"prerelease pin on stable-flagged metadata", "0.3.0-rc.1", "v0.3.0-rc.1", http.StatusOK, `{"tag_name":"v0.3.0-rc.1","draft":false,"prerelease":false}`, "not marked as a prerelease"},
+		{"stable pin on prerelease-flagged metadata", "9.9.9", "v9.9.9", http.StatusOK, `{"tag_name":"v9.9.9","draft":false,"prerelease":true}`, "marked as a prerelease"},
+		{"tag mismatch", "9.9.9", "v9.9.9", http.StatusOK, `{"tag_name":"v9.9.8","draft":false,"prerelease":false}`, "tag mismatch"},
+		{"release does not exist", "9.9.9", "", 0, "", "does not exist"},
+		{"malformed metadata", "9.9.9", "v9.9.9", http.StatusOK, `not json`, "malformed release metadata"},
+		{"metadata server error", "9.9.9", "v9.9.9", http.StatusInternalServerError, ``, "verify the pinned release"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := []byte("old-binary")
+			e := newE2ERun(t, old, "9.9.9")
+			e.fake.serveVersion(tc.pin, nativeArchive(t, []byte("payload")))
+			if tc.tag != "" {
+				e.fake.setTag(tc.tag, tc.status, tc.body)
+			} else {
+				// No metadata configured for the tag: the fake answers 404.
+				delete(e.fake.tagStatus, "v"+tc.pin)
+			}
+			err := Run(context.Background(), e.options("1.0.0", tc.pin))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+			if n := e.fake.countHits("/dl/"); n != 0 {
+				t.Errorf("downloaded despite the metadata refusal: %v", e.fake.hitPaths())
+			}
+			e.assertUntouched(t, old)
+		})
+	}
+}
+
+// TestRunPrereleaseCurrentLatestStableUpgrade proves a running prerelease
+// binary is a valid current version on the automatic path: the latest
+// STABLE release of the same core ranks above the prerelease under semver
+// precedence, so the upgrade to stable is offered. Automatic resolution
+// itself still never selects a prerelease (fetchLatestStable refuses them).
+func TestRunPrereleaseCurrentLatestStableUpgrade(t *testing.T) {
+	old := []byte("old-binary-rc")
+	newBin := testHelperBinary(t)
+	e := newE2ERun(t, old, "0.3.0")
+	e.fake.serveVersion("0.3.0", nativeArchive(t, newBin))
+	if err := Run(context.Background(), e.options("0.3.0-rc.1", "")); err != nil {
+		t.Fatalf("Run: %v (stderr %q)", err, e.stderr.String())
+	}
+	if got := e.targetBytes(t); !bytes.Equal(got, newBin) {
+		t.Error("target was not upgraded from the prerelease to the stable release")
+	}
+	if !strings.Contains(e.stdout.String(), "Successfully updated mistral-review from 0.3.0-rc.1 to 0.3.0") {
+		t.Errorf("stdout missing the success message: %q", e.stdout.String())
+	}
+}
+
+// TestRunPrereleaseCurrentNoImplicitDowngrade proves the automatic path
+// never downgrades a prerelease running binary to an older stable release.
+func TestRunPrereleaseCurrentNoImplicitDowngrade(t *testing.T) {
+	old := []byte("old-binary-rc")
+	e := newE2ERun(t, old, "0.2.0")
+	e.fake.setLatest("0.2.0")
+	if err := Run(context.Background(), e.options("0.3.0-rc.1", "")); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(e.stdout.String(), "newer than the latest stable") {
+		t.Errorf("stdout missing the no-downgrade message: %q", e.stdout.String())
+	}
+	if n := e.fake.countHits("/dl/"); n != 0 {
+		t.Errorf("downloaded despite the downgrade refusal: %v", e.fake.hitPaths())
+	}
+	e.assertUntouched(t, old)
+}
+
+// TestRunPinnedPrereleaseEqualsCurrent proves a pin equal to the running
+// prerelease version short-circuits as already up to date with zero network
+// calls — the metadata verification happens only when an install proceeds.
+func TestRunPinnedPrereleaseEqualsCurrent(t *testing.T) {
+	old := []byte("old-binary-rc")
+	e := newE2ERun(t, old, "0.3.0-rc.1")
+	if err := Run(context.Background(), e.options("0.3.0-rc.1", "0.3.0-rc.1")); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if !strings.Contains(e.stdout.String(), "already up to date") {
+		t.Errorf("stdout: %q", e.stdout.String())
+	}
+	if n := len(e.fake.hitPaths()); n != 0 {
+		t.Errorf("expected zero network calls, got %v", e.fake.hitPaths())
+	}
+	e.assertUntouched(t, old)
+}
+
+// TestRunPinnedPrereleaseDowngradeWarns pins the semver downgrade policy: a
+// prerelease ranks below its own stable release, so pinning 0.3.0-rc.1 over
+// a running 0.3.0 is an explicit downgrade — warned loudly and proceeded,
+// exactly like an explicit stable downgrade pin.
+func TestRunPinnedPrereleaseDowngradeWarns(t *testing.T) {
+	old := []byte("old-binary-0.3.0")
+	newBin := testHelperBinary(t)
+	e := newE2ERun(t, old, "0.3.0-rc.1")
+	e.fake.serveVersion("0.3.0-rc.1", nativeArchive(t, newBin))
+	if err := Run(context.Background(), e.options("0.3.0", "0.3.0-rc.1")); err != nil {
+		t.Fatalf("Run: %v (stderr %q)", err, e.stderr.String())
+	}
+	if !strings.Contains(e.stderr.String(), "downgrade") {
+		t.Errorf("stderr missing the downgrade warning: %q", e.stderr.String())
+	}
+	if got := e.targetBytes(t); !bytes.Equal(got, newBin) {
+		t.Error("target not replaced by the explicit prerelease downgrade pin")
+	}
+}
+
+// TestRunDevBuildWithPrereleasePinProceeds proves a development build can be
+// replaced by an exact prerelease pin — the metadata verification and every
+// download guarantee apply exactly as for a stable pin.
+func TestRunDevBuildWithPrereleasePinProceeds(t *testing.T) {
+	old := []byte("dev-build")
+	newBin := testHelperBinary(t)
+	e := newE2ERun(t, old, "0.3.0-rc.1")
+	e.fake.serveVersion("0.3.0-rc.1", nativeArchive(t, newBin))
+	if err := Run(context.Background(), e.options("dev", "0.3.0-rc.1")); err != nil {
+		t.Fatalf("Run: %v (stderr %q)", err, e.stderr.String())
+	}
+	if got := e.targetBytes(t); !bytes.Equal(got, newBin) {
+		t.Error("target not replaced by the prerelease pin")
+	}
+	if !strings.Contains(e.stdout.String(), "replaced development build") {
+		t.Errorf("stdout: %q", e.stdout.String())
+	}
+	if n := e.fake.countHits("/releases/tags/v0.3.0-rc.1"); n != 1 {
+		t.Errorf("exact-tag metadata should be verified once, got %d", n)
 	}
 }

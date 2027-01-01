@@ -108,7 +108,7 @@ func TestSelfUpdateDispatchThroughRunDoesNotTouchHome(t *testing.T) {
 	if code := Run([]string{"help"}, strings.NewReader(""), &helpOut, &helpErr); code != 0 {
 		t.Fatalf("help exit = %d, stderr = %q", code, helpErr.String())
 	}
-	if !strings.Contains(helpOut.String(), "self-update [--version X.Y.Z]") {
+	if !strings.Contains(helpOut.String(), "self-update [--version X.Y.Z|X.Y.Z-suffix]") {
 		t.Errorf("usage missing self-update syntax:\n%s", helpOut.String())
 	}
 }

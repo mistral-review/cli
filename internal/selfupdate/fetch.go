@@ -98,10 +98,48 @@ func fetchLatestStable(ctx context.Context, client *http.Client, apiBase string)
 		return "", fmt.Errorf("self-update: malformed release tag %q (expected vX.Y.Z, with the leading v)", rel.TagName)
 	}
 	version := strings.TrimPrefix(rel.TagName, "v")
-	if !VersionPattern.MatchString(version) {
-		return "", fmt.Errorf("self-update: malformed release tag %q (expected vX.Y.Z)", rel.TagName)
+	if !stableVersionPattern.MatchString(version) {
+		return "", fmt.Errorf("self-update: malformed release tag %q (expected strict stable vX.Y.Z, no leading zeros and no prerelease suffix)", rel.TagName)
 	}
 	return version, nil
+}
+
+// fetchPinnedRelease verifies the official release metadata of an exact pin
+// before anything is downloaded: the release must exist under the exact tag
+// v<version>, the returned metadata must name that same tag, it must not be
+// a draft, and its prerelease flag must be consistent with the requested
+// version suffix — a stable pin can never consume a prerelease release, and
+// a prerelease pin (X.Y.Z-suffix) requires metadata marked prerelease. The
+// latest-stable path performs the equivalent checks inside fetchLatestStable;
+// automatic resolution never reaches this function, so a prerelease is only
+// ever installed through an explicit pin.
+func fetchPinnedRelease(ctx context.Context, client *http.Client, apiBase, version string) error {
+	url := apiBase + "/releases/tags/v" + version
+	body, err := get(ctx, client, url, maxMetadataBytes)
+	if err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && statusErr.Code == http.StatusNotFound {
+			return fmt.Errorf("self-update: release v%s does not exist on github.com/mistral-review/cli; refusing to pin an unverifiable version", version)
+		}
+		return fmt.Errorf("self-update: verify the pinned release v%s: %w", version, err)
+	}
+	var rel gitHubRelease
+	if err := json.Unmarshal(body, &rel); err != nil {
+		return fmt.Errorf("self-update: malformed release metadata for v%s from %s: %w", version, url, err)
+	}
+	if rel.TagName != "v"+version {
+		return fmt.Errorf("self-update: release metadata tag mismatch for pin v%s: the endpoint returned %q; refusing to pin unverifiable release metadata", version, rel.TagName)
+	}
+	if rel.Draft {
+		return fmt.Errorf("self-update: release v%s is a draft; drafts are never installed", version)
+	}
+	if rel.Prerelease != IsPrerelease(version) {
+		if IsPrerelease(version) {
+			return fmt.Errorf("self-update: release v%s is not marked as a prerelease; a prerelease pin requires release metadata marked prerelease — refusing mismatched metadata", version)
+		}
+		return fmt.Errorf("self-update: release v%s is marked as a prerelease; a stable pin cannot consume a prerelease release — pin the exact prerelease version explicitly instead", version)
+	}
+	return nil
 }
 
 // parseChecksums parses a sha256sum-format manifest ("<hex>  <filename>")

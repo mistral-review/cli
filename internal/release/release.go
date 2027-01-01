@@ -2,7 +2,8 @@
 // under the release contract documented in docs/release-contract.md:
 //
 //	repository: mistral-review/workflow
-//	tag:        vX.Y.Z
+//	tag:        vX.Y.Z (stable), or vX.Y.Z-suffix for an explicit exact
+//	            prerelease pin (automatic discovery stays stable-only)
 //	assets:     mistral-review-workflow_X.Y.Z.tar.gz (mistral.json at the root)
 //	            checksums.txt (SHA256, sha256sum format)
 //
@@ -28,6 +29,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -46,8 +48,151 @@ const (
 	maxFileBytes    = 50 << 20  // 50 MiB per file
 )
 
-// VersionPattern validates the X.Y.Z release version.
+// VersionPattern validates the X.Y.Z stable release version. Automatic
+// latest/discovery paths require this form only: prereleases are never
+// automatic candidates.
 var VersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+
+// prereleasePattern validates the shape of a strict semver prerelease
+// version: a strict X.Y.Z core followed by one or more dot-separated
+// identifiers of [0-9A-Za-z-]. The identifier-level rules (no leading zeros
+// on purely numeric identifiers) and the refusal of build metadata are
+// enforced by parseReleaseVersion.
+var prereleasePattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$`)
+
+// strictCorePartPattern validates one numeric core component of a strict
+// semver version: "0" or a non-zero digit followed by digits — leading zeros
+// are refused.
+var strictCorePartPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+// ValidReleaseVersion reports whether v is an exact release version this
+// CLI can pin: a strict stable X.Y.Z (no leading zeros in any core
+// component) or a strict semver prerelease X.Y.Z-suffix (for example
+// 0.3.0-rc.1). Build metadata (+) is refused: release tags and asset names
+// carry none. The same strict grammar is enforced at every pin acceptance
+// point (installer, self-update, setup/update --release-version, Fetch).
+// Automatic latest/discovery paths never use this: they keep requiring the
+// stable VersionPattern only, so a prerelease is only ever installed through
+// an explicit exact pin.
+func ValidReleaseVersion(v string) bool {
+	_, err := parseReleaseVersion(v)
+	return err == nil
+}
+
+// IsPrerelease reports whether v carries a prerelease suffix. Callers must
+// validate v with ValidReleaseVersion (or VersionPattern) first.
+func IsPrerelease(v string) bool {
+	return strings.Contains(v, "-")
+}
+
+// parsedReleaseVersion is a validated release version split into its
+// numeric core and its prerelease identifiers (nil for a stable version).
+type parsedReleaseVersion struct {
+	core [3]int
+	pre  []string
+}
+
+// parseReleaseVersion validates v as a strict stable X.Y.Z (core components
+// without leading zeros) or a strict semver prerelease X.Y.Z-suffix and
+// splits it for comparison. Prerelease identifiers must be non-empty
+// [0-9A-Za-z-] strings, and purely numeric identifiers must not carry
+// leading zeros (semver 2.0.0 sections 9 and 11). Build metadata is refused.
+func parseReleaseVersion(v string) (parsedReleaseVersion, error) {
+	var out parsedReleaseVersion
+	core := v
+	if i := strings.Index(v, "-"); i >= 0 {
+		if !prereleasePattern.MatchString(v) {
+			return out, fmt.Errorf("invalid prerelease version %q (expected strict X.Y.Z-suffix with dot-separated [0-9A-Za-z-] identifiers and no build metadata)", v)
+		}
+		core = v[:i]
+		for _, id := range strings.Split(v[i+1:], ".") {
+			if isNumericIdentifier(id) && len(id) > 1 && id[0] == '0' {
+				return out, fmt.Errorf("invalid prerelease version %q: numeric identifier %q has a leading zero", v, id)
+			}
+			out.pre = append(out.pre, id)
+		}
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return out, fmt.Errorf("invalid version %q (expected strict X.Y.Z)", v)
+	}
+	for i, p := range parts {
+		if !strictCorePartPattern.MatchString(p) {
+			return out, fmt.Errorf("invalid version %q: core component %q is not a strict semver number (leading zeros are refused)", v, p)
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, fmt.Errorf("invalid version component %q", p)
+		}
+		out.core[i] = n
+	}
+	return out, nil
+}
+
+// isNumericIdentifier reports whether id consists only of ASCII digits.
+func isNumericIdentifier(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// comparePrerelease compares two prerelease identifier lists under semver
+// precedence (section 11): a stable version (nil list) ranks above every
+// prerelease of the same core; two prereleases compare identifier by
+// identifier, and a shorter identifier set ranks first on an equal prefix.
+func comparePrerelease(a, b []string) int {
+	if len(a) == 0 && len(b) == 0 {
+		return 0
+	}
+	if len(a) == 0 {
+		return 1
+	}
+	if len(b) == 0 {
+		return -1
+	}
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if c := comparePrereleaseIdentifier(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	}
+	return 0
+}
+
+// comparePrereleaseIdentifier compares two semver prerelease identifiers:
+// numeric identifiers compare by value (without integer overflow — validated
+// identifiers carry no leading zeros, so length then lexical order is
+// numeric order), numeric identifiers rank below alphanumeric ones, and
+// alphanumeric identifiers compare lexically in ASCII order.
+func comparePrereleaseIdentifier(a, b string) int {
+	na, nb := isNumericIdentifier(a), isNumericIdentifier(b)
+	switch {
+	case na && nb:
+		if len(a) != len(b) {
+			if len(a) < len(b) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	case na:
+		return -1
+	case nb:
+		return 1
+	}
+	return strings.Compare(a, b)
+}
 
 // Fetcher downloads and verifies releases. BaseURL and HTTP are injectable so
 // tests can point at a fake release server.
@@ -108,8 +253,8 @@ func Tag(version string) string { return "v" + version }
 // Fetch downloads, verifies and extracts the release for version into
 // destDir. It returns the artifact describing the extracted work directory.
 func (f Fetcher) Fetch(ctx context.Context, version, destDir string) (*Artifact, error) {
-	if !VersionPattern.MatchString(version) {
-		return nil, fmt.Errorf("release: invalid version %q (expected X.Y.Z)", version)
+	if !ValidReleaseVersion(version) {
+		return nil, fmt.Errorf("release: invalid version %q (expected X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", version)
 	}
 	base := strings.TrimRight(f.BaseURL, "/")
 	if base == "" {

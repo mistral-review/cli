@@ -110,6 +110,8 @@ type suFakeRelease struct {
 	latestBody    string
 	checksumsBody string
 	archives      map[string][]byte
+	tagStatus     map[string]int
+	tagBodies     map[string]string
 }
 
 func newSUFakeRelease(t *testing.T) *suFakeRelease {
@@ -117,6 +119,8 @@ func newSUFakeRelease(t *testing.T) *suFakeRelease {
 	f := &suFakeRelease{
 		latestStatus: http.StatusOK,
 		archives:     map[string][]byte{},
+		tagStatus:    map[string]int{},
+		tagBodies:    map[string]string{},
 	}
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -126,6 +130,15 @@ func newSUFakeRelease(t *testing.T) *suFakeRelease {
 		case r.URL.Path == "/api/releases/latest":
 			w.WriteHeader(f.latestStatus)
 			io.WriteString(w, f.latestBody)
+		case strings.HasPrefix(r.URL.Path, "/api/releases/tags/"):
+			tag := strings.TrimPrefix(r.URL.Path, "/api/releases/tags/")
+			status, ok := f.tagStatus[tag]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(status)
+			io.WriteString(w, f.tagBodies[tag])
 		case strings.HasSuffix(r.URL.Path, "/checksums.txt"):
 			w.WriteHeader(http.StatusOK)
 			io.WriteString(w, f.checksumsBody)
@@ -159,7 +172,8 @@ func (f *suFakeRelease) countHits(substr string) int {
 }
 
 // suServeVersion configures the fake to serve a complete, consistent
-// release for version whose archive contains the given root binary body.
+// release for version whose archive contains the given root binary body,
+// including the exact-tag metadata an explicit pin verifies.
 func (f *suFakeRelease) suServeVersion(t *testing.T, version string, binaryBody []byte) {
 	t.Helper()
 	archive := suNativeArchive(t, binaryBody)
@@ -168,6 +182,8 @@ func (f *suFakeRelease) suServeVersion(t *testing.T, version string, binaryBody 
 	f.checksumsBody = suChecksumsFor(map[string][]byte{asset: archive})
 	f.latestStatus = http.StatusOK
 	f.latestBody = fmt.Sprintf(`{"tag_name":"v%s","draft":false,"prerelease":false}`, version)
+	f.tagStatus["v"+version] = http.StatusOK
+	f.tagBodies["v"+version] = fmt.Sprintf(`{"tag_name":"v%s","draft":false,"prerelease":%t}`, version, strings.Contains(version, "-"))
 }
 
 func suAssetName(version string) string {
@@ -370,7 +386,8 @@ func TestRunSelfUpdatePinnedFlag(t *testing.T) {
 	fake := newSUFakeRelease(t)
 	fake.suServeVersion(t, "9.9.9", newBin)
 	// The latest endpoint is broken on purpose: a pinned run must not
-	// resolve "latest" at all.
+	// resolve "latest" at all. The pin is verified against the exact-tag
+	// metadata endpoint instead.
 	fake.latestStatus = http.StatusInternalServerError
 	suOverrideRunURLs(t, fake.apiBase(), fake.downloadBase())
 	t.Setenv("GO_SELFUPDATE_HELPER_VERSION", "9.9.9")
@@ -379,8 +396,11 @@ func TestRunSelfUpdatePinnedFlag(t *testing.T) {
 	if err := runSelfUpdate(context.Background(), []string{"--version", "9.9.9"}, &stdout, &stderr); err != nil {
 		t.Fatalf("runSelfUpdate: %v (stderr %q)", err, stderr.String())
 	}
-	if n := fake.countHits("/api/"); n != 0 {
-		t.Errorf("pinned run hit the API")
+	if n := fake.countHits("/releases/latest"); n != 0 {
+		t.Errorf("pinned run hit the latest-resolution endpoint: %v", fake.hits)
+	}
+	if n := fake.countHits("/releases/tags/v9.9.9"); n != 1 {
+		t.Errorf("pinned run should verify the exact-tag metadata once, got %d", n)
 	}
 	got, _ := os.ReadFile(target)
 	if !bytes.Equal(got, newBin) {

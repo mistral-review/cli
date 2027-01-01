@@ -120,10 +120,11 @@ function packageLocalBinary(cliBinary, info, releaseRoot) {
 function copyNativeRelease(distDir, info, releaseRoot) {
   const entries = fs.readdirSync(distDir);
   const suffix = `_${info.goos}_${info.goarch}.${info.extension}`;
-  const asset = entries.find((entry) => entry.startsWith('mistral-review_') && entry.endsWith(suffix) && /^mistral-review_\d+\.\d+\.\d+_/.test(entry));
+  // Stable X.Y.Z or an exact prerelease X.Y.Z-suffix asset name.
+  const asset = entries.find((entry) => entry.startsWith('mistral-review_') && entry.endsWith(suffix) && /^mistral-review_\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?_/.test(entry));
   if (!asset) throw new Error(`no native release asset for ${info.goos}/${info.goarch} in ${distDir}; refusing to substitute another binary`);
   const version = asset.slice('mistral-review_'.length, asset.indexOf(suffix));
-  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`invalid release version in ${asset}`);
+  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error(`invalid release version in ${asset}`);
   const releaseDir = path.join(releaseRoot, `v${version}`);
   fs.mkdirSync(releaseDir, { recursive: true, mode: 0o700 });
   fs.copyFileSync(path.join(distDir, asset), path.join(releaseDir, asset));
@@ -146,7 +147,11 @@ async function serveRelease(releaseRoot) {
         res.writeHead(404).end();
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      // API paths carry JSON release metadata (install.ps1 parses them with
+      // Invoke-RestMethod, which needs the JSON content type); downloads stay
+      // opaque bytes.
+      const contentType = pathname.startsWith('/api/') ? 'application/json' : 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': contentType });
       fs.createReadStream(filename).pipe(res);
     } catch {
       res.writeHead(400).end();
@@ -168,6 +173,10 @@ function installerEnv(info, homeDir, installDir, tmpDir, baseURL) {
     HOME: homeDir,
     LOCALAPPDATA: path.join(homeDir, 'LocalAppData'),
     MISTRAL_REVIEW_BASE_URL: baseURL,
+    // The installers verify an explicit pin against the official release
+    // metadata before downloading; serve that metadata from the same
+    // loopback origin (writeReleaseMetadata below).
+    MISTRAL_REVIEW_API_URL: `${baseURL}/api/repos/mistral-review/cli`,
     MISTRAL_REVIEW_INSTALL_DIR: installDir,
     MISTRAL_REVIEW_VERSION: '',
     MISTRAL_REVIEW_OS: info.goos,
@@ -182,6 +191,22 @@ function installerEnv(info, homeDir, installDir, tmpDir, baseURL) {
     env.PATHEXT = process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD';
   }
   return env;
+}
+
+function writeReleaseMetadata(releaseRoot, version) {
+  // The installers verify an explicit pin against the official release
+  // metadata before downloading: the exact tag must exist and match, drafts
+  // are refused, and the prerelease flag must be consistent with the version
+  // suffix. Serve consistent metadata from the loopback release root; the
+  // file server maps the URL path onto these files.
+  const metaDir = path.join(releaseRoot, 'api', 'repos', 'mistral-review', 'cli', 'releases', 'tags');
+  fs.mkdirSync(metaDir, { recursive: true, mode: 0o700 });
+  const prerelease = version.includes('-');
+  fs.writeFileSync(
+    path.join(metaDir, `v${version}`),
+    `${JSON.stringify({ tag_name: `v${version}`, draft: false, prerelease })}\n`,
+    { mode: 0o600 }
+  );
 }
 
 async function installRelease(info, release, releaseRoot, installDir, homeDir, tmpDir) {
@@ -231,6 +256,7 @@ export async function prepareRuntime() {
     release = packageLocalBinary(cliBinary, info, releaseRoot);
   }
 
+  writeReleaseMetadata(releaseRoot, release.version);
   await installRelease(info, release, releaseRoot, installDir, homeDir, tmpDir);
   const binary = path.join(installDir, info.binaryName);
   if (!fs.existsSync(binary)) throw new Error(`installer did not create ${binary}`);

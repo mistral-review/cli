@@ -322,8 +322,9 @@ func (s *Store) MarkStep(st *State, id, status, detail string) error {
 const archiveGlob = "mistral-review-workflow_*.tar.gz"
 
 // versionDirPattern matches the extraction directory names under
-// releases/work (mirrors release.VersionPattern).
-var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+// releases/work (mirrors the release version forms: a stable X.Y.Z or an
+// exact prerelease X.Y.Z-suffix such as 0.3.0-rc.1).
+var versionDirPattern = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
 // Wipe removes only the files that belong to the installation and preserves
 // every third-party file, including behind symlinks: a symlinked entry is

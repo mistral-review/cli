@@ -8,7 +8,16 @@
 # Guarantees:
 #   - no administrator rights: installs into
 #     $env:LOCALAPPDATA\Programs\mistral-review by default;
-#   - "stable" (latest GitHub release) or a pinned X.Y.Z version;
+#   - "stable" (latest GitHub release) or a pinned version: a stable X.Y.Z or
+#     an exact strict semver prerelease (X.Y.Z-suffix, for example
+#     0.3.0-rc.1) -- prereleases are EXACT PINS ONLY, never automatic
+#     candidates;
+#   - every explicit pin is verified against the official release metadata
+#     before anything is downloaded: the exact tag must exist and match,
+#     drafts are always refused, and the release's prerelease flag must be
+#     consistent with the requested suffix (a stable pin can never consume a
+#     prerelease release, and a prerelease pin requires metadata marked
+#     prerelease);
 #   - windows/amd64 and windows/arm64, detected automatically;
 #   - SHA256 is verified against the release's checksums.txt BEFORE
 #     extraction; any failure (download, missing entry, mismatch, corrupt
@@ -20,7 +29,8 @@
 #
 # Environment overrides (also used by tests/install/run.ps1 with local
 # fixtures -- no network):
-#   MISTRAL_REVIEW_VERSION      pinned version X.Y.Z (default: stable)
+#   MISTRAL_REVIEW_VERSION      pinned version X.Y.Z or exact prerelease
+#                               X.Y.Z-suffix (default: stable)
 #   MISTRAL_REVIEW_INSTALL_DIR  install directory
 #   MISTRAL_REVIEW_BASE_URL     release download base
 #                               (default: https://github.com/mistral-review/cli/releases/download)
@@ -100,15 +110,80 @@ try {
     }
 
     # ---- version ----------------------------------------------------------------
+    # Automatic resolution is STABLE-ONLY: /releases/latest excludes drafts
+    # and prereleases server-side, and the flags plus the tag shape are
+    # re-checked here (defense in depth). An explicit pin may additionally
+    # carry a strict semver prerelease suffix and is verified against the
+    # official release metadata below before anything is downloaded.
+    $pinned = $false
     if ($Version -eq "stable" -or -not $Version) {
         Write-Host "install.ps1: resolving the latest stable release via $ApiUrl/releases/latest"
         $release = Invoke-RestMethod -Uri "$ApiUrl/releases/latest" -UserAgent "mistral-review-install"
+        if ($release.draft -eq $true -or $release.prerelease -eq $true) {
+            Fail "the latest release $($release.tag_name) is a draft or prerelease; automatic resolution installs stable releases only -- pin an exact version explicitly"
+        }
         $Version = [string]$release.tag_name
         if ($Version.StartsWith("v")) { $Version = $Version.Substring(1) }
+        if ($Version.Contains("-")) {
+            Fail "the latest release tag carries a prerelease suffix; automatic resolution installs stable releases only -- pin an exact version explicitly"
+        }
         Write-Host "install.ps1: latest stable release is $Version"
+    } else {
+        $pinned = $true
     }
-    if ($Version -notmatch '^\d+\.\d+\.\d+$') {
-        Fail "invalid version '$Version' (expected X.Y.Z)"
+
+    # Strict version shape: a strict stable X.Y.Z (no leading zeros in any
+    # core component), or a strict semver prerelease X.Y.Z-suffix --
+    # dot-separated non-empty [0-9A-Za-z-] identifiers, no leading zeros on
+    # purely numeric identifiers, no build metadata. The same grammar is
+    # enforced by every pin acceptance point (installer, self-update,
+    # setup/update --release-version, Fetch).
+    if ($Version.Contains("+")) {
+        Fail "invalid version '$Version' (build metadata is not allowed)"
+    }
+    $isStable = $Version -match '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+    $isPrereleaseShape = $Version -match '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'
+    if (-not $isStable -and -not $isPrereleaseShape) {
+        Fail "invalid version '$Version' (expected strict X.Y.Z or a strict prerelease X.Y.Z-suffix)"
+    }
+    if ($isPrereleaseShape -and -not $isStable) {
+        # Semver 2.0.0 section 9: purely numeric prerelease identifiers must
+        # not carry leading zeros.
+        $suffix = $Version.Substring($Version.IndexOf("-") + 1)
+        foreach ($ident in ($suffix -split '\.')) {
+            if ($ident -notmatch '^[0-9A-Za-z-]+$') {
+                Fail "invalid version '$Version' (malformed prerelease identifier '$ident')"
+            }
+            if ($ident -match '^[0-9]+$' -and $ident.Length -gt 1 -and $ident.StartsWith("0")) {
+                Fail "invalid version '$Version' (numeric prerelease identifier '$ident' has a leading zero)"
+            }
+        }
+    }
+
+    # An explicit pin is verified against the official release metadata
+    # before anything is downloaded: the exact tag must exist and match,
+    # drafts are always refused, and the release's prerelease flag must be
+    # consistent with the requested version suffix.
+    if ($pinned) {
+        Write-Host "install.ps1: verifying release metadata for v$Version via $ApiUrl/releases/tags/v$Version"
+        try {
+            $meta = Invoke-RestMethod -Uri "$ApiUrl/releases/tags/v$Version" -UserAgent "mistral-review-install"
+        } catch {
+            Fail "could not verify release v$Version via the API (does the release exist? check the version and MISTRAL_REVIEW_API_URL)"
+        }
+        if ([string]$meta.tag_name -ne "v$Version") {
+            Fail "release metadata tag mismatch for v$Version (the API returned '$($meta.tag_name)'); refusing unverifiable metadata"
+        }
+        if ($meta.draft -eq $true) {
+            Fail "release v$Version is a draft; drafts are never installed"
+        }
+        $wantPrerelease = $Version.Contains("-")
+        if ($wantPrerelease -and -not ($meta.prerelease -eq $true)) {
+            Fail "release v$Version is not marked as a prerelease; a prerelease pin requires release metadata marked prerelease -- refusing mismatched metadata"
+        }
+        if (-not $wantPrerelease -and ($meta.prerelease -eq $true)) {
+            Fail "release v$Version is marked as a prerelease; a stable pin cannot consume a prerelease release -- pin the exact prerelease version explicitly instead"
+        }
     }
     $asset = "mistral-review_${Version}_${os}_${arch}.zip"
 

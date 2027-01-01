@@ -16,6 +16,11 @@
 // centralized release.CompatibilityPolicy:
 //   - CLI and worker versions are independent.
 //   - Only published, stable, official GitHub releases are discovered.
+//   - An explicit pin may name a strict semver prerelease (X.Y.Z-suffix,
+//     for example 0.3.0-rc.1) only when the release metadata is marked
+//     prerelease and the compatibility policy supports the version;
+//     discovery never selects a prerelease, and a stable pin can never
+//     consume a prerelease release.
 //   - Baseline and reviewed versions may omit the minimum-CLI marker; every
 //     other version needs a valid marker that the running CLI satisfies.
 //     Every declared marker is enforced for discovery and pins, including
@@ -195,40 +200,18 @@ func ResolveWorkerVersion(ctx context.Context, deps WorkerUpdateDeps, opts Worke
 	return resolveDiscovered(ctx, deps, installed)
 }
 
-// resolvePinned validates an explicit --release-version against the
-// centralized compatibility policy. Every pin fetches and validates the
-// exact published tag, including baseline and reviewed versions: tag
-// equality, stable status, contract assets, and release-notes metadata are
-// all required. Only baseline/reviewed versions may omit the minimum-CLI
-// marker; any declared marker is enforced fail-closed.
+// resolvePinned validates an explicit --release-version through
+// release.ValidatePinnedRelease and builds the pinned resolution. Every pin
+// fetches and validates the exact published tag: tag equality, draft
+// refusal, prerelease-channel consistency, contract assets, and
+// release-notes metadata are all required. Only baseline/reviewed stable
+// versions may omit the minimum-CLI marker; any declared marker is enforced
+// fail-closed, and a prerelease pin requires the lockstep marker equal to
+// the pinned version.
 func resolvePinned(ctx context.Context, deps WorkerUpdateDeps, installed string, opts WorkerUpdateOptions) (*WorkerVersionResolution, error) {
 	pinned := opts.PinnedVersion
-	if !release.VersionPattern.MatchString(pinned) {
-		return nil, fmt.Errorf("update: invalid version %q (expected X.Y.Z)", pinned)
-	}
-
-	rel, err := deps.Discoverer.GetReleaseByTag(ctx, release.Tag(pinned))
+	minCLI, err := release.ValidatePinnedRelease(ctx, deps.Discoverer, pinned, installed, deps.CLIVersion, opts.AllowDowngrade)
 	if err != nil {
-		return nil, fmt.Errorf("update: cannot verify worker release v%s against the compatibility policy: %w", pinned, err)
-	}
-	if rel == nil {
-		return nil, fmt.Errorf("update: worker release v%s does not exist on %s; refusing to pin an unverifiable version", pinned, release.DefaultWorkerRepo)
-	}
-	if rel.TagName != release.Tag(pinned) {
-		return nil, fmt.Errorf("update: worker release tag mismatch for pin v%s: exact tag %s returned metadata for %q; refusing to pin unverifiable release metadata", pinned, release.Tag(pinned), rel.TagName)
-	}
-	if rel.Draft || rel.Prerelease {
-		return nil, fmt.Errorf("update: worker release v%s is a draft or prerelease; only published stable releases can be pinned", pinned)
-	}
-	if !rel.HasWorkerAssets() {
-		return nil, fmt.Errorf("update: worker release v%s is missing required contract assets (expected %s and %s); refusing to pin an unverifiable release", pinned, release.AssetName(pinned), release.ChecksumsFile)
-	}
-
-	minCLI, minCLIDeclared, mErr := rel.MinimumCLIVersion()
-	if mErr != nil {
-		return nil, fmt.Errorf("update: %w", mErr)
-	}
-	if err := release.ValidatePinnedVersion(pinned, installed, deps.CLIVersion, minCLI, minCLIDeclared, opts.AllowDowngrade); err != nil {
 		return nil, fmt.Errorf("update: %w", err)
 	}
 
@@ -236,7 +219,7 @@ func resolvePinned(ctx context.Context, deps WorkerUpdateDeps, installed string,
 	if installed != "" && release.CompareVersions(pinned, installed) < 0 {
 		msg = fmt.Sprintf("Pinned worker release v%s (installed: %s) — explicit downgrade allowed by --allow-downgrade.", pinned, displayVersion(installed))
 	}
-	if minCLIDeclared {
+	if minCLI != "" {
 		msg += fmt.Sprintf(" Requires CLI >= v%s (running: %s).", minCLI, displayVersion(deps.CLIVersion))
 	}
 	return &WorkerVersionResolution{

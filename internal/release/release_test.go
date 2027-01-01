@@ -110,10 +110,90 @@ func TestFetchHappyPath(t *testing.T) {
 
 func TestFetchRejectsBadVersion(t *testing.T) {
 	f := Fetcher{BaseURL: "http://example.invalid", HTTP: http.DefaultClient}
-	for _, v := range []string{"0.1", "v0.1.0", "0.1.0-beta", "latest", ""} {
+	for _, v := range []string{"0.1", "v0.1.0", "latest", "", "0.1.0-", "0.1.0-beta..1", "0.1.0-01", "0.1.0-rc.1+build", "0.1.0+build", "01.2.3", "1.02.3", "1.2.03"} {
 		if _, err := f.Fetch(context.Background(), v, t.TempDir()); err == nil {
 			t.Errorf("version %q should be rejected", v)
 		}
+	}
+}
+
+// TestFetchPrereleasePinHappyPath proves an explicit exact prerelease pin
+// downloads, verifies and extracts through the unchanged checksum/archive
+// guarantees, with the version embedded verbatim in the tag, asset name and
+// work directory.
+func TestFetchPrereleasePinHappyPath(t *testing.T) {
+	const version = "0.3.0-rc.1"
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":        goodManifest,
+		"apps/worker/main.py": "print('worker')",
+	})
+	sum := sha256.Sum256(archive)
+	asset := AssetName(version)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v"+version+"/"+ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), asset)
+	})
+	mux.HandleFunc("/v"+version+"/"+asset, func(w http.ResponseWriter, r *http.Request) {
+		w.Write(archive)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	dest := t.TempDir()
+	art, err := f.Fetch(context.Background(), version, dest)
+	if err != nil {
+		t.Fatalf("fetch prerelease pin: %v", err)
+	}
+	if art.Version != version || art.Tag != "v"+version || art.AssetName != asset {
+		t.Errorf("bad artifact identity: %+v", art)
+	}
+	if art.WorkDir != filepath.Join(dest, "work", version) {
+		t.Errorf("work dir = %q, want the version-shaped directory under work/", art.WorkDir)
+	}
+	if len(art.SHA256) != 64 {
+		t.Errorf("bad sha256: %q", art.SHA256)
+	}
+	if _, err := os.Stat(filepath.Join(art.WorkDir, "mistral.json")); err != nil {
+		t.Errorf("mistral.json not extracted at root: %v", err)
+	}
+}
+
+func TestValidReleaseVersion(t *testing.T) {
+	valid := []string{"0.1.0", "1.2.3", "0.3.0-rc.1", "1.2.3-beta", "1.2.3-alpha.beta.1", "1.2.3-0", "1.2.3-x-y-z.-", "0.3.0-rc.1.2"}
+	for _, v := range valid {
+		if !ValidReleaseVersion(v) {
+			t.Errorf("ValidReleaseVersion(%q) = false, want true", v)
+		}
+	}
+	invalid := []string{
+		"", "1", "1.2", "1.2.3.4", "v1.2.3", "latest", "1.2.x", " 1.2.3", "1.2.3 ",
+		"1.2.3-", "1.2.3-rc..1", "1.2.3-01", "1.2.3-rc.01", "1.2.3-rc.1+build", "1.2.3+build", "1.2.3-rc_1",
+		// Strict semver core: leading zeros are refused everywhere a pin is
+		// accepted (condition: same grammar on every path).
+		"01.2.3", "1.02.3", "1.2.03", "01.2.3-rc.1", "1.2.03-rc.1",
+	}
+	for _, v := range invalid {
+		if ValidReleaseVersion(v) {
+			t.Errorf("ValidReleaseVersion(%q) = true, want false", v)
+		}
+	}
+	// The stable-only pattern keeps its exact previous meaning: automatic
+	// paths never accept a prerelease.
+	for _, v := range valid {
+		wantStable := !strings.Contains(v, "-")
+		if VersionPattern.MatchString(v) != wantStable {
+			t.Errorf("VersionPattern(%q) = %t, want %t", v, VersionPattern.MatchString(v), wantStable)
+		}
+	}
+}
+
+func TestIsPrerelease(t *testing.T) {
+	if IsPrerelease("0.3.0") {
+		t.Error("IsPrerelease(0.3.0) = true, want false")
+	}
+	if !IsPrerelease("0.3.0-rc.1") {
+		t.Error("IsPrerelease(0.3.0-rc.1) = false, want true")
 	}
 }
 

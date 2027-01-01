@@ -5,7 +5,9 @@
 // docs/release-contract.md and docs/distribution.md:
 //
 //	repository:  mistral-review/cli (official GitHub releases only)
-//	tag:         vX.Y.Z (stable semver; drafts and prereleases are refused)
+//	tag:         vX.Y.Z (stable; automatic latest resolution refuses drafts
+//	             and prereleases), or vX.Y.Z-suffix for an explicit exact
+//	             prerelease pin such as v0.3.0-rc.1
 //	assets:      mistral-review_X.Y.Z_<os>_<arch>.tar.gz (darwin/linux)
 //	             mistral-review_X.Y.Z_windows_<arch>.zip (windows)
 //	             checksums.txt (SHA256, sha256sum format)
@@ -36,7 +38,17 @@
 //     is refused. Staging uses O_EXCL and cleans up on every failure.
 //   - No implicit downgrade: the "latest stable" path never installs an
 //     older version, and a development build ("dev") is never replaced
-//     unless a version is explicitly pinned with --version.
+//     unless a version is explicitly pinned with --version. Comparisons use
+//     semver precedence, so a prerelease ranks below its own stable release.
+//   - Exact pins only for prereleases: --version accepts a stable X.Y.Z or
+//     a strict semver prerelease (X.Y.Z-suffix, for example 0.3.0-rc.1).
+//     Every pin is verified against the official release metadata before
+//     anything is downloaded — the exact tag must exist and match, drafts
+//     are always refused, and the release's prerelease flag must be
+//     consistent with the requested suffix (a stable pin can never consume
+//     a prerelease release, and a prerelease pin requires metadata marked
+//     prerelease). Automatic latest resolution stays stable-only and never
+//     selects a prerelease.
 //   - Strictly local: no state directory, no Mistral credentials, no
 //     remote deployment mutation. The only network calls are
 //     unauthenticated GETs to the public GitHub API and release downloads,
@@ -69,10 +81,148 @@ const (
 	ChecksumsFile = "checksums.txt"
 )
 
-// VersionPattern validates the strict X.Y.Z release version form. The
-// release contract only publishes this form; anything else (v-prefixed,
-// prerelease suffixes, partial versions) is refused.
-var VersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
+// stableVersionPattern validates a strict stable X.Y.Z version (no leading
+// zeros in any core component) — the only form automatic latest resolution
+// accepts.
+var stableVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+
+// prereleasePattern validates the shape of a strict semver prerelease
+// version: a strict X.Y.Z core followed by one or more dot-separated
+// identifiers of [0-9A-Za-z-]. The identifier-level rules (no leading zeros
+// on purely numeric identifiers) and the refusal of build metadata are
+// enforced by parseReleaseVersion.
+var prereleasePattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$`)
+
+// strictCorePartPattern validates one numeric core component of a strict
+// semver version: "0" or a non-zero digit followed by digits — leading zeros
+// are refused.
+var strictCorePartPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+// ValidReleaseVersion reports whether v is an exact release version this
+// CLI can pin: a strict stable X.Y.Z (no leading zeros in any core
+// component) or a strict semver prerelease X.Y.Z-suffix (for example
+// 0.3.0-rc.1). Build metadata (+) is refused: release tags and asset names
+// carry none. The same strict grammar is enforced at every pin acceptance
+// point (installer, self-update, setup/update --release-version, Fetch).
+func ValidReleaseVersion(v string) bool {
+	_, err := parseReleaseVersion(v)
+	return err == nil
+}
+
+// IsPrerelease reports whether v carries a prerelease suffix. Callers must
+// validate v with ValidReleaseVersion first.
+func IsPrerelease(v string) bool {
+	return strings.Contains(v, "-")
+}
+
+// parsedReleaseVersion is a validated release version split into its
+// numeric core and its prerelease identifiers (nil for a stable version).
+type parsedReleaseVersion struct {
+	core [3]int
+	pre  []string
+}
+
+// parseReleaseVersion validates v as a strict stable X.Y.Z (core components
+// without leading zeros) or a strict semver prerelease X.Y.Z-suffix and
+// splits it for comparison. Prerelease identifiers must be non-empty
+// [0-9A-Za-z-] strings, and purely numeric identifiers must not carry
+// leading zeros (semver 2.0.0 sections 9 and 11). Build metadata is refused.
+func parseReleaseVersion(v string) (parsedReleaseVersion, error) {
+	var out parsedReleaseVersion
+	core := v
+	if i := strings.Index(v, "-"); i >= 0 {
+		if !prereleasePattern.MatchString(v) {
+			return out, fmt.Errorf("invalid prerelease version %q (expected strict X.Y.Z-suffix with dot-separated [0-9A-Za-z-] identifiers and no build metadata)", v)
+		}
+		core = v[:i]
+		for _, id := range strings.Split(v[i+1:], ".") {
+			if isNumericIdentifier(id) && len(id) > 1 && id[0] == '0' {
+				return out, fmt.Errorf("invalid prerelease version %q: numeric identifier %q has a leading zero", v, id)
+			}
+			out.pre = append(out.pre, id)
+		}
+	}
+	parts := strings.Split(core, ".")
+	if len(parts) != 3 {
+		return out, fmt.Errorf("invalid version %q (expected strict X.Y.Z)", v)
+	}
+	for i, p := range parts {
+		if !strictCorePartPattern.MatchString(p) {
+			return out, fmt.Errorf("invalid version %q: core component %q is not a strict semver number (leading zeros are refused)", v, p)
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, fmt.Errorf("invalid version component %q", p)
+		}
+		out.core[i] = n
+	}
+	return out, nil
+}
+
+// isNumericIdentifier reports whether id consists only of ASCII digits.
+func isNumericIdentifier(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, r := range id {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// comparePrerelease compares two prerelease identifier lists under semver
+// precedence (section 11): a stable version (nil list) ranks above every
+// prerelease of the same core; two prereleases compare identifier by
+// identifier, and a shorter identifier set ranks first on an equal prefix.
+func comparePrerelease(a, b []string) int {
+	if len(a) == 0 && len(b) == 0 {
+		return 0
+	}
+	if len(a) == 0 {
+		return 1
+	}
+	if len(b) == 0 {
+		return -1
+	}
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if c := comparePrereleaseIdentifier(a[i], b[i]); c != 0 {
+			return c
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	}
+	return 0
+}
+
+// comparePrereleaseIdentifier compares two semver prerelease identifiers:
+// numeric identifiers compare by value (without integer overflow — validated
+// identifiers carry no leading zeros, so length then lexical order is
+// numeric order), numeric identifiers rank below alphanumeric ones, and
+// alphanumeric identifiers compare lexically in ASCII order.
+func comparePrereleaseIdentifier(a, b string) int {
+	na, nb := isNumericIdentifier(a), isNumericIdentifier(b)
+	switch {
+	case na && nb:
+		if len(a) != len(b) {
+			if len(a) < len(b) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	case na:
+		return -1
+	case nb:
+		return 1
+	}
+	return strings.Compare(a, b)
+}
 
 // supportedPlatforms lists the GOOS/GOARCH pairs with published CLI
 // archives (docs/distribution.md).
@@ -88,10 +238,13 @@ var supportedPlatforms = map[string]bool{
 // Options configures a self-update run.
 type Options struct {
 	// CurrentVersion is the version of the running binary (cli.Version).
-	// "dev" or any non-X.Y.Z value marks a development build.
+	// "dev" or any value that is neither a stable X.Y.Z nor a strict semver
+	// prerelease marks a development build.
 	CurrentVersion string
-	// RequestedVersion pins an exact X.Y.Z release. When empty, the latest
-	// stable release is resolved through the official GitHub API.
+	// RequestedVersion pins an exact release: a stable X.Y.Z or a strict
+	// semver prerelease (X.Y.Z-suffix, for example 0.3.0-rc.1). When empty,
+	// the latest stable release is resolved through the official GitHub API
+	// (drafts and prereleases are refused there).
 	RequestedVersion string
 	// ExecutablePath is the running executable. Empty uses
 	// os.Executable(). Symlinks are resolved so the real file is
@@ -149,7 +302,7 @@ func Run(ctx context.Context, opts Options) error {
 	}
 
 	current := strings.TrimSpace(opts.CurrentVersion)
-	currentValid := VersionPattern.MatchString(current)
+	currentValid := ValidReleaseVersion(current)
 
 	// Resolve the target version: an explicit pin, or the latest stable
 	// release via the official GitHub API (drafts and prereleases are
@@ -157,13 +310,13 @@ func Run(ctx context.Context, opts Options) error {
 	var target string
 	pinned := strings.TrimSpace(opts.RequestedVersion)
 	if pinned != "" {
-		if !VersionPattern.MatchString(pinned) {
-			return fmt.Errorf("self-update: invalid --version %q (expected X.Y.Z)", pinned)
+		if !ValidReleaseVersion(pinned) {
+			return fmt.Errorf("self-update: invalid --version %q (expected X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", pinned)
 		}
 		target = pinned
 	} else {
 		if !currentValid {
-			return fmt.Errorf("self-update: the running binary is a development build (version %q), so no safe upgrade target can be inferred; pass --version X.Y.Z to install a specific release, or rerun the installer (install.sh / install.ps1)", current)
+			return fmt.Errorf("self-update: the running binary is a development build (version %q), so no safe upgrade target can be inferred; pass --version X.Y.Z (or an exact prerelease such as X.Y.Z-rc.1) to install a specific release, or rerun the installer (install.sh / install.ps1)", current)
 		}
 		latest, err := fetchLatestStable(ctx, opts.httpClient(), opts.apiBase())
 		if err != nil {
@@ -190,6 +343,18 @@ func Run(ctx context.Context, opts Options) error {
 			// An explicit pin of an older version is explicit intent, not
 			// an implicit downgrade: proceed, but say so loudly.
 			fmt.Fprintf(stderr, "self-update: warning: --version %s explicitly downgrades the running %s binary.\n", target, current)
+		}
+	}
+
+	// An exact pin is verified against the official release metadata before
+	// anything is downloaded: the tag must exist and match exactly, drafts
+	// are always refused, and the release's prerelease flag must be
+	// consistent with the requested version suffix. The latest-stable path
+	// already validated its metadata inside fetchLatestStable. A pin equal
+	// to the running version returned above without any network call.
+	if pinned != "" {
+		if err := fetchPinnedRelease(ctx, opts.httpClient(), opts.apiBase(), pinned); err != nil {
+			return err
 		}
 	}
 
@@ -339,40 +504,26 @@ func binaryName(goos string) string {
 	return "mistral-review"
 }
 
-// parseVersion parses a strict X.Y.Z version into its numeric components.
-func parseVersion(v string) ([3]int, error) {
-	var out [3]int
-	if !VersionPattern.MatchString(v) {
-		return out, fmt.Errorf("invalid version %q (expected X.Y.Z)", v)
-	}
-	for i, part := range strings.Split(v, ".") {
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			return out, fmt.Errorf("invalid version %q: %w", v, err)
-		}
-		out[i] = n
-	}
-	return out, nil
-}
-
-// compareVersions compares two X.Y.Z versions numerically (1.10.0 is
-// newer than 1.9.9) and returns -1, 0 or +1.
+// compareVersions compares two release versions under semver precedence
+// (1.10.0 is newer than 1.9.9; a prerelease ranks below its own stable
+// release; two prereleases compare identifier by identifier) and returns
+// -1, 0 or +1. Either input failing validation is an error.
 func compareVersions(a, b string) (int, error) {
-	va, err := parseVersion(a)
+	va, err := parseReleaseVersion(a)
 	if err != nil {
 		return 0, err
 	}
-	vb, err := parseVersion(b)
+	vb, err := parseReleaseVersion(b)
 	if err != nil {
 		return 0, err
 	}
 	for i := 0; i < 3; i++ {
-		if va[i] < vb[i] {
+		if va.core[i] < vb.core[i] {
 			return -1, nil
 		}
-		if va[i] > vb[i] {
+		if va.core[i] > vb.core[i] {
 			return +1, nil
 		}
 	}
-	return 0, nil
+	return comparePrerelease(va.pre, vb.pre), nil
 }

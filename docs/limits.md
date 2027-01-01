@@ -22,6 +22,18 @@ fake credentials. Coverage includes:
   plus simulated worker discovery, compatibility metadata, pins/downgrades,
   pending-target resume and declined/deploy-guard outcomes. These are
   local/fake contracts, not live official-release or Mistral validation;
+- exact-pin prerelease support (strict semver `X.Y.Z-suffix` versions such as
+  `0.3.0-rc.1`) tested against loopback fakes only: prerelease pin acceptance
+  through the installer, CLI self-update, worker update and setup paths; pin
+  release-metadata refusals (draft, prerelease-flag mismatch in both
+  directions, tag mismatch, missing release); stable-only automatic
+  latest/discovery; semver precedence comparisons and downgrade policy;
+  the setup downgrade guard below the recorded version; wipe of prerelease
+  extraction directories; a GoReleaser build from
+  a disposable clone tagged `v9.9.9-rc.1` (exact asset names and version
+  stamp); and the release workflow's validate/publish scripts extracted
+  verbatim and scenario-tested with stub `git`/`gh`. No real tag, release,
+  dispatch or publication was performed;
 - resumable state transitions, remote-call markers, interruption and crash
   ambiguity, duplicate guards, refusal paths and preservation of completed
   steps;
@@ -235,6 +247,26 @@ real release environment, and remain explicit release checks:
   `--allow-downgrade`, and an older explicit CLI `self-update --version` pin
   warns and proceeds. Policy:
   [release-contract.md](release-contract.md#version-compatibility).
+- **Prereleases are exact pins only, and unproven live.** Strict semver
+  prerelease versions (`X.Y.Z-suffix`, for example `0.3.0-rc.1`) are accepted
+  solely through explicit pins (installer `VERSION`/`-Version`, CLI
+  `self-update --version`, worker `setup`/`update --release-version`);
+  automatic latest resolution and worker discovery remain stable-only and
+  refuse drafts and prereleases. Every pin is checked against the official
+  release metadata (exact tag, no drafts, prerelease flag consistent with the
+  suffix, contract assets). A prerelease worker pin additionally requires
+  exactly one `minimum-cli-version` marker **equal to the pinned version**
+  (the lockstep rule — never read from the stable-only reviewed list), which
+  the running CLI must satisfy under semver precedence, so the CLI
+  prerelease is released first or alongside; a prerelease running CLI
+  satisfies a stable minimum only under semver precedence (`0.3.0-rc.1` does
+  not satisfy `0.3.0`). An explicit setup pin older than the recorded worker
+  version is refused; a plain setup rerun resumes the recorded version, and
+  an interrupted setup prints a resume command carrying the explicit pin.
+  No live prerelease
+  tag, release, dispatch or installation has been validated — the behavior
+  above is verified against fakes only, and a real prerelease publication
+  (honest `--prerelease` marking, exact OCI tag) remains to be exercised.
 - **Self-update is local and exact, with a Windows file-lock caveat.** It uses
   official CLI assets only, needs no credentials/state/remote mutation, checks
   SHA256 before extraction and verifies the staged version before replacement.
@@ -268,6 +300,10 @@ runtime, identity and migration check listed in
 For CLI v0.2.0+, also exercise official latest/pinned self-update on each native
 OS/architecture (including Windows lock/rollback), live compatible discovery,
 and a disposable real worker update with decline, resume/reconciliation,
-resource-preservation and billing observations. Until then, describe the
+resource-preservation and billing observations. For a prerelease line,
+additionally publish one exact `X.Y.Z-suffix` tag through the manual workflow
+and verify the honest prerelease marking, the exact versioned asset/OCI names,
+and an exact-pin install/self-update/worker-update on each native platform.
+Until then, describe the
 installation and CLI v0.2.0+ update journeys as simulated or unverified, not as
 live-proven setup or fully validated updates.

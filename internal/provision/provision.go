@@ -198,16 +198,32 @@ type Deps struct {
 	// new upstream base after a successful deploy (cli issue #26). Nil
 	// disables overlay handling.
 	PromptOverlays OverlayCarrier
-	UI             UI
-	Browser        Browser
-	Now            func() time.Time
-	Log            io.Writer // redacted progress log (terminal)
+	// WorkerReleases is the official release-metadata source used to
+	// validate an explicit setup pin inside the release step (exact tag,
+	// draft, channel, assets, marker, policy) before any download. An empty
+	// APIBase fails closed: an explicit pin is refused rather than validated
+	// against an implicit default endpoint.
+	WorkerReleases release.Discoverer
+	// CLIVersion is the running binary version, used for compatibility
+	// marker satisfaction checks during explicit-pin validation.
+	CLIVersion string
+	UI         UI
+	Browser    Browser
+	Now        func() time.Time
+	Log        io.Writer // redacted progress log (terminal)
 }
 
 // SetupOptions configures a setup run.
 type SetupOptions struct {
 	ReleaseVersion string
 	FromDisk       bool // deploy the extracted archive with --from-disk (experimental)
+	// ExplicitPin reports that the user passed --release-version explicitly.
+	// The release step then validates the pin against the official release
+	// metadata (release.ValidatePinnedRelease) before any download — only
+	// when the step actually runs, so completed stages and early refusals
+	// perform no metadata request. Update runs never set it: update pins
+	// are validated upstream in the CLI resolution layer.
+	ExplicitPin bool
 }
 
 // UpdateOptions configures an update run.
@@ -534,8 +550,45 @@ func (e *Engine) narrateDNSRetries(ctx context.Context) {
 
 // Setup runs the full provisioning sequence, resuming from persisted state.
 func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
+	// An empty requested version means no explicit pin: resume the recorded
+	// installation when one exists, otherwise install the default release.
+	// A plain `mistral-review setup` rerun therefore resumes the exact
+	// recorded version — stable or prerelease, full string preserved —
+	// instead of requesting the default and either tripping the downgrade
+	// guard below or silently redeploying an older worker. The guard still
+	// refuses an EXPLICIT pin older than the recorded version: an absent
+	// pin always resolves to the recorded version, never below it.
 	if opts.ReleaseVersion == "" {
-		opts.ReleaseVersion = DefaultReleaseVersion
+		opts.ReleaseVersion = e.st.Resources.ReleaseVersion
+		if opts.ReleaseVersion == "" {
+			opts.ReleaseVersion = DefaultReleaseVersion
+		}
+	}
+	// The grammar gate accepts strict stable and prerelease versions. An
+	// explicit setup --release-version pin is validated against the official
+	// release metadata and the compatibility policy inside the engine's
+	// release step (release.ValidatePinnedRelease, shared with the update pin
+	// path) — after the key, target and config refusals, only when that step
+	// actually runs, and before any download. The backstops here refuse an
+	// explicit downgrade below the recorded version and an explicit pin that
+	// differs from the recorded version once the release step has completed,
+	// stable or prerelease, with full version strings preserved.
+	if !release.ValidReleaseVersion(opts.ReleaseVersion) {
+		return fmt.Errorf("setup: invalid worker release version %q (expected strict X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", opts.ReleaseVersion)
+	}
+	if recorded := e.st.Resources.ReleaseVersion; recorded != "" && release.CompareVersions(opts.ReleaseVersion, recorded) < 0 {
+		return fmt.Errorf("setup: requested worker v%s is older than the recorded v%s; refusing to downgrade through setup — use `mistral-review update --release-version %s --allow-downgrade` to change versions deliberately", opts.ReleaseVersion, recorded, opts.ReleaseVersion)
+	}
+	// An explicit pin that differs from the recorded version is refused once
+	// the release step has already completed: that step staged and verified
+	// the recorded version, and skipping it would silently deploy the recorded
+	// worker while the user asked for a different one. Equal pins still resume
+	// with zero requests. The remedy mirrors Engine.Update's own refusal gates
+	// so it never prints a command that would refuse.
+	if opts.ExplicitPin {
+		if rec, ok := e.st.Steps[StepRelease]; ok && rec != nil && rec.Status == state.StatusDone && opts.ReleaseVersion != e.st.Resources.ReleaseVersion {
+			return fmt.Errorf("setup: requested worker v%s differs from the recorded v%s and the release step already completed; refusing to switch versions through setup — %s", opts.ReleaseVersion, e.st.Resources.ReleaseVersion, e.setupVersionChangeRemedy(opts.ReleaseVersion))
+		}
 	}
 	e.fromDisk = opts.FromDisk
 	e.narrateDNSRetries(ctx)
@@ -578,6 +631,18 @@ func (e *Engine) Setup(ctx context.Context, opts SetupOptions) error {
 		}
 	}
 	return nil
+}
+
+// setupVersionChangeRemedy returns the actionable remedy for refusing an
+// explicit version change through setup. It mirrors Engine.Update's refusal
+// gates exactly: the update command is only printed when the recorded state
+// would let update proceed; otherwise the user must finish the installation
+// with a plain setup first.
+func (e *Engine) setupVersionChangeRemedy(version string) string {
+	if e.st.Resources.GitHubAppID != 0 && e.st.Resources.DeploymentName != "" && len(e.st.Resources.DeploymentBlock) > 0 && release.ValidateDeploymentBlock(e.st.Resources.DeploymentBlock) == nil {
+		return fmt.Sprintf("use `mistral-review update --release-version %s` to change the worker version on the existing installation", version)
+	}
+	return fmt.Sprintf("no active deployment is recorded yet and update would refuse — finish the installation with plain `mistral-review setup` first, then run `mistral-review update --release-version %s`", version)
 }
 
 // resetUpdateStep makes a step eligible for a new attempt while retaining its
@@ -704,8 +769,8 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 	if opts.ReleaseVersion == "" {
 		return fmt.Errorf("update: a target release version is required (e.g. --release-version 0.1.1)")
 	}
-	if !release.VersionPattern.MatchString(opts.ReleaseVersion) {
-		return fmt.Errorf("update: invalid target release version %q (expected X.Y.Z)", opts.ReleaseVersion)
+	if !release.ValidReleaseVersion(opts.ReleaseVersion) {
+		return fmt.Errorf("update: invalid target release version %q (expected X.Y.Z or a strict semver prerelease such as X.Y.Z-rc.1)", opts.ReleaseVersion)
 	}
 
 	e.updateRun = true
@@ -790,7 +855,7 @@ func (e *Engine) Update(ctx context.Context, opts UpdateOptions) (retErr error) 
 	}{
 		{StepPreflight, e.stepPreflightLight},
 		{StepRelease, func(ctx context.Context) error {
-			return e.stepRelease(ctx, SetupOptions(opts))
+			return e.stepRelease(ctx, SetupOptions{ReleaseVersion: opts.ReleaseVersion, FromDisk: opts.FromDisk})
 		}},
 		{StepDeploy, func(ctx context.Context) error {
 			return e.stepDeploy(ctx, SetupOptions{FromDisk: opts.FromDisk})
@@ -1220,6 +1285,25 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		e.pendingRelease = artifact
 		e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s verified (SHA256 %s...). Staged for deploy; the active release changes only after a successful deploy.", artifact.Version, artifact.SHA256[:12]))
 		return nil
+	}
+	// An explicit setup pin is validated against the official release
+	// metadata HERE — inside the step that actually downloads, after the
+	// established key, target and input refusals (runSetup key check,
+	// preflight, config) and only when this step executes. Completed stages
+	// skip both this validation and the fetch, and early refusals never
+	// reach it, so those paths perform no metadata request. Update pins are
+	// validated upstream in the CLI resolution layer and never set
+	// ExplicitPin. The Setup-top backstop remains the downgrade authority,
+	// hence allowDowngrade=true here (same delegation as the update path's
+	// callers); a missing metadata source fails closed before any network.
+	if opts.ExplicitPin && !e.updateRun {
+		if e.deps.WorkerReleases.APIBase == "" {
+			return fmt.Errorf("release: explicit pin v%s requires official release metadata validation but no release metadata source is configured; refusing to download an unverified worker", version)
+		}
+		if _, err := release.ValidatePinnedRelease(ctx, e.deps.WorkerReleases, version, e.st.Resources.ReleaseVersion, e.deps.CLIVersion, true); err != nil {
+			return err
+		}
+		e.deps.UI.Show(ctx, fmt.Sprintf("Worker release v%s verified against the official release metadata (exact tag, channel, assets, compatibility marker) before download.", version))
 	}
 	if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
 		// Same-version setup rerun: re-verify and extract fresh (review

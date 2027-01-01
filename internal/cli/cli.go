@@ -53,7 +53,7 @@ const usage = `mistral-review — local installer for the Mistral Review worker
 Usage:
   mistral-review setup     [flags]   guided provisioning (local web assistant)
   mistral-review update    [flags]   fetch a new worker release and redeploy
-  mistral-review self-update [--version X.Y.Z]  update the local CLI binary without reading worker state or credentials
+  mistral-review self-update [--version X.Y.Z|X.Y.Z-suffix]  update the local CLI binary without reading worker state or credentials
   mistral-review doctor    [flags]   read-only diagnostics
   mistral-review uninstall [flags]   inventory + guided removal
   mistral-review prompts   <subcommand> [flags]  customized worker prompt lifecycle (show/init/validate/diff/apply/reset)
@@ -80,7 +80,7 @@ Environment:
   TERM=dumb                  force plain line-based output
 
 setup flags:
-  --release-version X.Y.Z    worker release to install (default 0.1.0)
+  --release-version VERSION  worker release to install (default: the recorded version, or 0.1.0 on a fresh install; strict X.Y.Z or an exact prerelease X.Y.Z-suffix, validated against the official release metadata)
   --from-disk                deploy the extracted archive with ` + "`mistral apps deploy --from-disk`" + ` (experimental; default true)
   --ui web|terminal          interaction surface (default web):
                                web      guided wizard in the browser (loopback assistant, 127.0.0.1 only)
@@ -91,7 +91,7 @@ setup flags:
   --verbose                  show full narration, key help and raw engine diagnostics on stderr
 
 update flags:
-  --release-version X.Y.Z    target worker release (default: discover the latest compatible stable release)
+  --release-version VERSION  target worker release, X.Y.Z or an exact prerelease X.Y.Z-suffix (default: discover the latest compatible stable release)
   --allow-downgrade          allow an explicitly pinned older worker release (never implicit)
   --ui web|terminal          interaction surface (default terminal)
   --no-browser               do not auto-open URLs; browser-only steps print copyable links
@@ -540,11 +540,25 @@ func printCommandOutcome(stdout, stderr io.Writer, ui *terminalui.UI, command, r
 	printKeyFootnotesWithUI(ui, verbose)
 }
 
+// setupResumeCommand builds the rerun command printed on interruption and
+// rendered on the web assistant's final page. An explicit pin is carried
+// verbatim — full prerelease string included: without it a plain rerun
+// resolves to the recorded version, or to the stable default on an install
+// interrupted before any release was recorded, which can silently switch an
+// interrupted prerelease setup to the wrong worker.
+func setupResumeCommand(pinExplicit bool, version string) string {
+	resume := "mistral-review setup"
+	if pinExplicit && version != "" {
+		resume += " --release-version " + version
+	}
+	return resume
+}
+
 func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	common := addCommonFlags(fs)
-	version := fs.String("release-version", provision.DefaultReleaseVersion, "worker release version (X.Y.Z)")
+	version := fs.String("release-version", "", "worker release version (strict X.Y.Z or an exact prerelease X.Y.Z-suffix; default: the recorded version, or 0.1.0 on a fresh install)")
 	fromDisk := fs.Bool("from-disk", true, "deploy the extracted archive with --from-disk (experimental)")
 	uiMode := fs.String("ui", "web", "interaction surface: web or terminal")
 	noBrowser := fs.Bool("no-browser", false, "do not auto-open URLs; browser-only steps print copyable links")
@@ -564,6 +578,22 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	if err != nil {
 		return err
 	}
+
+	// Without the flag the engine resolves the recorded version (or the
+	// default on a fresh install), so a plain rerun resumes the pinned
+	// installation instead of requesting the default. An explicit pin is
+	// carried into the engine (SetupOptions.ExplicitPin) and validated
+	// against the official release metadata inside the release step that
+	// actually downloads — after the key, target and input refusals and
+	// only when that step runs — so completed resumes and early refusals
+	// perform no metadata request.
+	pinExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "release-version" {
+			pinExplicit = true
+		}
+	})
+	setupResume := setupResumeCommand(pinExplicit, *version)
 	credStore, err := common.credentialStore()
 	if err != nil {
 		return err
@@ -626,6 +656,11 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		GitHub:      common.githubClient(),
 		Mistral:     common.mistralClient(),
 		Deploy:      deployFunc,
+		// Official release-metadata source for explicit-pin validation
+		// inside the engine's release step (same injectable API base as the
+		// update pin path), plus the running binary version for marker checks.
+		WorkerReleases: newWorkerDiscoverer(common.githubAPIURL),
+		CLIVersion:     Version,
 		// Carry recorded active custom prompt overlays across the deploy
 		// (cli issue #26); a no-op when none are recorded.
 		PromptOverlays: prompts.NewCarrier(prompts.NewStore(store)),
@@ -639,6 +674,10 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	}
 	assistant.SetStatusFunc(stepStatusFunc(store, provision.SetupSteps))
 	assistant.SetAbortFunc(cancelSetup)
+	// The web final page renders the same (possibly pinned) resume command
+	// the terminal prints, so an interrupted explicit pin reruns with the
+	// full version string in both interaction paths.
+	assistant.SetRunInfo("setup", setupResume)
 	assistant.Start()
 	if *uiMode == "web" {
 		fmt.Fprintf(stdout, "Local web assistant listening on %s (loopback only).\n", assistant.URL())
@@ -655,9 +694,10 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	err = engine.Setup(setupCtx, provision.SetupOptions{
 		ReleaseVersion: *version,
 		FromDisk:       *fromDisk,
+		ExplicitPin:    pinExplicit,
 	})
 	termUI.Flush()
-	printCommandOutcome(stdout, stderr, termUI, "Setup", "mistral-review setup", err, *verbose)
+	printCommandOutcome(stdout, stderr, termUI, "Setup", setupResume, err, *verbose)
 	// Issue #7 lifecycle: an interactive web run keeps the loopback
 	// assistant alive in a bounded way after the engine returns, so the
 	// browser user sees the final page — the completion screen, or the
@@ -753,7 +793,7 @@ func runUpdate(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	common := addCommonFlags(fs)
-	version := fs.String("release-version", "", "target worker release version (X.Y.Z); default discovers the latest compatible stable release")
+	version := fs.String("release-version", "", "target worker release version (X.Y.Z or an exact prerelease X.Y.Z-suffix); default discovers the latest compatible stable release")
 	allowDowngrade := fs.Bool("allow-downgrade", false, "allow an explicitly pinned older worker release")
 	fromDisk := fs.Bool("from-disk", true, "deploy with --from-disk (experimental)")
 	uiMode := fs.String("ui", "terminal", "interaction surface: web or terminal")

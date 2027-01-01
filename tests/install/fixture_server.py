@@ -6,7 +6,13 @@ Serves a fake "GitHub Releases" layout from a fixture root directory, on
 127.0.0.1 only, with no external network access:
 
   GET /api/repos/mistral-review/cli/releases/latest
-      -> {"tag_name": "v<contents of <root>/latest.txt>"}
+      -> <root>/latest.json verbatim when present (used to test draft /
+         prerelease refusals on the automatic path), otherwise
+         {"tag_name": "v<contents of <root>/latest.txt>",
+          "draft": false, "prerelease": false}
+  GET /api/repos/mistral-review/cli/releases/tags/<tag>
+      -> <root>/meta/<tag>.json verbatim (exact-tag release metadata for
+         pin verification), 404 when absent
   GET /<scenario>/releases/download/v<version>/<file>
       -> <root>/<scenario>/v<version>/<file>   (404 when absent)
 
@@ -25,6 +31,7 @@ import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 API_LATEST_PATH = "/api/repos/mistral-review/cli/releases/latest"
+API_TAGS_PREFIX = "/api/repos/mistral-review/cli/releases/tags/"
 DOWNLOAD_MARKER = "/releases/download/"
 
 
@@ -40,10 +47,38 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _serve_file(self, candidate):
+        """Serve candidate when it is a file inside the fixture root."""
+        root = os.path.realpath(self.root)
+        resolved = os.path.realpath(candidate)
+        if resolved.startswith(root + os.sep) and os.path.isfile(resolved):
+            with open(resolved, "rb") as handle:
+                self._send(200, handle.read(), "application/json")
+            return True
+        return False
+
     def do_GET(self):
         if self.path == API_LATEST_PATH:
-            body = json.dumps({"tag_name": "v" + self.latest}).encode("utf-8")
+            # Optional full override of the latest-release response, used to
+            # test draft/prerelease refusals on the automatic path.
+            if self._serve_file(os.path.join(self.root, "latest.json")):
+                return
+            body = json.dumps({
+                "tag_name": "v" + self.latest,
+                "draft": False,
+                "prerelease": False,
+            }).encode("utf-8")
             self._send(200, body, "application/json")
+            return
+
+        if self.path.startswith(API_TAGS_PREFIX):
+            # Exact-tag release metadata for pin verification:
+            # <root>/meta/<tag>.json, 404 when absent. The realpath check
+            # refuses any tag that would escape the fixture root.
+            tag = self.path[len(API_TAGS_PREFIX):]
+            if self._serve_file(os.path.join(self.root, "meta", tag + ".json")):
+                return
+            self._send(404)
             return
 
         if DOWNLOAD_MARKER in self.path:

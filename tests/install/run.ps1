@@ -1,13 +1,16 @@
-# tests/install/run.ps1 — install.ps1 test suite against LOCAL fixtures.
+# tests/install/run.ps1 -- install.ps1 test suite against LOCAL fixtures.
 #
 # No network and no real releases are involved: this script builds fake
 # release archives + checksums.txt in a temp directory, serves them on
 # 127.0.0.1 with tests/install/fixture_server.py, and runs install.ps1 in
 # child pwsh processes against them through the MISTRAL_REVIEW_* override
-# hooks. It covers the happy paths (pinned version, stable resolution,
-# native architecture detection) and the failure modes — checksum mismatch,
-# missing checksum entry, missing checksums.txt, invalid version,
-# unsupported platform — asserting that a failed install never replaces an
+# hooks. It covers the happy paths (pinned stable version, pinned exact
+# prerelease version with release-metadata verification, stable resolution,
+# native architecture detection) and the failure modes -- checksum mismatch,
+# missing checksum entry, missing checksums.txt, invalid version, pin
+# metadata mismatches (draft, prerelease-flag mismatch both directions, tag
+# mismatch, missing release), a prerelease /releases/latest response,
+# unsupported platform -- asserting that a failed install never replaces an
 # existing binary. On real Windows it also verifies the user PATH update.
 #
 # Runs on windows-latest (CI) and on any OS with pwsh + python installed:
@@ -189,7 +192,7 @@ function Read-BoundedFile([string]$Path, [int]$MaxChars = 2000) {
 try {
     # ---- fixture generation ----------------------------------------------------
     $Fix = Join-Path $Tmp "fixtures"
-    foreach ($v in @("1.2.3", "1.2.4")) {
+    foreach ($v in @("1.2.3", "1.2.4", "1.3.0-rc.1")) {
         foreach ($p in @("windows_amd64", "windows_arm64")) {
             New-FixtureArchive $v $p (Join-Path $Fix "ok/v$v")
         }
@@ -197,8 +200,29 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $Fix "latest.txt"), "1.2.4")
 
+    # Exact-tag release metadata for pin verification, served at
+    # /api/repos/mistral-review/cli/releases/tags/<tag> from
+    # <root>/meta/<tag>.json.
+    New-Item -ItemType Directory -Path (Join-Path $Fix "meta") -Force | Out-Null
+    $metaRows = @(
+        @{ Tag = "v1.2.3";      Draft = $false; Pre = $false; Name = "" },
+        @{ Tag = "v1.3.0-rc.1"; Draft = $false; Pre = $true;  Name = "" },
+        @{ Tag = "v9.9.9";      Draft = $false; Pre = $true;  Name = "" },     # a stable pin must refuse a prerelease-flagged release
+        @{ Tag = "v8.8.8-rc.1"; Draft = $false; Pre = $false; Name = "" },     # a prerelease pin must refuse stable-flagged metadata
+        @{ Tag = "v7.7.7";      Draft = $true;  Pre = $false; Name = "" },     # drafts are always refused
+        @{ Tag = "v6.6.6";      Draft = $false; Pre = $false; Name = "v9.9.9" } # tag mismatch: the metadata names another tag
+    )
+    foreach ($row in $metaRows) {
+        $name = if ($row.Name) { $row.Name } else { $row.Tag }
+        $draftJson = if ($row.Draft) { "true" } else { "false" }
+        $preJson = if ($row.Pre) { "true" } else { "false" }
+        $json = '{{"tag_name": "{0}", "draft": {1}, "prerelease": {2}}}' -f $name, $draftJson, $preJson
+        [IO.File]::WriteAllText((Join-Path $Fix "meta/$($row.Tag).json"), $json)
+    }
+    # v5.5.5 deliberately has NO metadata file: the API answers 404.
+
     # tampered: original checksums.txt, but the windows_amd64 archive was
-    # modified afterwards — any install of that asset must fail SHA256.
+    # modified afterwards -- any install of that asset must fail SHA256.
     Copy-Item -Recurse (Join-Path $Fix "ok/v1.2.3") (Join-Path $Fix "tampered/v1.2.3")
     [IO.File]::AppendAllText((Join-Path $Fix "tampered/v1.2.3/mistral-review_1.2.3_windows_amd64.zip"), "tampered")
 
@@ -298,6 +322,90 @@ try {
         Assert (([IO.File]::ReadAllText($installed)) -eq $expected) "stable resolution did not install the latest fixture (1.2.4)"
     }
 
+    Test-Case "happy path: exact prerelease pin installs with metadata verification" {
+        $T = Join-Path $Tmp "t-happy-pinned-prerelease"
+        $r = Invoke-Installer $T @{
+            MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+            MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+            MISTRAL_REVIEW_API_URL     = $Api
+            MISTRAL_REVIEW_VERSION     = "1.3.0-rc.1"
+            MISTRAL_REVIEW_OS          = "windows"
+        }
+        Assert ($r.ExitCode -eq 0) "exit code $($r.ExitCode): $($r.Output)"
+        $installed = Join-Path $T "bin/mistral-review.exe"
+        Assert (Test-Path $installed) "binary was not installed"
+        $expected = "@echo off`nrem mistral-review fixture 1.3.0-rc.1 windows_$NativeArch`n"
+        Assert (([IO.File]::ReadAllText($installed)) -eq $expected) "installed binary differs from the windows_$NativeArch prerelease fixture"
+        Assert ($r.Output -match "verifying release metadata for v1.3.0-rc.1") "no metadata verification in the output: $($r.Output)"
+    }
+
+    Test-Case "pin metadata mismatches and missing releases are refused" {
+        $rows = @(
+            @{ Version = "8.8.8-rc.1"; Want = "not marked as a prerelease" },
+            @{ Version = "9.9.9";      Want = "marked as a prerelease" },
+            @{ Version = "7.7.7";      Want = "draft" },
+            @{ Version = "6.6.6";      Want = "tag mismatch" },
+            @{ Version = "5.5.5";      Want = "could not verify release" }
+        )
+        foreach ($row in $rows) {
+            $T = Join-Path $Tmp "t-pinmeta-$($row.Version)"
+            New-Item -ItemType Directory -Path (Join-Path $T "bin") -Force | Out-Null
+            $existing = Join-Path $T "bin/mistral-review.exe"
+            [IO.File]::WriteAllText($existing, "OLD-BINARY")
+            $r = Invoke-Installer $T @{
+                MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+                MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+                MISTRAL_REVIEW_API_URL     = $Api
+                MISTRAL_REVIEW_VERSION     = $row.Version
+                MISTRAL_REVIEW_OS          = "windows"
+            }
+            Assert ($r.ExitCode -ne 0) "pin $($row.Version) was accepted despite bad metadata"
+            Assert ($r.Output -match [regex]::Escape($row.Want)) "pin $($row.Version): no '$($row.Want)' error in the output: $($r.Output)"
+            Assert (([IO.File]::ReadAllText($existing)) -eq "OLD-BINARY") "pin $($row.Version): the existing installation was replaced on failure"
+        }
+    }
+
+    Test-Case "automatic latest refuses a prerelease response" {
+        # The automatic path must refuse a prerelease (or draft)
+        # /releases/latest response. This needs its own fixture root because
+        # latest.json overrides the response for the whole server, so a
+        # second loopback server runs for this test only.
+        $T = Join-Path $Tmp "t-latest-prerelease"
+        $root2 = Join-Path $T "root"
+        New-Item -ItemType Directory -Path $root2 -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $root2 "latest.txt"), "9.9.9")
+        [IO.File]::WriteAllText((Join-Path $root2 "latest.json"), '{"tag_name": "v9.9.9-rc.1", "draft": false, "prerelease": true}')
+        $portFile2 = Join-Path $T "port"
+        $proc2 = Start-Process -FilePath $Python `
+            -ArgumentList @("`"$FixtureServer`"", "--root", "`"$root2`"", "--port-file", "`"$portFile2`"") `
+            -PassThru -NoNewWindow
+        try {
+            $port2 = $null
+            for ($i = 0; $i -lt 100; $i++) {
+                $proc2.Refresh()
+                if ($proc2.HasExited) { throw "second fixture server exited early (code $($proc2.ExitCode))" }
+                if (Test-Path $portFile2) {
+                    $raw = ""
+                    try { $raw = [IO.File]::ReadAllText($portFile2).Trim() } catch { }
+                    if ($raw.Length -gt 0) { $port2 = $raw; break }
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            Assert ($null -ne $port2) "second fixture server did not start"
+            $r = Invoke-Installer $T @{
+                MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
+                MISTRAL_REVIEW_BASE_URL    = "$Base/ok/releases/download"
+                MISTRAL_REVIEW_API_URL     = "http://127.0.0.1:$port2/api/repos/mistral-review/cli"
+                MISTRAL_REVIEW_OS          = "windows"
+            }
+            Assert ($r.ExitCode -ne 0) "installer succeeded on a prerelease latest response"
+            Assert ($r.Output -match "draft or prerelease") "no draft/prerelease refusal in the output: $($r.Output)"
+            Assert (-not (Test-Path (Join-Path $T "bin/mistral-review.exe"))) "a binary was installed despite the refusal"
+        } finally {
+            Stop-Process -Id $proc2.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     Test-Case "checksum mismatch refuses and keeps the existing install" {
         $T = Join-Path $Tmp "t-tampered"
         New-Item -ItemType Directory -Path (Join-Path $T "bin") -Force | Out-Null
@@ -347,7 +455,7 @@ try {
     }
 
     Test-Case "invalid versions are refused" {
-        foreach ($bad in @("1.2", "1.2.3-rc1", "v1.2.3", "latest")) {
+        foreach ($bad in @("1.2", "v1.2.3", "latest", "1.2.3-", "1.2.3-rc..1", "1.2.3-01", "1.2.3-rc.1+build", "01.2.3", "1.2.03")) {
             $T = Join-Path $Tmp "t-invalid-$bad"
             $r = Invoke-Installer $T @{
                 MISTRAL_REVIEW_INSTALL_DIR = Join-Path $T "bin"
