@@ -31,6 +31,10 @@ REST deployment is an evaluation, not an implemented alternative.
 - `internal/github/`: GitHub API calls (App JWT over HTTPS).
 - `internal/mistralapi/`: documented Mistral API calls, deployment listing and
   namespaced workspace-secret writes.
+- `internal/directdeploy/`: hypothetical direct-REST deployment contract
+  client (issue #23 evaluation) with strict parsers, tested only against
+  loopback fakes — deliberately unwired; the external Mistral CLI remains the
+  deployment mechanism.
 - `internal/release/`: fetch and verify worker release archives.
 - `internal/prompts/`: customized worker review prompt lifecycle (issue #26):
   the shared validation contract (mirroring the worker's prompts.py), the
