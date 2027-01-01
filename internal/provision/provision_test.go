@@ -208,6 +208,14 @@ type fakeServices struct {
 
 	counts map[string]int
 	bodies map[string][]map[string]any
+	// log records every request across the fake services in order
+	// ("<service> <METHOD> <path>") for call-ordering and request-count
+	// assertions (explicit-pin validation ordering, early-refusal zero
+	// request guarantees). pinMetadata holds the by-tag release metadata
+	// served at /repos/mistral-review/workflow/releases/tags/v<version>,
+	// keyed by version without the v prefix.
+	log         []string
+	pinMetadata map[string]string
 
 	webhookFailures   int  // number of times POST /v1/webhooks returns 500 after recording
 	webhookSecretLeak bool // echo the secret in error bodies (redaction test)
@@ -276,6 +284,10 @@ func newFakeServices(t *testing.T) *fakeServices {
 		deploymentID: "dep-1", deploymentWorkspaceID: "ws-1",
 		deploymentActive: true, deploymentWorkerCount: 1, deploymentActiveWorkerCount: 1,
 		deploymentStatusObject: true, deploymentPhase: "active", deploymentListStatus: http.StatusOK,
+		pinMetadata: map[string]string{
+			"0.1.0": pinMetadataJSON("0.1.0", false, ""),
+			"0.1.1": pinMetadataJSON("0.1.1", false, "minimum-cli-version: 0.1.0"),
+		},
 	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -310,7 +322,22 @@ func newFakeServices(t *testing.T) *fakeServices {
 		record("github.installations", r)
 		fmt.Fprint(w, `[{"id": 7, "account": {"login": "octocat"}, "repository_selection": "selected"}]`)
 	})
-	fs.githubSrv = httptest.NewServer(ghMux)
+	// By-tag worker release metadata for explicit-pin validation
+	// (release.ValidatePinnedRelease). Unknown versions answer 404, which
+	// the discoverer maps to "release does not exist".
+	ghMux.HandleFunc("/repos/mistral-review/workflow/releases/tags/", func(w http.ResponseWriter, r *http.Request) {
+		version := strings.TrimPrefix(r.URL.Path, "/repos/mistral-review/workflow/releases/tags/v")
+		fs.mu.Lock()
+		body, ok := fs.pinMetadata[version]
+		fs.mu.Unlock()
+		if r.Method != http.MethodGet || !ok {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":"not found"}`)
+			return
+		}
+		fmt.Fprint(w, body)
+	})
+	fs.githubSrv = httptest.NewServer(fs.logMiddleware("github", ghMux))
 	t.Cleanup(fs.githubSrv.Close)
 
 	// --- Fake Mistral API ---
@@ -427,7 +454,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 		}
 		fmt.Fprint(w, body)
 	})
-	fs.mistralSrv = httptest.NewServer(iMux)
+	fs.mistralSrv = httptest.NewServer(fs.logMiddleware("mistral", iMux))
 	t.Cleanup(fs.mistralSrv.Close)
 
 	// --- Fake release server (v0.1.0, v0.1.1 and the v0.3.0-rc.1 prerelease) ---
@@ -459,7 +486,7 @@ func newFakeServices(t *testing.T) *fakeServices {
 			w.Write(archive)
 		})
 	}
-	fs.releaseSrv = httptest.NewServer(rMux)
+	fs.releaseSrv = httptest.NewServer(fs.logMiddleware("release", rMux))
 	t.Cleanup(fs.releaseSrv.Close)
 	return fs
 }
@@ -552,6 +579,37 @@ func (fs *fakeServices) count(key string) int {
 	return fs.counts[key]
 }
 
+// logMiddleware records every request in order ("<service> <METHOD> <path>")
+// before delegating, for call-ordering and request-count assertions.
+func (fs *fakeServices) logMiddleware(service string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.mu.Lock()
+		fs.log = append(fs.log, service+" "+r.Method+" "+r.URL.Path)
+		fs.mu.Unlock()
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requestLog returns a copy of the ordered request log.
+func (fs *fakeServices) requestLog() []string {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return append([]string(nil), fs.log...)
+}
+
+// pinMetadataJSON builds by-tag release metadata for the fake GitHub API,
+// mirroring the e2e stack's workerRelease shape.
+func pinMetadataJSON(version string, prerelease bool, body string, extraAssets ...string) string {
+	assets := []string{release.AssetName(version), release.ChecksumsFile}
+	assets = append(assets, extraAssets...)
+	assetJSON := make([]string, 0, len(assets))
+	for _, a := range assets {
+		assetJSON = append(assetJSON, fmt.Sprintf(`{"name":%q}`, a))
+	}
+	return fmt.Sprintf(`{"tag_name":%q,"name":%q,"draft":false,"prerelease":%t,"published_at":"2024-01-01T00:00:00Z","body":%q,"assets":[%s]}`,
+		"v"+version, "v"+version, prerelease, body, strings.Join(assetJSON, ","))
+}
+
 func (fs *fakeServices) lastBody(key string) map[string]any {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
@@ -637,6 +695,10 @@ func newHarness(t *testing.T) *harness {
 		Release: fetcher,
 		GitHub:  ghClient,
 		Mistral: iClient,
+		// Official metadata source for explicit-pin validation in the
+		// release step, plus a released CLI version for marker checks.
+		WorkerReleases: release.Discoverer{APIBase: fs.githubSrv.URL, HTTP: fs.githubSrv.Client()},
+		CLIVersion:     "9.9.9",
 		Deploy: func(ctx context.Context, workDir, org, workspace string, fromDisk bool, log io.Writer) (string, error) {
 			fs.mu.Lock()
 			fs.deployCalls = append(fs.deployCalls, deployCall{workDir: workDir, org: org, workspace: workspace, fromDisk: fromDisk})

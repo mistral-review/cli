@@ -554,37 +554,6 @@ func setupResumeCommand(pinExplicit bool, version string) string {
 	return resume
 }
 
-// validateSetupPin validates an explicitly requested setup --release-version
-// against the official release metadata and the compatibility policy before
-// any credential, vault or deployment interaction — the same validation the
-// update pin path performs (validatePinnedWorkerRelease), so a fresh install
-// can never consume an unverified tag, draft, mismatched channel, missing
-// assets or an unsatisfied marker. The recorded version additionally guards
-// against downgrading through setup; the engine re-checks the same rule and
-// resolves an absent flag to the recorded version (or the default on a fresh
-// install). AllowDowngrade is passed through to the shared validator because
-// the downgrade refusal above carries the setup-appropriate message and
-// remedy.
-func validateSetupPin(ctx context.Context, common *commonFlags, store *state.Store, pinned string) error {
-	installed := ""
-	st, err := store.Load()
-	switch {
-	case err == nil:
-		installed = st.Resources.ReleaseVersion
-	case errors.Is(err, os.ErrNotExist):
-		// Fresh installation: nothing recorded.
-	default:
-		return fmt.Errorf("setup: cannot load state: %w — refusing to validate the requested worker release without a verified record of the current installation", err)
-	}
-	if installed != "" && release.CompareVersions(pinned, installed) < 0 {
-		return fmt.Errorf("setup: requested worker v%s is older than the recorded v%s; refusing to downgrade through setup — use `mistral-review update --release-version %s --allow-downgrade` to change versions deliberately", pinned, installed, pinned)
-	}
-	if _, err := validatePinnedWorkerRelease(ctx, newWorkerDiscoverer(common.githubAPIURL), pinned, installed, Version, true); err != nil {
-		return fmt.Errorf("setup: %w", err)
-	}
-	return nil
-}
-
 func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -610,25 +579,20 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		return err
 	}
 
-	// An explicitly pinned worker release is validated against the official
-	// release metadata and the compatibility policy BEFORE any credential,
-	// vault or deployment interaction — the same validation the update pin
-	// path performs, so a fresh install can never consume an unverified tag,
-	// draft, mismatched channel, missing assets or an unsatisfied marker.
 	// Without the flag the engine resolves the recorded version (or the
 	// default on a fresh install), so a plain rerun resumes the pinned
-	// installation instead of requesting the default.
+	// installation instead of requesting the default. An explicit pin is
+	// carried into the engine (SetupOptions.ExplicitPin) and validated
+	// against the official release metadata inside the release step that
+	// actually downloads — after the key, target and input refusals and
+	// only when that step runs — so completed resumes and early refusals
+	// perform no metadata request.
 	pinExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "release-version" {
 			pinExplicit = true
 		}
 	})
-	if pinExplicit {
-		if err := validateSetupPin(ctx, common, store, *version); err != nil {
-			return err
-		}
-	}
 	setupResume := setupResumeCommand(pinExplicit, *version)
 	credStore, err := common.credentialStore()
 	if err != nil {
@@ -692,6 +656,11 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		GitHub:      common.githubClient(),
 		Mistral:     common.mistralClient(),
 		Deploy:      deployFunc,
+		// Official release-metadata source for explicit-pin validation
+		// inside the engine's release step (same injectable API base as the
+		// update pin path), plus the running binary version for marker checks.
+		WorkerReleases: newWorkerDiscoverer(common.githubAPIURL),
+		CLIVersion:     Version,
 		// Carry recorded active custom prompt overlays across the deploy
 		// (cli issue #26); a no-op when none are recorded.
 		PromptOverlays: prompts.NewCarrier(prompts.NewStore(store)),
@@ -725,6 +694,7 @@ func runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	err = engine.Setup(setupCtx, provision.SetupOptions{
 		ReleaseVersion: *version,
 		FromDisk:       *fromDisk,
+		ExplicitPin:    pinExplicit,
 	})
 	termUI.Flush()
 	printCommandOutcome(stdout, stderr, termUI, "Setup", setupResume, err, *verbose)

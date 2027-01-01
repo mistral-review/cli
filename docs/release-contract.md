@@ -248,8 +248,10 @@ exact pins only, never discovery candidates:
   prerelease is released first or alongside the worker prerelease;
 - `setup --release-version` accepts the same exact prerelease pins and
   performs the **same full metadata, channel, asset, marker and policy
-  validation** through the shared pin validator before any credential or
-  deployment interaction. Without the flag, setup resolves the recorded
+  validation** through the shared pin validator inside the release step that
+  downloads — after the key, target and config steps, only when that step
+  actually runs (completed stages skip it), and before the download, GitHub
+  App creation and deploy. Without the flag, setup resolves the recorded
   version (or `0.1.0` on a fresh install), so a plain rerun resumes the
   pinned installation; an explicit pin older than the recorded version is
   refused, and an interrupted setup prints a resume command that carries
