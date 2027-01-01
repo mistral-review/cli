@@ -223,8 +223,10 @@ func NewState(now time.Time) *State {
 func (s *Store) Load() (*State, error) {
 	path := filepath.Join(s.dir, StateFile)
 	s.mu.RLock()
-	//nolint:gosec // G304: path is the state directory joined with the constant state file name
-	data, err := os.ReadFile(path)
+	// securefs.ReadFile opens with delete sharing on Windows and
+	// securefs.AtomicRename replaces via POSIX semantics, so a concurrent
+	// rename over state.json does not fail while a reader holds it open.
+	data, err := securefs.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("state: read %s: %w", path, err)
@@ -268,8 +270,10 @@ func (s *Store) Save(st *State) error {
 func (s *Store) LoadCredentials() (*Credentials, error) {
 	path := filepath.Join(s.dir, CredentialsFile)
 	s.mu.RLock()
-	//nolint:gosec // G304: path is the state directory joined with the constant credentials file name
-	data, err := os.ReadFile(path)
+	// securefs.ReadFile opens with delete sharing on Windows and
+	// securefs.AtomicRename replaces via POSIX semantics, so a concurrent
+	// rename over credentials.json does not fail while a reader holds it open.
+	data, err := securefs.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {
 		return nil, fmt.Errorf("state: read %s: %w", path, err)
