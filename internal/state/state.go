@@ -223,8 +223,9 @@ func NewState(now time.Time) *State {
 func (s *Store) Load() (*State, error) {
 	path := filepath.Join(s.dir, StateFile)
 	s.mu.RLock()
-	// securefs.ReadFile shares delete access on Windows so a concurrent
-	// atomic rename over state.json does not fail with "Access is denied".
+	// securefs.ReadFile opens with delete sharing on Windows and
+	// securefs.AtomicRename replaces via POSIX semantics, so a concurrent
+	// rename over state.json does not fail while a reader holds it open.
 	data, err := securefs.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {
@@ -269,8 +270,9 @@ func (s *Store) Save(st *State) error {
 func (s *Store) LoadCredentials() (*Credentials, error) {
 	path := filepath.Join(s.dir, CredentialsFile)
 	s.mu.RLock()
-	// securefs.ReadFile shares delete access on Windows so a concurrent
-	// atomic rename over credentials.json does not fail with "Access is denied".
+	// securefs.ReadFile opens with delete sharing on Windows and
+	// securefs.AtomicRename replaces via POSIX semantics, so a concurrent
+	// rename over credentials.json does not fail while a reader holds it open.
 	data, err := securefs.ReadFile(path)
 	s.mu.RUnlock()
 	if err != nil {

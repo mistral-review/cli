@@ -260,10 +260,11 @@ func TestConcurrentSaveLoad(t *testing.T) {
 // runSetup builds separate Store instances for the engine, the credential
 // store and the status page over the same directory, so the per-instance
 // mutex does not coordinate them. Reads must always observe a complete state
-// file and writes must never fail. On Windows this exercises
-// securefs.ReadFile's delete-sharing open against AtomicRename; with Go's
-// default os.ReadFile share mode the renames fail with "Access is denied"
-// while a reader holds the file open.
+// file and writes must never fail. On Windows this exercises both required
+// pieces together: securefs.ReadFile's delete-sharing open and
+// securefs.AtomicRename's POSIX replace — with Go's default os.ReadFile share
+// mode, or with MoveFileEx alone, the renames fail with "Access is denied"
+// while a reader holds the file open (real Windows CI, PR #28 run 53120012724).
 func TestConcurrentSaveLoadAcrossInstances(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "home")
 	writer := NewStore(dir)

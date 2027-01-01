@@ -41,7 +41,8 @@ func TestReadFileEmpty(t *testing.T) {
 
 // TestReadFileMissing pins the os.ReadFile error contract that callers rely
 // on: a missing file must match errors.Is(err, os.ErrNotExist) and
-// os.IsNotExist so LoadOrNew-style fallbacks keep working on every platform.
+// os.IsNotExist so LoadOrNew-style fallbacks keep working on every platform,
+// and the error must be an *os.PathError like os.ReadFile returns.
 func TestReadFileMissing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.json")
 	_, err := ReadFile(path)
@@ -54,15 +55,36 @@ func TestReadFileMissing(t *testing.T) {
 	if !os.IsNotExist(err) {
 		t.Fatalf("os.IsNotExist(err) = false for %v", err)
 	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("errors.As(err, *os.PathError) = false for %T %v", err, err)
+	}
+}
+
+// TestReadFileInvalidPath pins that an invalid path (here: an embedded NUL
+// byte, which no OS path may contain) is reported as an *os.PathError on every
+// platform, like os.ReadFile does, instead of a bare formatted error.
+func TestReadFileInvalidPath(t *testing.T) {
+	_, err := ReadFile(filepath.Join(t.TempDir(), "bad\x00path"))
+	if err == nil {
+		t.Fatal("ReadFile on an invalid path succeeded")
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("errors.As(err, *os.PathError) = false for %T %v", err, err)
+	}
 }
 
 // TestReadFileConcurrentWithAtomicRename hammers ReadFile while another
 // goroutine renames new versions over the same path. Every read must return
 // one complete version, never a partial or mixed file, and no rename may
-// fail. On Windows this exercises the delete-sharing open in read_windows.go:
-// with Go's default os.ReadFile share mode (FILE_SHARE_READ|FILE_SHARE_WRITE
-// only) the renames fail with "Access is denied" while a reader holds the
-// file open.
+// fail. On Windows this exercises both required pieces together: the
+// delete-sharing open in read_windows.go (Go's default os.ReadFile share mode,
+// FILE_SHARE_READ|FILE_SHARE_WRITE only, makes any replace fail with
+// "Access is denied" while a reader holds the file open) and the POSIX
+// replace in rename_windows.go (MoveFileEx alone still fails with open
+// handles even when they share delete — real Windows CI, PR #28 run
+// 53120012724).
 func TestReadFileConcurrentWithAtomicRename(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "state.json")

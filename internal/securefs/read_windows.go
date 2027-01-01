@@ -4,7 +4,6 @@ package securefs
 
 import (
 	"errors"
-	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -14,12 +13,19 @@ import (
 // replaces through AtomicRename. Go's os.ReadFile opens files with
 // FILE_SHARE_READ|FILE_SHARE_WRITE only (Go src/syscall/syscall_windows.go,
 // the sharemode computed in Open), so a reader holding the file open makes
-// MoveFileEx(MOVEFILE_REPLACE_EXISTING) fail with ERROR_ACCESS_DENIED. That
-// is the post-merge Windows CI failure of TestStatusPageConcurrentWithEngine:
-// the status page read state.json while the engine renamed a new version over
-// it. Adding FILE_SHARE_DELETE lets a concurrent AtomicRename proceed while
-// the read handle stays open; the handle keeps referencing the replaced
-// file's content, so a reader still observes one complete version, never a
+// any replace of that file fail with ERROR_ACCESS_DENIED. That was the
+// post-merge Windows CI failure of TestStatusPageConcurrentWithEngine: the
+// status page read state.json while the engine renamed a new version over it.
+//
+// Delete sharing is NECESSARY but NOT SUFFICIENT on its own: real Windows CI
+// (PR #28, run 53120012724) showed MoveFileEx(MOVEFILE_REPLACE_EXISTING)
+// still failing with Access is denied while a delete-sharing reader held the
+// target open. The second required piece is on the writer side:
+// securefs.AtomicRename uses POSIX replace semantics (FileRenameInfoEx with
+// FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS), which Microsoft
+// documents as allowing replacement "even if there are existing handles to
+// it", with existing handles keeping the replaced file's content valid. A
+// reader using this share mode then observes one complete version, never a
 // partial file.
 const sharedReadShareMode = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
@@ -28,7 +34,7 @@ const sharedReadShareMode = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE |
 func openSharedRead(path string) (windows.Handle, error) {
 	pathUTF16, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return windows.InvalidHandle, fmt.Errorf("securefs: read: invalid path %q: %w", path, err)
+		return windows.InvalidHandle, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	h, err := windows.CreateFile(
 		pathUTF16,
@@ -45,10 +51,11 @@ func openSharedRead(path string) (windows.Handle, error) {
 	return h, nil
 }
 
-// ReadFile reads the named file with delete sharing (see sharedReadShareMode)
-// so a concurrent AtomicRename over the same path does not fail with
-// "Access is denied". A missing file reports an error matching os.ErrNotExist,
-// preserving the os.ReadFile error contract that callers rely on.
+// ReadFile reads the named file with delete sharing (see sharedReadShareMode).
+// Together with the POSIX replace in AtomicRename this lets a concurrent
+// rename over the same path proceed while the read handle stays open. A
+// missing file reports an error matching os.ErrNotExist, preserving the
+// os.ReadFile error contract that callers rely on.
 func ReadFile(path string) ([]byte, error) {
 	h, err := openSharedRead(path)
 	if err != nil {
@@ -75,12 +82,12 @@ func ReadFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// readPathError wraps err in an *os.PathError, mapping the Windows not-found
-// errors to os.ErrNotExist so errors.Is(err, os.ErrNotExist) and os.IsNotExist
-// behave exactly as they do for os.ReadFile errors.
+// readPathError wraps err in an *os.PathError, preserving the original Windows
+// error value. Go's syscall.Errno.Is already maps ERROR_FILE_NOT_FOUND and
+// ERROR_PATH_NOT_FOUND to os.ErrNotExist (and ERROR_ACCESS_DENIED to
+// os.ErrPermission), so errors.Is(err, os.ErrNotExist) and os.IsNotExist keep
+// working exactly as they do for os.ReadFile errors without replacing the
+// underlying errno.
 func readPathError(op, path string, err error) error {
-	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-		return &os.PathError{Op: op, Path: path, Err: os.ErrNotExist}
-	}
 	return &os.PathError{Op: op, Path: path, Err: err}
 }

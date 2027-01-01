@@ -15,7 +15,9 @@ import (
 // openWithShareMode opens path for reading with an explicit share mode, the
 // way Go's os.Open does internally: src/syscall/syscall_windows.go computes
 // sharemode := FILE_SHARE_READ|FILE_SHARE_WRITE in Open, without
-// FILE_SHARE_DELETE.
+// FILE_SHARE_DELETE. The caller owns the returned handle and must close it
+// exactly once: handle values can be reused by the OS after a close, so a
+// second CloseHandle on a stale value could close an unrelated handle.
 func openWithShareMode(t *testing.T, path string, shareMode uint32) windows.Handle {
 	t.Helper()
 	pathUTF16, err := windows.UTF16PtrFromString(path)
@@ -26,7 +28,6 @@ func openWithShareMode(t *testing.T, path string, shareMode uint32) windows.Hand
 	if err != nil {
 		t.Fatalf("CreateFile: %v", err)
 	}
-	t.Cleanup(func() { _ = windows.CloseHandle(h) })
 	return h
 }
 
@@ -69,13 +70,14 @@ func writeTempAndRename(t *testing.T, dir, target, content string) error {
 	return AtomicRename(name, target)
 }
 
-// TestAtomicRenameBlockedByDefaultShareModeReader deterministically reproduces
-// the mechanism behind the post-merge Windows CI failure (run 53076460026, job
-// 164355873889, TestStatusPageConcurrentWithEngine): a reader holding the
-// target open with Go's default os.ReadFile share mode — FILE_SHARE_READ|
-// FILE_SHARE_WRITE without FILE_SHARE_DELETE — makes MoveFileEx(
-// MOVEFILE_REPLACE_EXISTING) fail with ERROR_ACCESS_DENIED, and the os.Rename
-// fallback fails the same way.
+// TestAtomicRenameBlockedByDefaultShareModeReader is the hazard control: a
+// reader holding the target open with Go's default os.ReadFile share mode —
+// FILE_SHARE_READ|FILE_SHARE_WRITE without FILE_SHARE_DELETE — must still
+// make the replace fail with ERROR_ACCESS_DENIED. POSIX replace semantics
+// govern handles that DO share delete; a handle that does not share delete
+// still blocks replacement of the name through share-mode enforcement, which
+// is why this control keeps its expectation. Real Windows CI is the arbiter
+// if official semantics ever prove otherwise.
 func TestAtomicRenameBlockedByDefaultShareModeReader(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "state.json")
@@ -84,6 +86,12 @@ func TestAtomicRenameBlockedByDefaultShareModeReader(t *testing.T) {
 	}
 	// Exactly the share mode Go's os.ReadFile uses.
 	h := openWithShareMode(t, target, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE)
+	open := true
+	defer func() {
+		if open {
+			_ = windows.CloseHandle(h)
+		}
+	}()
 
 	err := writeTempAndRename(t, dir, target, "new")
 	if err == nil {
@@ -93,20 +101,26 @@ func TestAtomicRenameBlockedByDefaultShareModeReader(t *testing.T) {
 		t.Fatalf("AtomicRename error = %v, want an access-denied failure", err)
 	}
 
-	// Once the reader closes the handle, the same rename succeeds.
+	// Once the reader closes the handle, the same rename succeeds. The handle
+	// is closed exactly once: the deferred guard above is disarmed here.
 	if err := windows.CloseHandle(h); err != nil {
 		t.Fatalf("CloseHandle: %v", err)
 	}
+	open = false
 	if err := writeTempAndRename(t, dir, target, "new"); err != nil {
 		t.Fatalf("AtomicRename after the reader closed: %v", err)
 	}
 }
 
-// TestAtomicRenameSucceedsWithSharedReadHandleOpen proves the fix: a reader
-// using the delete-sharing open does not block a concurrent AtomicRename, the
-// held handle keeps reading the old complete content (one consistent version,
-// never a partial or mixed file), and a fresh ReadFile observes the new
-// complete content.
+// TestAtomicRenameSucceedsWithSharedReadHandleOpen proves the writer side of
+// the fix: with the target held open by a delete-sharing reader,
+// AtomicRename's POSIX replace (FileRenameInfoEx with
+// FILE_RENAME_REPLACE_IF_EXISTS|FILE_RENAME_POSIX_SEMANTICS) succeeds —
+// MoveFileEx alone still fails in exactly this situation (real Windows CI,
+// PR #28 run 53120012724) — the held handle keeps reading the old complete
+// content (one consistent version, never a partial or mixed file), and a
+// fresh ReadFile observes the new complete content. Delete sharing on the
+// reader alone is not sufficient; both pieces are required.
 func TestAtomicRenameSucceedsWithSharedReadHandleOpen(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "state.json")
