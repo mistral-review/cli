@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -159,6 +160,25 @@ type Browser interface {
 // deployment name. It wraps `mistral apps deploy`.
 type DeployFunc func(ctx context.Context, workDir, organization, workspace string, fromDisk bool, log io.Writer) (string, error)
 
+// OverlayCarrier carries the recorded active custom prompt overlays
+// (cli issue #26) into a verified release extraction and records the new
+// upstream base after a successful deploy. The implementation lives in the
+// prompts package; the engine only depends on this interface so the
+// provisioning core stays decoupled. A nil carrier disables overlay handling.
+//
+// Carry runs after the deploy consent and immediately before the deploy
+// operation: it writes every recorded active overlay into the verified
+// extraction at workDir, revalidating each against that release's own
+// manifest. A failure aborts the deploy BEFORE any remote call; the last
+// confirmed active set and all drafts are preserved. Drafts are never
+// carried. Committed runs after a successful deploy and refreshes the
+// recorded base version/default SHA256 of the active overlays; it mutates st
+// in memory and the engine persists it.
+type OverlayCarrier interface {
+	Carry(st *state.State, workDir, version string) error
+	Committed(st *state.State, workDir, version string) error
+}
+
 // Deps groups every external dependency of the engine.
 type Deps struct {
 	Store *state.Store
@@ -173,10 +193,15 @@ type Deps struct {
 	GitHub      *github.Client
 	Mistral     *mistralapi.Client
 	Deploy      DeployFunc
-	UI          UI
-	Browser     Browser
-	Now         func() time.Time
-	Log         io.Writer // redacted progress log (terminal)
+	// PromptOverlays carries recorded active custom prompt overlays into
+	// the verified extraction immediately before a deploy and records the
+	// new upstream base after a successful deploy (cli issue #26). Nil
+	// disables overlay handling.
+	PromptOverlays OverlayCarrier
+	UI             UI
+	Browser        Browser
+	Now            func() time.Time
+	Log            io.Writer // redacted progress log (terminal)
 }
 
 // SetupOptions configures a setup run.
@@ -1170,15 +1195,21 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		// release is only replaced after a successful deploy, so a failed
 		// update leaves the previous active state untouched.
 		if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
-			e.pendingRelease = &release.Artifact{
-				Version:     e.st.Resources.ReleaseVersion,
-				Tag:         release.Tag(version),
-				AssetName:   release.AssetName(version),
-				ArchivePath: e.st.Resources.ArchivePath,
-				SHA256:      e.st.Resources.ReleaseSHA256,
-				WorkDir:     e.st.Resources.WorkDir,
+			// Review findings 2 and 6: never redeploy from a reused work
+			// directory — a failed prompts apply may have left unconfirmed
+			// overlay files there. Re-verify the recorded archive and
+			// extract fresh; re-fetch when it is missing or corrupt (which
+			// also heals the recorded paths after a state-directory move).
+			artifact, refetched, err := e.refreshSameVersionRelease(ctx, version)
+			if err != nil {
+				return err
 			}
-			e.deps.UI.Show(ctx, fmt.Sprintf("Release %s is already the recorded active release; redeploying it.", version))
+			e.pendingRelease = artifact
+			if refetched {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s: the recorded archive failed re-verification; fetched and verified a fresh copy (SHA256 %s...). Staged for deploy; the active release changes only after a successful deploy.", version, artifact.SHA256[:12]))
+			} else {
+				e.deps.UI.Show(ctx, fmt.Sprintf("Release %s re-verified against its recorded SHA256 and extracted fresh; redeploying it.", version))
+			}
 			return nil
 		}
 		e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
@@ -1191,7 +1222,37 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 		return nil
 	}
 	if e.st.Resources.ReleaseVersion == version && e.st.Resources.WorkDir != "" {
-		e.deps.UI.Show(ctx, fmt.Sprintf("Release %s already downloaded and verified.", version))
+		// Same-version setup rerun: re-verify and extract fresh (review
+		// findings 2 and 6), healing the recorded paths when the archive
+		// had to be fetched again.
+		artifact, refetched, err := e.refreshSameVersionRelease(ctx, version)
+		if err != nil {
+			return err
+		}
+		// Review follow-up B: the fresh extraction wipes the deployment
+		// block from mistral.json. Reinject the recorded block so the
+		// redeploy updates the SAME deployment instead of creating a new
+		// one — matching the update path's reinjection in stepDeploy. When
+		// no block is recorded there is nothing to reinject; never
+		// fabricate one.
+		if len(e.st.Resources.DeploymentBlock) > 0 {
+			if err := release.ReinjectDeploymentBlock(artifact.WorkDir, e.st.Resources.DeploymentBlock); err != nil {
+				return fmt.Errorf("release: refusing to redeploy: %w", err)
+			}
+			e.deps.UI.Show(ctx, "The recorded deployment target block was reinjected into the fresh extraction; the redeploy updates the same deployment.")
+		}
+		e.st.Resources.ReleaseVersion = artifact.Version
+		e.st.Resources.ReleaseSHA256 = artifact.SHA256
+		e.st.Resources.ArchivePath = artifact.ArchivePath
+		e.st.Resources.WorkDir = artifact.WorkDir
+		if err := e.save(); err != nil {
+			return err
+		}
+		if refetched {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s: the recorded archive failed re-verification; fetched and verified a fresh copy (SHA256 %s...).", version, artifact.SHA256[:12]))
+		} else {
+			e.deps.UI.Show(ctx, fmt.Sprintf("Release %s re-verified against its recorded SHA256 and extracted fresh.", version))
+		}
 		return nil
 	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("Downloading worker release v%s from mistral-review/workflow and verifying its SHA256 against checksums.txt...", version))
@@ -1209,6 +1270,39 @@ func (e *Engine) stepRelease(ctx context.Context, opts SetupOptions) error {
 	e.deps.UI.Show(ctx, fmt.Sprintf("Release v%s verified (SHA256 %s...). Extracted to %s", artifact.Version, artifact.SHA256[:12], artifact.WorkDir))
 	e.deps.UI.Show(ctx, "The directory sent to Mistral is isolated: credentials live in "+e.deps.Store.Dir()+" and are never copied into the release directory.")
 	return nil
+}
+
+// refreshSameVersionRelease re-verifies the recorded release archive against
+// its recorded SHA256 and extracts it FRESH into the canonical work directory
+// of the current state directory (review findings 2 and 6). A same-version
+// update or setup rerun must never deploy from a reused work directory: a
+// failed prompts apply may have left unconfirmed overlay files there, and a
+// moved state directory leaves stale recorded paths behind. When the recorded
+// archive is missing or corrupt, the release is fetched again — Fetch
+// re-downloads, verifies against checksums.txt and extracts fresh, which
+// heals the recorded archive. It returns the artifact to deploy and whether a
+// re-fetch happened; no remote deploy call is made here.
+func (e *Engine) refreshSameVersionRelease(ctx context.Context, version string) (*release.Artifact, bool, error) {
+	workDir := filepath.Join(e.deps.Store.Dir(), "releases", "work", version)
+	archivePath := e.st.Resources.ArchivePath
+	sha := e.st.Resources.ReleaseSHA256
+	if archivePath != "" && sha != "" {
+		if err := release.ExtractVerified(archivePath, sha, workDir); err == nil {
+			return &release.Artifact{
+				Version:     version,
+				Tag:         release.Tag(version),
+				AssetName:   release.AssetName(version),
+				ArchivePath: archivePath,
+				SHA256:      sha,
+				WorkDir:     workDir,
+			}, false, nil
+		}
+	}
+	artifact, err := e.deps.Release.Fetch(ctx, version, e.deps.Store.Dir()+"/releases")
+	if err != nil {
+		return nil, false, fmt.Errorf("release: the recorded archive of v%s failed re-verification and the re-fetch failed: %w — no deploy will run; restore network access or repair the recorded archive, then rerun", version, err)
+	}
+	return artifact, true, nil
 }
 
 func (e *Engine) stepGitHubApp(ctx context.Context) error {
@@ -1485,6 +1579,20 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 	if !ok {
 		return ErrDeploymentDeclined
 	}
+	// Carry the recorded active custom prompt overlays (cli issue #26) into
+	// the verified extraction IMMEDIATELY before the deploy operation, after
+	// consent. A revalidation failure aborts before any remote call; the
+	// last confirmed active set and all drafts are preserved. Drafts are
+	// never carried.
+	if e.deps.PromptOverlays != nil {
+		deployVersion := e.st.Resources.ReleaseVersion
+		if e.updateRun && e.pendingRelease != nil {
+			deployVersion = e.pendingRelease.Version
+		}
+		if err := e.deps.PromptOverlays.Carry(e.st, workDir, deployVersion); err != nil {
+			return fmt.Errorf("deploy: refusing to deploy: %w — the last confirmed active set and all drafts are preserved; fix the overlay and rerun, or reset it with `mistral-review prompts reset <mode>`", err)
+		}
+	}
 	e.deps.UI.Show(ctx, fmt.Sprintf("Running: mistral apps deploy --organization %s --workspace %s%s (this can take up to 15 minutes)...", orgArg, wsArg, map[bool]string{true: " --from-disk", false: ""}[fromDisk]))
 	if err := e.markRemoteCall(StepDeploy); err != nil {
 		return err
@@ -1593,6 +1701,15 @@ func (e *Engine) stepDeploy(ctx context.Context, opts SetupOptions) error {
 		e.st.Resources.ArchivePath = e.pendingRelease.ArchivePath
 		e.st.Resources.WorkDir = e.pendingRelease.WorkDir
 		e.pendingRelease = nil
+	}
+	// Record the new upstream base of the carried active prompt overlays
+	// (cli issue #26). A bookkeeping failure here is non-fatal: the deploy
+	// succeeded and the overlays remain active; the next apply or update
+	// refreshes the record. The warning is shown, never silent.
+	if e.deps.PromptOverlays != nil {
+		if err := e.deps.PromptOverlays.Committed(e.st, workDir, e.st.Resources.ReleaseVersion); err != nil {
+			e.deps.UI.Show(ctx, "Warning: the deploy succeeded but the prompt overlay base metadata could not be refreshed: "+err.Error()+" — the overlays remain active; the next apply or update refreshes the record.")
+		}
 	}
 	if err := e.save(); err != nil {
 		return err

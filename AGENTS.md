@@ -32,6 +32,12 @@ REST deployment is an evaluation, not an implemented alternative.
 - `internal/mistralapi/`: documented Mistral API calls, deployment listing and
   namespaced workspace-secret writes.
 - `internal/release/`: fetch and verify worker release archives.
+- `internal/prompts/`: customized worker review prompt lifecycle (issue #26):
+  the shared validation contract (mirroring the worker's prompts.py), the
+  prompt store (drafts, last-confirmed active copies, Config["promptOverrides"]
+  metadata), verified-archive reads, overlay staging, apply/reset
+  orchestration with consent and reconciliation, and the update carry-forward
+  carrier.
 - `internal/doctor/`: read-only diagnostics, including identity and secret
   metadata warnings.
 - `internal/uninstall/`: inventory, ownership-aware manual remote checklist,
@@ -47,6 +53,7 @@ REST deployment is an evaluation, not an implemented alternative.
   - `deployment-identity.md`: stable identities and the direct REST evaluation;
   - `security.md`: local web assistant and credential security;
   - `release-contract.md`: artifact and version compatibility contracts;
+  - `custom-prompts.md`: customized worker review prompt lifecycle (issue #26);
   - `distribution.md`: binary distribution and release process;
   - `limits.md`: simulated versus live verification and known limits;
   - `e2e.md`: browser/process journey harness.

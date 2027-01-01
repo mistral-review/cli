@@ -1,0 +1,10 @@
+# Contract fixtures copied verbatim from the workflow repository (approved
+# contract SHA 06a735bbd226d0b3b9aab539b088c456c75f6549, see
+# internal/prompts/prompts_test.go) must stay byte-identical on every
+# checkout OS: their SHA256 digests are pinned and verified by tests.
+# Pin them to LF so Windows checkouts (core.autocrlf) do not convert them
+# to CRLF and break the pinned-digest verification. Do not add a
+# repository-wide text rule here; only these verbatim contract files.
+internal/prompts/testdata/template-contract-cases.json text eol=lf
+internal/prompts/testdata/template-contract-cases.sha256 text eol=lf
+internal/prompts/testdata/manifest.json text eol=lf

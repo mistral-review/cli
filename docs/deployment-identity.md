@@ -55,6 +55,15 @@ pending version on the same verified target; ambiguous identity or remote
 outcomes stop for Studio reconciliation, never a new target or recreated
 resources.
 
+`prompts apply`/`reset` (cli issue #26) redeploy on the recorded confirmed
+target and verify the deployment block the deploy tool writes back: a
+returned `organizationId`/`workspaceId` that differs from the recorded
+confirmed target is refused — nothing is recorded, the attempt stays
+ambiguous, and later apply/reset/update commands keep using the recorded
+target. A differing deployment name only warns; the recorded name is kept.
+These commands do not re-run the engine's live pre-deploy target
+revalidation (see [custom-prompts.md](custom-prompts.md#limitations)).
+
 | Verification level | Meaning | Behavior |
 | --- | --- | --- |
 | `id` | Stable IDs resolved live and matched | Match by ID; a rename with the same ID is accepted. |

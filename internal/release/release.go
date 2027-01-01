@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -219,6 +220,33 @@ func VerifyArchive(archivePath, wantSHA256 string) error {
 	return nil
 }
 
+// ExtractVerified re-verifies a stored archive against its recorded SHA256
+// and extracts it fresh into destDir (removed first). It is the read path
+// for the prompts commands: defaults and prompts/manifest.json are only ever
+// read from a SHA256-verified extraction, never from a mutable work
+// directory. The extraction applies the same path-traversal, entry-type and
+// prompts/custom/ refusals as Fetch.
+func ExtractVerified(archivePath, wantSHA256, destDir string) error {
+	if err := VerifyArchive(archivePath, wantSHA256); err != nil {
+		return err
+	}
+	//nolint:gosec // G304: archivePath is the archive location recorded in this CLI own local state, re-verified against its recorded SHA256 above
+	data, err := os.ReadFile(archivePath)
+	if err != nil {
+		return fmt.Errorf("release: read archive: %w", err)
+	}
+	if err := os.RemoveAll(destDir); err != nil {
+		return fmt.Errorf("release: clean extraction dir: %w", err)
+	}
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return fmt.Errorf("release: create extraction dir: %w", err)
+	}
+	if err := extractTarGz(data, destDir); err != nil {
+		return fmt.Errorf("release: extract: %w", err)
+	}
+	return nil
+}
+
 // ReadDeploymentBlock extracts the complete raw "deployment" block from the
 // mistral.json at the root of workDir (written there by the deploy tool
 // during a deploy). It returns (nil, nil) when the file carries no deployment
@@ -381,16 +409,36 @@ func extractTarGz(data []byte, dest string) error {
 		if err != nil {
 			return fmt.Errorf("tar: %w", err)
 		}
-		clean := filepath.Clean(hdr.Name)
+		// Normalize the entry name to slash form BEFORE any validation.
+		// Tar entry names use forward slashes, and a backslash inside an
+		// entry name must not smuggle a platform separator past the checks
+		// below: filepath.Clean rewrites forward slashes to backslashes on
+		// Windows, which previously bypassed the slash-form prompts/custom
+		// comparison there. path.Clean is host-independent, so the refusal
+		// set below is identical on every host.
+		slashName := strings.ReplaceAll(hdr.Name, "\\", "/")
+		clean := path.Clean(slashName)
 		if clean == "." {
 			continue
 		}
-		if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		// Refuse absolute paths in every host form (POSIX root, Windows
+		// drive letter or drive-relative) and any traversal, all computed on
+		// the slash form.
+		if path.IsAbs(clean) || strings.HasPrefix(clean, "..") || (len(clean) >= 2 && clean[1] == ':') {
 			return fmt.Errorf("tar: unsafe path %q", hdr.Name)
 		}
-		target := filepath.Join(dest, clean)
+		// The worker release contract refuses prompts/custom/ content in
+		// archives: overrides are deployment-local configuration written by
+		// the CLI into a verified extraction immediately before a deploy,
+		// never shipped inside a release (workflow docs/custom-prompts.md).
+		if clean == "prompts/custom" || strings.HasPrefix(clean, "prompts/custom/") {
+			return fmt.Errorf("tar: archive contains %q; prompts/custom/ overlays are deployment-local and must never ship inside a release archive", hdr.Name)
+		}
+		// Convert to the host separator only now, after validation.
+		target := filepath.Join(dest, filepath.FromSlash(clean))
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			//nolint:gosec // G703: clean was validated on its slash-normalized form above (absolute, drive-letter, ..-escaping and prompts/custom entry names are refused before the join)
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return err
 			}
@@ -402,6 +450,7 @@ func extractTarGz(data []byte, dest string) error {
 			if total > maxArchiveBytes {
 				return fmt.Errorf("tar: archive expands beyond %d bytes", maxArchiveBytes)
 			}
+			//nolint:gosec // G703: clean was validated on its slash-normalized form above (absolute, drive-letter, ..-escaping and prompts/custom entry names are refused before the join)
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return err
 			}

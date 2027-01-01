@@ -71,12 +71,44 @@ func (fakeRunner) Output(name string, args ...string) (string, error) {
 
 const e2eManifest = `{"schemaVersion":4,"kind":"app","name":"mistral-review","modules":[{"type":"app","name":"worker","path":"apps/worker"}]}`
 
+const e2ePromptManifest = `{
+  "schemaVersion": 1,
+  "maxChars": 100000,
+  "modes": {
+    "general": {
+      "default": "prompts/review.md",
+      "override": "prompts/custom/review.md",
+      "placeholders": ["REVIEW_MODE", "BOT_NAME"]
+    },
+    "security": {
+      "default": "prompts/security.md",
+      "override": "prompts/custom/security.md",
+      "placeholders": ["REVIEW_MODE", "BOT_NAME"]
+    }
+  }
+}`
+
+const (
+	e2eGeneralDefault  = "You are {{BOT_NAME}} reviewing in {{REVIEW_MODE}} mode.\n"
+	e2eSecurityDefault = "You are {{BOT_NAME}} reviewing security in {{REVIEW_MODE}} mode.\n"
+)
+
+// e2eArchive now also carries a contract-valid prompt set (manifest plus
+// defaults with exact placeholders) so end-to-end fixtures can exercise the
+// customized prompt lifecycle through cli.Run. No prompts/custom/ entries:
+// internal/release refuses archives that ship them.
 func e2eArchive(t *testing.T) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	files := map[string]string{"mistral.json": e2eManifest, "apps/worker/main.py": "print('worker')"}
+	files := map[string]string{
+		"mistral.json":          e2eManifest,
+		"apps/worker/main.py":   "print('worker')",
+		"prompts/manifest.json": e2ePromptManifest,
+		"prompts/review.md":     e2eGeneralDefault,
+		"prompts/security.md":   e2eSecurityDefault,
+	}
 	for name, content := range files {
 		_ = tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o600, Size: int64(len(content))})
 		_, _ = tw.Write([]byte(content))
@@ -293,6 +325,7 @@ func newE2EServices(t *testing.T) *e2eServices {
 	for _, version := range []string{"0.1.0", "0.1.1"} {
 		version := version
 		rMux.HandleFunc("/v"+version+"/"+release.ChecksumsFile, func(w http.ResponseWriter, r *http.Request) {
+			count("release.checksums." + version)
 			if s.failReleaseRequest() {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
@@ -300,6 +333,7 @@ func newE2EServices(t *testing.T) *e2eServices {
 			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), release.AssetName(version))
 		})
 		rMux.HandleFunc("/v"+version+"/"+release.AssetName(version), func(w http.ResponseWriter, r *http.Request) {
+			count("release.archive." + version)
 			if s.failReleaseRequest() {
 				w.WriteHeader(http.StatusInternalServerError)
 				return

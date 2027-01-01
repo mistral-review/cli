@@ -373,3 +373,190 @@ func TestReinjectDeploymentBlock(t *testing.T) {
 		t.Error("expected incoherent-block refusal")
 	}
 }
+
+func TestFetchRefusesPromptsCustomContent(t *testing.T) {
+	// The worker release contract refuses prompts/custom/ inside archives:
+	// overlays are deployment-local configuration, never shipped content.
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":             goodManifest,
+		"prompts/manifest.json":    "{}",
+		"prompts/review.md":        "# Default\n",
+		"prompts/custom/review.md": "# Smuggled overlay\n",
+	})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	if _, err := f.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("archive with prompts/custom/ content not refused: %v", err)
+	}
+
+	// The prompts/custom directory entry itself is refused too.
+	archiveDir := buildTarGz(t, map[string]string{
+		"mistral.json":      goodManifest,
+		"prompts/custom/":   "",
+		"prompts/review.md": "# Default\n",
+	})
+	srv2 := fakeReleaseServer(t, archiveDir, "")
+	f2 := Fetcher{BaseURL: srv2.URL, HTTP: srv2.Client()}
+	if _, err := f2.Fetch(context.Background(), "0.1.0", t.TempDir()); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("archive with prompts/custom/ directory not refused: %v", err)
+	}
+
+	// Defaults and the manifest themselves remain allowed.
+	archiveOK := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+		"prompts/security.md":   "# Security\n",
+	})
+	srv3 := fakeReleaseServer(t, archiveOK, "")
+	f3 := Fetcher{BaseURL: srv3.URL, HTTP: srv3.Client()}
+	if _, err := f3.Fetch(context.Background(), "0.1.0", t.TempDir()); err != nil {
+		t.Errorf("archive with prompts defaults refused: %v", err)
+	}
+}
+
+func TestExtractVerified(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+	})
+	dir := t.TempDir()
+	archivePath := filepath.Join(dir, AssetName("0.1.0"))
+	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(archive)
+	good := hex.EncodeToString(sum[:])
+	dest := filepath.Join(dir, "work", "0.1.0")
+
+	if err := ExtractVerified(archivePath, good, dest); err != nil {
+		t.Fatalf("ExtractVerified: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dest, "prompts", "review.md"))
+	if err != nil || string(data) != "# Default\n" {
+		t.Errorf("extracted default mismatch: %q %v", data, err)
+	}
+
+	// A mismatched recorded SHA256 is refused before extraction.
+	if err := ExtractVerified(archivePath, strings.Repeat("0", 64), dest); err == nil || !strings.Contains(err.Error(), "SHA256 mismatch") {
+		t.Errorf("SHA256 mismatch not refused: %v", err)
+	}
+	// A missing archive is refused.
+	if err := ExtractVerified(filepath.Join(dir, "absent.tar.gz"), good, dest); err == nil {
+		t.Error("missing archive not refused")
+	}
+	// An archive carrying prompts/custom/ is refused at extraction too.
+	evil := buildTarGz(t, map[string]string{
+		"mistral.json":             goodManifest,
+		"prompts/custom/review.md": "# Smuggled\n",
+	})
+	evilPath := filepath.Join(dir, "evil.tar.gz")
+	if err := os.WriteFile(evilPath, evil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evilSum := sha256.Sum256(evil)
+	if err := ExtractVerified(evilPath, hex.EncodeToString(evilSum[:]), dest); err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+		t.Errorf("prompts/custom archive not refused by ExtractVerified: %v", err)
+	}
+}
+
+// TestExtractEntryNamesRefusedInEverySeparatorForm is the host-independent
+// regression coverage for the entry-name normalization in extractTarGz: tar
+// names are validated in slash form on EVERY host, so backslash and
+// mixed-separator variants cannot bypass the prompts/custom, absolute-path
+// or traversal refusals. (On Windows, filepath.Clean previously rewrote
+// forward slashes to backslashes and bypassed the slash-form prompts/custom
+// comparison; these cases fail on any host where the normalization regresses.)
+func TestExtractEntryNamesRefusedInEverySeparatorForm(t *testing.T) {
+	promptsCustom := []string{
+		"prompts/custom/review.md",   // forward slashes (canonical tar form)
+		"prompts\\custom\\review.md", // backslashes
+		"prompts/custom\\review.md",  // mixed
+		"prompts\\custom/review.md",  // mixed
+		"prompts/custom/",            // directory entry, forward slashes
+		"prompts\\custom\\",          // directory entry, backslashes
+		"./prompts/custom/review.md", // leading ./ collapses
+		"prompts//custom/review.md",  // double slash collapses
+	}
+	for _, name := range promptsCustom {
+		archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest, name: "pwned"})
+		srv := fakeReleaseServer(t, archive, "")
+		f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+		_, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "prompts/custom") {
+			t.Errorf("prompts/custom entry %q: want prompts/custom refusal, got %v", name, err)
+		}
+	}
+
+	unsafe := []string{
+		"../evil.txt",          // traversal, forward slashes
+		"..\\evil.txt",         // traversal, backslashes
+		"a/../../evil.txt",     // nested traversal, forward slashes
+		"a\\..\\..\\evil.txt",  // nested traversal, backslashes
+		"/etc/passwd",          // absolute, POSIX root
+		"\\etc\\passwd",        // absolute, backslash root
+		"C:/evil.txt",          // absolute, Windows drive
+		"C:\\evil.txt",         // absolute, Windows drive backslashes
+		"//server/share/x.txt", // UNC form (collapses to an absolute path)
+	}
+	for _, name := range unsafe {
+		archive := buildTarGz(t, map[string]string{"mistral.json": goodManifest, name: "pwned"})
+		srv := fakeReleaseServer(t, archive, "")
+		f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+		dest := t.TempDir()
+		_, err := f.Fetch(context.Background(), "0.1.0", dest)
+		if err == nil || !strings.Contains(err.Error(), "unsafe path") {
+			t.Errorf("unsafe entry %q: want unsafe path refusal, got %v", name, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dest, "evil.txt")); statErr == nil {
+			t.Errorf("unsafe entry %q: file was written outside the refusal", name)
+		}
+	}
+}
+
+// TestExtractEntryNamesAllowedInEverySeparatorForm pins the positive side of
+// the normalization: valid entries remain allowed in forward-slash,
+// backslash and mixed form, and land at the same slash-form path on every
+// host (a backslash in an entry name is a separator, never a literal
+// filename character).
+func TestExtractEntryNamesAllowedInEverySeparatorForm(t *testing.T) {
+	archive := buildTarGz(t, map[string]string{
+		"mistral.json":          goodManifest,
+		"prompts/manifest.json": "{}",
+		"prompts/review.md":     "# Default\n",
+		"prompts\\security.md":  "# Security\n",
+		"apps/worker/main.py":   "print('worker')",
+		"apps\\worker\\util.py": "print('util')",
+	})
+	srv := fakeReleaseServer(t, archive, "")
+	f := Fetcher{BaseURL: srv.URL, HTTP: srv.Client()}
+	art, err := f.Fetch(context.Background(), "0.1.0", t.TempDir())
+	if err != nil {
+		t.Fatalf("valid entries refused: %v", err)
+	}
+	for rel, want := range map[string]string{
+		"prompts/review.md":   "# Default\n",
+		"prompts/security.md": "# Security\n",
+		"apps/worker/main.py": "print('worker')",
+		"apps/worker/util.py": "print('util')",
+	} {
+		data, err := os.ReadFile(filepath.Join(art.WorkDir, filepath.FromSlash(rel)))
+		if err != nil || string(data) != want {
+			t.Errorf("entry %q: got %q, %v; want %q at its slash-form path", rel, data, err, want)
+		}
+	}
+	// No literal-backslash filename may appear anywhere in the extraction.
+	err = filepath.Walk(art.WorkDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.Contains(info.Name(), "\\") {
+			t.Errorf("literal backslash filename extracted: %q", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+}
