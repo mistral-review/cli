@@ -24,6 +24,7 @@ REST deployment is an evaluation, not an implemented alternative.
   projects: `docs/e2e.md`.
 - `npm ci && node browser-check.mjs`, from `tests/webui/`: browser checks of
   the embedded web assistant. It uses npm, not the pnpm setup of `tests/e2e`.
+  First-time browser install: `tests/webui/README.md`.
 - `sh tests/release/test_oci_tag_guard.sh`: tests of the release workflow's
   tag guard, with stubbed tools.
 
@@ -57,10 +58,10 @@ other legs before calling a change done.
 
 - CI runs on pull requests and on pushes to `main`, not on a branch push
   alone: open a PR to get the checks.
-- A ruleset on `main` requires six checks: `go` on the three OSes,
-  `install.sh` on Linux and macOS, `install.ps1` on Windows. The `e2e`,
-  `webui` and `release-guard` checks are not enforced by the ruleset, but
-  they must be green too before a merge.
+- A ruleset on `main` requires ten checks: `go` and `e2e` on the three OSes,
+  `install.sh` on Linux and macOS, `install.ps1` on Windows, and `webui`.
+  The `release-guard` check is not enforced by the ruleset, but it must be
+  green too before a merge.
 - The ruleset also requires the branch to be up to date with `main` and
   every review thread to be resolved.
 - PRs are squash-merged with a Conventional Commits title
@@ -91,6 +92,10 @@ other legs before calling a change done.
   loopback fakes — deliberately unwired; the external Mistral CLI remains the
   deployment mechanism.
 - `internal/release/`: fetch and verify worker release archives.
+- `internal/preflight/`: read-only checks of the tools and sessions the
+  installer needs.
+- `internal/netutil/`: bounded retries for DNS failures that happen before a
+  request is sent.
 - `internal/selfupdate/`: download, verification and replacement of the CLI
   binary.
 - `internal/securefs/`: user-only files and directories, atomic replace
