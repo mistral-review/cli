@@ -132,6 +132,14 @@ test('interrupted deploy cannot be blindly retried or duplicate the GitHub App',
     stack.writeControl({ deployDelayMs: 60_000, writeBeforeDelay: true });
     interrupted = startTerminalSetup(stack, null, { timeout: 30_000 });
     await waitUntil(() => stack.deployCalls().length === 1);
+    // The deploy call is recorded in calls.jsonl before the stub writes the
+    // deployment block into mistral.json, so wait until the fake API can see
+    // the deployment resume must reuse; a missing or half-written block is
+    // not ready (the existing 20 s timeout applies).
+    await waitUntil(() => {
+      stack.ensureDeploymentFromStub();
+      return stack.findDeployment(FAKE.deploymentName) !== null;
+    });
     await interrupted.stop('SIGINT');
     const interruptedExit = await interrupted.waitForExit(15_000);
     expect(interruptedExit.code).not.toBe(0);
@@ -144,6 +152,7 @@ test('interrupted deploy cannot be blindly retried or duplicate the GitHub App',
     resumed = await runTerminalResume(stack, { reuseExisting: true, timeout: 45_000 });
     expect(resumed.exit.code, resumed.session.safeOutput()).toBe(0);
     expect(resumed.output).toMatch(/Workspace renamed|stable target IDs/i);
+    expect(resumed.answers.map((answer) => answer.name)).toContain('reuse-existing-deployment');
     expect(stack.deployCalls()).toHaveLength(1);
     expect(stack.count('github', 'POST', /^\/app-manifests\//)).toBe(1);
     assertCleanState(stack, stack.home);
