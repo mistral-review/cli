@@ -141,7 +141,10 @@ other legs before calling a change done.
 - What matters most: a leaked or lost secret, a duplicated or overwritten
   remote resource, a setup that cannot be resumed, a broken install or
   self-update.
-- Accepted limits are listed in `docs/limits.md`; do not report them again.
+- Accepted limits are in `docs/limits.md`, under "Known limits and
+  compatibility notes"; do not report them again. The items under "What is
+  not verified yet" are unproven, not accepted: a defect found in one is a
+  valid finding.
 
 ## Rules
 
