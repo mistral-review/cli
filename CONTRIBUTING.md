@@ -14,7 +14,14 @@ the project's [Apache-2.0 license](LICENSE).
 
 ## Development setup
 
-Prerequisites: Go 1.27.5 or newer (see [go.mod](go.mod)).
+Prerequisites:
+
+- Go 1.27.5 or newer (see [go.mod](go.mod)).
+- golangci-lint and govulncheck, in the versions pinned in
+  [.github/workflows/ci.yaml](.github/workflows/ci.yaml).
+- Node.js 22.17 or newer and pnpm for the browser suites. Their one-time setup
+  is in [docs/e2e.md](docs/e2e.md) and
+  [tests/webui/README.md](tests/webui/README.md).
 
 ```bash
 go build -o mistral-review ./cmd/mistral-review   # build the binary
@@ -25,6 +32,7 @@ go build -o mistral-review ./cmd/mistral-review   # build the binary
 ```bash
 go test -race ./...   # full test suite — the same command the release workflow runs
 go vet ./...          # static checks
+govulncheck ./...     # known vulnerabilities in dependencies
 
 # Lint with the same golangci-lint configuration CI enforces (v2, pinned in
 # .github/workflows/ci.yaml). The repository has build-tagged files, so lint
@@ -32,7 +40,17 @@ go vet ./...          # static checks
 for goos in linux darwin windows; do
   GOOS=$goos CGO_ENABLED=0 golangci-lint run ./...
 done
+
+pnpm --dir tests/e2e test                     # compiled-CLI journeys
+(cd tests/webui && node browser-check.mjs)    # local web assistant in browsers
+sh tests/install/run.sh                       # install.sh (Linux/macOS)
+pwsh -NoProfile -File tests/install/run.ps1   # install.ps1 (needs pwsh)
+sh tests/release/test_oci_tag_guard.sh        # release workflow tag guard
 ```
+
+CI runs these checks on every pull request, on Linux, macOS and Windows where
+it applies. If you cannot run one of them locally, say so in the pull request
+and rely on CI.
 
 Tests live next to the code as `*_test.go` files and use simulated scopes:
 no real Mistral or GitHub account is required, and none may appear in
@@ -58,9 +76,9 @@ such as `feat`, `fix`, `refactor`, `docs`, `test`, or `chore`.
   handles credentials, the local web assistant, or the GitHub callback flow.
 - Release plumbing (`.goreleaser.yaml`, `.github/workflows/release.yaml`)
   is manual only: a maintainer must explicitly confirm publication from
-  `main` for an existing stable `vX.Y.Z` tag contained in `main`. Pushing a
-  tag does not publish automatically; never publish from a contribution
-  branch.
+  `main` for an existing stable `vX.Y.Z` or prerelease `vX.Y.Z-suffix` tag
+  contained in `main`. Pushing a tag does not publish automatically; never
+  publish from a contribution branch.
 
 ## Code of conduct
 

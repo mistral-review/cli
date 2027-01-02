@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   go:
-    # Check name uses matrix.os (stable identifier) so the 6 required branch
+    # Check name uses matrix.os (stable identifier) so the required branch
     # protection check names never change. The actual runner is matrix.runner.
     #
     # Why macOS is decoupled: `macos-latest` now points to the arm64 (Apple
@@ -248,7 +248,7 @@ jobs:
     # Regression tests for the inline guard scripts of release.yaml. The
     # publish job executes no repository code, so the guards are exercised
     # here against stubbed tools (no network, no real registry). This check
-    # is not one of the 6 required check names; adding it to the required
+    # is not one of the required check names; adding it to the required
     # list is a separate maintainer ruleset change.
     name: release-guard (ubuntu-latest)
     runs-on: ubuntu-latest
